@@ -1,7 +1,22 @@
 import os
+import time
 import shutil
 from natsort import natsorted
-from console import print_success
+from console import print_success, print_warning
+
+
+def _safe_move(src, dst, retries=3, delay=2):
+    """Move file with retries for transient PermissionError (WinError 32)."""
+    for attempt in range(retries):
+        try:
+            shutil.move(src, dst)
+            return
+        except PermissionError:
+            if attempt < retries - 1:
+                print_warning(f"File locked, retrying in {delay}s: {os.path.basename(src)}")
+                time.sleep(delay)
+            else:
+                raise
 
 
 def get_files_from_subfolders(parent_folder):
@@ -18,7 +33,7 @@ def move_and_rename_files(parent_folder, files):
     for file_path, rel_path, j in files:
         i = rel_path.replace(os.sep, '_')
         new_file_path = os.path.join(parent_folder, f'{i}_{j}' + os.path.splitext(file_path)[1])
-        shutil.move(file_path, new_file_path)
+        _safe_move(file_path, new_file_path)
 
 
 def remove_empty_subfolders(parent_folder):

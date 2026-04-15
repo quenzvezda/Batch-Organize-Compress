@@ -8,6 +8,7 @@ VIDEO_EXTENSIONS = ('.mp4', '.avi', '.mov', '.mkv')
 
 HANDBRAKE_PROGRESS_RE = re.compile(r"Encoding:.*?(\d+\.\d+)\s*%")
 HANDBRAKE_ETA_RE = re.compile(r"ETA\s+(\d+h\d+m\d+s)")
+HANDBRAKE_STATS_RE = re.compile(r"(\d+\.\d+\s*fps).*?(ETA\s+\d+h\d+m\d+s)")
 
 
 def extract_metadata(input_path, metadata_file):
@@ -16,12 +17,13 @@ def extract_metadata(input_path, metadata_file):
         "-show_entries", "stream_tags=creation_time",
         "-of", "default=nw=1:nk=1", input_path
     ]
-    with open(metadata_file, "w") as file:
-        subprocess.run(command, stdout=file, check=True, creationflags=subprocess.CREATE_NO_WINDOW)
+    with open(metadata_file, "w", encoding="utf-8") as file:
+        subprocess.run(command, stdout=file, stderr=subprocess.DEVNULL,
+                       check=True, creationflags=subprocess.CREATE_NO_WINDOW)
 
 
 def apply_metadata(metadata_file, output_video_path):
-    with open(metadata_file, "r") as file:
+    with open(metadata_file, "r", encoding="utf-8") as file:
         creation_time = file.readline().strip()
 
     if not creation_time:
@@ -29,22 +31,28 @@ def apply_metadata(metadata_file, output_video_path):
         return
 
     temp_path = output_video_path + "_temp.mp4"
-    command = [
-        "ffmpeg", "-i", output_video_path, "-c", "copy",
-        "-metadata", f"creation_time={creation_time}", "-y",
-        temp_path
-    ]
-    subprocess.run(command, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT, creationflags=subprocess.CREATE_NO_WINDOW)
-    os.remove(output_video_path)
-    os.rename(temp_path, output_video_path)
+    try:
+        command = [
+            "ffmpeg", "-i", output_video_path, "-c", "copy",
+            "-metadata", f"creation_time={creation_time}", "-y",
+            temp_path
+        ]
+        subprocess.run(command, check=True, stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL, creationflags=subprocess.CREATE_NO_WINDOW)
+        os.replace(temp_path, output_video_path)
+    finally:
+        if os.path.exists(temp_path):
+            try:
+                os.remove(temp_path)
+            except OSError:
+                pass
 
-
-HANDBRAKE_STATS_RE = re.compile(r"(\d+\.\d+\s*fps).*?(ETA\s+\d+h\d+m\d+s)")
 
 def convert_video_with_progress(input_path, output_path, preset_file,
                                 status_callback=None, detail_progress_callback=None, stats_callback=None):
     metadata_file = os.path.splitext(input_path)[0] + ".txt"
     file_name = os.path.basename(input_path)
+    process = None
 
     try:
         extract_metadata(input_path, metadata_file)
@@ -56,7 +64,7 @@ def convert_video_with_progress(input_path, output_path, preset_file,
 
         process = subprocess.Popen(
             command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-            universal_newlines=True, bufsize=1,
+            encoding='utf-8', errors='replace', bufsize=1,
             creationflags=subprocess.CREATE_NO_WINDOW
         )
 
@@ -91,7 +99,11 @@ def convert_video_with_progress(input_path, output_path, preset_file,
         if stats_callback:
             stats_callback("Completed")
 
-        apply_metadata(metadata_file, output_path)
+        # Apply metadata (non-fatal — video is already compressed successfully)
+        try:
+            apply_metadata(metadata_file, output_path)
+        except Exception as e:
+            print_warning(f"Failed to apply metadata to {file_name} (non-critical): {e}")
 
     except Exception as e:
         print_error(f"Error converting video {file_name}: {e}")
@@ -99,6 +111,19 @@ def convert_video_with_progress(input_path, output_path, preset_file,
             status_callback(f"Error converting {file_name}")
         return False
     finally:
+        # Always clean up subprocess to release file handles
+        if process is not None:
+            try:
+                if process.poll() is None:
+                    process.terminate()
+                    try:
+                        process.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+                        process.wait(timeout=5)
+            except Exception:
+                pass
+        # Clean up metadata file
         if os.path.exists(metadata_file):
             try:
                 os.remove(metadata_file)
@@ -112,6 +137,7 @@ def batch_convert_videos(input_folder, output_folder, preset_file,
                          status_callback=None, progress_callback=None, detail_progress_callback=None, stats_callback=None):
     """
     Konversi semua video dalam folder input ke folder output.
+    Returns (success_count, failed_count).
     """
     video_files = collect_files(input_folder, VIDEO_EXTENSIONS)
     total_videos = len(video_files)
@@ -120,7 +146,7 @@ def batch_convert_videos(input_folder, output_folder, preset_file,
         if status_callback:
             status_callback("No videos to convert.")
         print_success("No videos to convert.")
-        return
+        return 0, 0
 
     failed_count = 0
 
@@ -144,7 +170,8 @@ def batch_convert_videos(input_folder, output_folder, preset_file,
         if progress_callback:
             progress_callback(i / total_videos)
 
-    summary = f"Converted {total_videos - failed_count}/{total_videos} videos."
+    success_count = total_videos - failed_count
+    summary = f"Converted {success_count}/{total_videos} videos."
     if failed_count > 0:
         summary += f" ({failed_count} failed)"
         print_warning(summary)
@@ -152,3 +179,5 @@ def batch_convert_videos(input_folder, output_folder, preset_file,
         print_success(summary)
     if status_callback:
         status_callback(summary)
+
+    return success_count, failed_count

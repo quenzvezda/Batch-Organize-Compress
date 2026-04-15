@@ -5,12 +5,14 @@ import shutil
 import threading
 import json
 import customtkinter as ctk
+from datetime import datetime
 from tkinter import filedialog
 from move import reorganize_files
 from rename import rename_files
-from convert import batch_convert_images
-from convert_video import batch_convert_videos
-from console import print_header, print_step, print_success, print_error
+from convert import batch_convert_images, IMAGE_EXTENSIONS
+from convert_video import batch_convert_videos, VIDEO_EXTENSIONS
+from file_utils import collect_files
+from console import print_header, print_step, print_success, print_error, print_summary, setup_run_log
 
 # Set CustomTkinter theme
 ctk.set_appearance_mode("System")  # Modes: "System" (standard), "Dark", "Light"
@@ -174,7 +176,7 @@ class App(ctk.CTk):
 
         # Third row: Detail Progress and Stats
         detail_frame = ctk.CTkFrame(self.progress_frame, fg_color="transparent")
-        detail_frame.pack(padx=10, pady=(5, 10), fill="x")
+        detail_frame.pack(padx=10, pady=(5, 5), fill="x")
 
         self.detail_progress = ctk.CTkProgressBar(detail_frame, progress_color="#10B981") # Greenish
         self.detail_progress.pack(side="left", fill="x", expand=True, padx=(0, 10))
@@ -182,6 +184,10 @@ class App(ctk.CTk):
 
         self.stats_label = ctk.CTkLabel(detail_frame, text="", font=ctk.CTkFont(size=11), width=120, anchor="e")
         self.stats_label.pack(side="right")
+
+        # Fourth row: Batch summary (shown after conversion completes)
+        self.summary_label = ctk.CTkLabel(self.progress_frame, text="", font=ctk.CTkFont(size=12))
+        self.summary_label.pack(pady=(0, 10), padx=10, anchor="w")
 
     # ── Browse Dialogs ───────────────────────────────────────────────
 
@@ -225,6 +231,9 @@ class App(ctk.CTk):
     def _update_stats(self, text):
         self.after(0, lambda: self.stats_label.configure(text=text))
 
+    def _update_summary(self, text, color="#10B981"):
+        self.after(0, lambda: self.summary_label.configure(text=text, text_color=color))
+
     # ── Actions ──────────────────────────────────────────────────────
 
     @staticmethod
@@ -247,16 +256,22 @@ class App(ctk.CTk):
         self._update_status("Shutdown cancelled.")
         
     def _open_logs(self):
-        log_file = os.path.join(self.parent_dir, "logs", "app.log")
-        if os.path.exists(log_file):
-            os.startfile(log_file)
+        from console import get_current_log_file
+        current_log = get_current_log_file()
+        if current_log and os.path.exists(current_log):
+            os.startfile(current_log)
         else:
-            self._update_status("Log file not found yet.")
+            log_dir = os.path.join(self.parent_dir, "logs")
+            if os.path.exists(log_dir):
+                os.startfile(log_dir)
+            else:
+                self._update_status("Log directory not found.")
 
     def _start_processing(self):
         self.start_processing_button.configure(state="disabled")
         self.overall_progress.set(0)
         self.detail_progress.set(0)
+        self.summary_label.configure(text="")
         
         processing_thread = threading.Thread(target=self._process_files)
         processing_thread.start()
@@ -264,7 +279,7 @@ class App(ctk.CTk):
     def _count_steps(self, do_convert, do_reorganize, do_rename):
         steps = 0
         if do_convert:
-            steps += 2  # images + videos
+            steps += 1  # conversion phase (images + videos combined)
         if do_reorganize:
             steps += 1
         if do_rename:
@@ -273,6 +288,7 @@ class App(ctk.CTk):
 
     def _process_files(self):
         start_time = time.time()
+        run_id = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
 
         # Read all GUI values upfront (avoid thread-safety issues with Tk)
         input_folder = self.input_folder_entry.get()
@@ -292,6 +308,13 @@ class App(ctk.CTk):
 
         temp_folder = os.path.join(self.parent_dir, "temp")
 
+        # Setup per-run log file
+        setup_run_log(run_id)
+
+        # Track conversion stats
+        img_success, img_failed = 0, 0
+        vid_success, vid_failed = 0, 0
+
         try:
             total_steps = self._count_steps(do_convert, do_reorganize, do_rename)
             current_step = 0
@@ -300,29 +323,69 @@ class App(ctk.CTk):
 
             if do_convert:
                 current_step += 1
-                print_step(current_step, total_steps, "Converting images...")
-                self._update_detail_progress(0)
-                
-                batch_convert_images(
-                    input_folder, temp_folder, quality, resolution,
-                    status_callback=self._update_status,
-                    progress_callback=self._update_overall_progress,
-                    detail_progress_callback=self._update_detail_progress,
-                    stats_callback=self._update_stats
-                )
+                print_step(current_step, total_steps, "Converting files...")
 
-                current_step += 1
-                print_step(current_step, total_steps, "Converting videos...")
-                self._update_detail_progress(0)
-                
-                batch_convert_videos(
-                    input_folder, temp_folder, preset_file,
-                    status_callback=self._update_status,
-                    progress_callback=self._update_overall_progress,
-                    detail_progress_callback=self._update_detail_progress,
-                    stats_callback=self._update_stats
-                )
+                # Count files to determine progress bar weights
+                image_count = len(collect_files(input_folder, IMAGE_EXTENSIONS))
+                video_count = len(collect_files(input_folder, VIDEO_EXTENSIONS))
+                has_images = image_count > 0
+                has_videos = video_count > 0
+
+                if has_images and has_videos:
+                    img_weight, vid_weight = 0.5, 0.5
+                elif has_images:
+                    img_weight, vid_weight = 1.0, 0.0
+                else:
+                    img_weight, vid_weight = 0.0, 1.0
+
+                # Convert images
+                if has_images:
+                    self._update_detail_progress(0)
+                    img_progress = lambda p: self._update_overall_progress(p * img_weight)
+
+                    img_success, img_failed = batch_convert_images(
+                        input_folder, temp_folder, quality, resolution,
+                        status_callback=self._update_status,
+                        progress_callback=img_progress,
+                        detail_progress_callback=self._update_detail_progress,
+                        stats_callback=self._update_stats
+                    )
+
+                # Convert videos
+                if has_videos:
+                    self._update_detail_progress(0)
+                    vid_progress = lambda p: self._update_overall_progress(img_weight + p * vid_weight)
+
+                    vid_success, vid_failed = batch_convert_videos(
+                        input_folder, temp_folder, preset_file,
+                        status_callback=self._update_status,
+                        progress_callback=vid_progress,
+                        detail_progress_callback=self._update_detail_progress,
+                        stats_callback=self._update_stats
+                    )
+
+                if not has_images and not has_videos:
+                    self._update_status("No files found to convert.")
+                    print_success("No files found to convert.")
+
+                self._update_overall_progress(1.0)
                 self._update_stats("")
+
+                # Show batch summary in GUI
+                total_failed = img_failed + vid_failed
+                summary_parts = []
+                if has_images:
+                    summary_parts.append(f"{img_success} images")
+                if has_videos:
+                    summary_parts.append(f"{vid_success} videos")
+
+                if summary_parts:
+                    summary_text = f"✓ Converted: {', '.join(summary_parts)}"
+                    if total_failed > 0:
+                        summary_text += f"  ({total_failed} failed)"
+                        self._update_summary(summary_text, color="#F59E0B")  # amber for partial
+                    else:
+                        self._update_summary(summary_text, color="#10B981")  # green for full success
             else:
                 self._update_status("Copying files...")
                 shutil.copytree(input_folder, temp_folder, dirs_exist_ok=True)
@@ -332,13 +395,13 @@ class App(ctk.CTk):
             if do_reorganize:
                 current_step += 1
                 print_step(current_step, total_steps, "Reorganizing files...")
-                self._update_overall_progress(current_step / total_steps)
+                self._update_status(f"Step {current_step}/{total_steps}: Reorganizing files...")
                 reorganize_files(temp_folder, status_callback=self._update_status)
 
             if do_rename:
                 current_step += 1
                 print_step(current_step, total_steps, "Renaming files...")
-                self._update_overall_progress(current_step / total_steps)
+                self._update_status(f"Step {current_step}/{total_steps}: Renaming files...")
                 rename_files(temp_folder, status_callback=self._update_status)
 
             # Move results from temp folder to output folder
@@ -356,18 +419,22 @@ class App(ctk.CTk):
             if os.path.isdir(temp_folder):
                 shutil.rmtree(temp_folder)
 
-            # Summary
+            # Final summary
             elapsed = time.time() - start_time
             minutes, seconds = divmod(int(elapsed), 60)
             time_str = f"{minutes:02d}:{seconds:02d}"
 
             self._update_status(f"✓ Processing complete in {time_str}!")
             self._update_overall_progress(1.0)
-            print_success("Processing complete.")
+            print_success(f"Processing complete in {time_str}.")
+
+            if do_convert:
+                print_summary(img_success, img_failed, vid_success, vid_failed, time_str)
 
         except Exception as e:
             error_msg = f"✗ Error: {e}"
             self._update_status(error_msg)
+            self._update_summary(f"✗ Processing failed", color="#EF4444")
             print_error(f"Processing failed: {e}")
             import traceback
             print_error(traceback.format_exc())
