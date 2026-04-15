@@ -18,6 +18,57 @@ def collect_files(input_folder, extensions):
     ]
 
 
+def get_total_size(file_paths):
+    """Return the total size in bytes for the provided file paths."""
+    total_size = 0
+    for file_path in file_paths:
+        if os.path.isfile(file_path):
+            total_size += os.path.getsize(file_path)
+    return total_size
+
+
+def format_size(size_bytes):
+    """Format a byte size into a human-readable string."""
+    if size_bytes < 1024:
+        return f"{size_bytes} B"
+
+    value = float(size_bytes)
+    for unit in ("KB", "MB", "GB", "TB"):
+        value /= 1024
+        if value < 1024 or unit == "TB":
+            return f"{value:.2f} {unit}"
+
+
+def build_conversion_summary(input_size, output_size, image_count, video_count, failed_count):
+    """Build summary text and color for the conversion result."""
+    saved_size = max(input_size - output_size, 0)
+    media_parts = []
+
+    if image_count:
+        media_parts.append(f"{image_count} image{'s' if image_count != 1 else ''}")
+    if video_count:
+        media_parts.append(f"{video_count} video{'s' if video_count != 1 else ''}")
+
+    status_text = "Successfully converted this batch"
+    summary_color = "#10B981"
+    if failed_count > 0:
+        status_text = "Partially converted this batch"
+        summary_color = "#F59E0B"
+
+    summary_text = (
+        f"{status_text} from {format_size(input_size)} to {format_size(output_size)} "
+        f"(saved {format_size(saved_size)})"
+    )
+
+    if media_parts:
+        summary_text += f" - {', '.join(media_parts)}"
+
+    if failed_count > 0:
+        summary_text += f" ({failed_count} failed)"
+
+    return summary_text, summary_color
+
+
 def prepare_output_path(input_path, input_folder, output_folder, new_ext):
     """
     Build the output file path mirroring the input folder structure,

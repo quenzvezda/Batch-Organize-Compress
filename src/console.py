@@ -62,7 +62,7 @@ def print_error(message):
     logger.error(f"[ERROR] {message}")
 
 
-def print_summary(img_success, img_failed, vid_success, vid_failed, elapsed_str):
+def print_summary(img_success, img_failed, vid_success, vid_failed, elapsed_str, input_size=None, output_size=None, saved_size=None):
     """Log a comprehensive batch summary."""
     logger.info("=" * 50)
     logger.info("BATCH SUMMARY")
@@ -71,5 +71,9 @@ def print_summary(img_success, img_failed, vid_success, vid_failed, elapsed_str)
     total_success = img_success + vid_success
     total_failed = img_failed + vid_failed
     logger.info(f"  Total:  {total_success} converted, {total_failed} failed")
+    if input_size is not None and output_size is not None:
+        logger.info(f"  Size:   {input_size} -> {output_size}")
+    if saved_size is not None:
+        logger.info(f"  Saved:  {saved_size}")
     logger.info(f"  Time:   {elapsed_str}")
     logger.info("=" * 50)

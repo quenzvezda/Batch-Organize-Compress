@@ -11,7 +11,7 @@ from move import reorganize_files
 from rename import rename_files
 from convert import batch_convert_images, IMAGE_EXTENSIONS
 from convert_video import batch_convert_videos, VIDEO_EXTENSIONS
-from file_utils import collect_files
+from file_utils import build_conversion_summary, collect_files, format_size, get_total_size
 from console import print_header, print_step, print_success, print_error, print_summary, setup_run_log
 
 # Set CustomTkinter theme
@@ -314,6 +314,8 @@ class App(ctk.CTk):
         # Track conversion stats
         img_success, img_failed = 0, 0
         vid_success, vid_failed = 0, 0
+        input_convert_size = 0
+        output_convert_size = 0
 
         try:
             total_steps = self._count_steps(do_convert, do_reorganize, do_rename)
@@ -321,13 +323,19 @@ class App(ctk.CTk):
 
             print_header("Batch Rename and Converter UI Running")
 
+            if os.path.isdir(temp_folder):
+                shutil.rmtree(temp_folder)
+
             if do_convert:
                 current_step += 1
                 print_step(current_step, total_steps, "Converting files...")
 
                 # Count files to determine progress bar weights
-                image_count = len(collect_files(input_folder, IMAGE_EXTENSIONS))
-                video_count = len(collect_files(input_folder, VIDEO_EXTENSIONS))
+                input_image_files = collect_files(input_folder, IMAGE_EXTENSIONS)
+                input_video_files = collect_files(input_folder, VIDEO_EXTENSIONS)
+                image_count = len(input_image_files)
+                video_count = len(input_video_files)
+                input_convert_size = get_total_size(input_image_files + input_video_files)
                 has_images = image_count > 0
                 has_videos = video_count > 0
 
@@ -373,19 +381,19 @@ class App(ctk.CTk):
 
                 # Show batch summary in GUI
                 total_failed = img_failed + vid_failed
-                summary_parts = []
-                if has_images:
-                    summary_parts.append(f"{img_success} images")
-                if has_videos:
-                    summary_parts.append(f"{vid_success} videos")
+                output_image_files = collect_files(temp_folder, (".jpg",))
+                output_video_files = collect_files(temp_folder, (".mp4",))
+                output_convert_size = get_total_size(output_image_files + output_video_files)
 
-                if summary_parts:
-                    summary_text = f"✓ Converted: {', '.join(summary_parts)}"
-                    if total_failed > 0:
-                        summary_text += f"  ({total_failed} failed)"
-                        self._update_summary(summary_text, color="#F59E0B")  # amber for partial
-                    else:
-                        self._update_summary(summary_text, color="#10B981")  # green for full success
+                if has_images or has_videos:
+                    summary_text, summary_color = build_conversion_summary(
+                        input_size=input_convert_size,
+                        output_size=output_convert_size,
+                        image_count=img_success,
+                        video_count=vid_success,
+                        failed_count=total_failed,
+                    )
+                    self._update_summary(summary_text, color=summary_color)
             else:
                 self._update_status("Copying files...")
                 shutil.copytree(input_folder, temp_folder, dirs_exist_ok=True)
@@ -429,7 +437,16 @@ class App(ctk.CTk):
             print_success(f"Processing complete in {time_str}.")
 
             if do_convert:
-                print_summary(img_success, img_failed, vid_success, vid_failed, time_str)
+                print_summary(
+                    img_success,
+                    img_failed,
+                    vid_success,
+                    vid_failed,
+                    time_str,
+                    input_size=format_size(input_convert_size),
+                    output_size=format_size(output_convert_size),
+                    saved_size=format_size(max(input_convert_size - output_convert_size, 0)),
+                )
 
         except Exception as e:
             error_msg = f"✗ Error: {e}"
