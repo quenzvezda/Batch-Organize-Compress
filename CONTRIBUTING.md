@@ -45,11 +45,11 @@ Input Folder
 
 | Module | Responsibility |
 |---|---|
-| `main.py` | GUI (Tkinter `App` class), orchestrates the processing pipeline in a background thread |
-| `console.py` | Shared singleton `Console` instance with themed helpers (`print_header`, `print_step`, `print_success`, `print_error`) |
+| `main.py` | GUI (CustomTkinter `App` class), orchestrates the processing pipeline in a background thread with error recovery |
+| `console.py` | Shared singleton `Console` instance with themed helpers (`print_header`, `print_step`, `print_success`, `print_warning`, `print_error`) |
 | `file_utils.py` | `collect_files(folder, extensions)` — walk & filter files; `prepare_output_path(...)` — mirror folder structure to output |
-| `convert.py` | `convert_image()` — single image via Pillow; `batch_convert_images()` — batch with Rich progress |
-| `convert_video.py` | `convert_video_with_progress()` — HandBrakeCLI with real-time stdout parsing; `batch_convert_videos()` — batch with nested Rich progress |
+| `convert.py` | `convert_image()` — single image via Pillow; `batch_convert_images()` — batch with ETA estimation |
+| `convert_video.py` | `convert_video_with_progress()` — HandBrakeCLI with real-time stdout parsing; `batch_convert_videos()` — batch with per-video error recovery |
 | `move.py` | Flatten nested subfolders, rename with `folder_index` pattern |
 | `rename.py` | Sequential rename: `FolderName 1.ext`, `FolderName 2.ext`, etc. |
 
@@ -70,8 +70,8 @@ This is captured by:
 
 | Component | Technology |
 |---|---|
-| GUI | Tkinter |
-| Terminal UI | [Rich](https://github.com/Textualize/rich) |
+| GUI | CustomTkinter |
+| Terminal UI | [Rich](https://github.com/Textualize/rich) (logging via `console.py`) |
 | Image conversion | [Pillow](https://python-pillow.org/) |
 | Video conversion | [HandBrakeCLI](https://handbrake.fr/) |
 | Video metadata | FFmpeg (`ffprobe` + `ffmpeg`) |

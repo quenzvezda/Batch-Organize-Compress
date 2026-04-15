@@ -35,6 +35,11 @@ def print_success(message):
     logger.info(f"[SUCCESS] {message}")
 
 
+def print_warning(message):
+    """Log a warning message."""
+    logger.warning(f"[WARNING] {message}")
+
+
 def print_error(message):
     """Log an error message."""
     logger.error(f"[ERROR] {message}")

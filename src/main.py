@@ -10,7 +10,7 @@ from move import reorganize_files
 from rename import rename_files
 from convert import batch_convert_images
 from convert_video import batch_convert_videos
-from console import print_header, print_step, print_success
+from console import print_header, print_step, print_success, print_error
 
 # Set CustomTkinter theme
 ctk.set_appearance_mode("System")  # Modes: "System" (standard), "Dark", "Light"
@@ -261,19 +261,20 @@ class App(ctk.CTk):
         processing_thread = threading.Thread(target=self._process_files)
         processing_thread.start()
 
-    def _count_steps(self):
+    def _count_steps(self, do_convert, do_reorganize, do_rename):
         steps = 0
-        if self.convert_var.get() == 1:
+        if do_convert:
             steps += 2  # images + videos
-        if self.reorganize_var.get():
+        if do_reorganize:
             steps += 1
-        if self.rename_var.get():
+        if do_rename:
             steps += 1
         return steps
 
     def _process_files(self):
         start_time = time.time()
 
+        # Read all GUI values upfront (avoid thread-safety issues with Tk)
         input_folder = self.input_folder_entry.get()
         output_folder = self.output_folder_entry.get()
         quality = int(self.quality_entry.get())
@@ -281,83 +282,105 @@ class App(ctk.CTk):
         resolution_y = int(self.resolution_y_entry.get())
         resolution = (resolution_x, resolution_y)
         preset_file = self.preset_file_entry.get()
+        do_convert = self.convert_var.get() == 1
+        do_reorganize = self.reorganize_var.get() == 1
+        do_rename = self.rename_var.get() == 1
+        play_sound = self.play_sound_var.get() == 1
+        sound_repeat = int(self.sound_repeat_entry.get())
+        do_shutdown = self.shutdown_var.get() == 1
+        shutdown_delay = int(self.shutdown_delay_entry.get()) * 60
 
         temp_folder = os.path.join(self.parent_dir, "temp")
-        total_steps = self._count_steps()
-        current_step = 0
 
-        # Optional Terminal Output for logging
-        print_header("Batch Rename and Converter UI Running")
+        try:
+            total_steps = self._count_steps(do_convert, do_reorganize, do_rename)
+            current_step = 0
 
-        if self.convert_var.get() == 1:
-            current_step += 1
-            print_step(current_step, total_steps, "Converting images...")
-            self._update_detail_progress(0) # Hide/reset detail bar
-            
-            # Convert Images
-            batch_convert_images(
-                input_folder, temp_folder, quality, resolution,
-                status_callback=self._update_status,
-                progress_callback=self._update_overall_progress
-            )
+            print_header("Batch Rename and Converter UI Running")
 
-            current_step += 1
-            print_step(current_step, total_steps, "Converting videos...")
-            
-            # Convert Videos
-            batch_convert_videos(
-                input_folder, temp_folder, preset_file,
-                status_callback=self._update_status,
-                progress_callback=self._update_overall_progress,
-                detail_progress_callback=self._update_detail_progress,
-                stats_callback=self._update_stats
-            )
-            self._update_stats("")  # Clear stats after video conversion
-        else:
-            self._update_status("Copying files...")
-            shutil.copytree(input_folder, temp_folder, dirs_exist_ok=True)
+            if do_convert:
+                current_step += 1
+                print_step(current_step, total_steps, "Converting images...")
+                self._update_detail_progress(0)
+                
+                batch_convert_images(
+                    input_folder, temp_folder, quality, resolution,
+                    status_callback=self._update_status,
+                    progress_callback=self._update_overall_progress,
+                    detail_progress_callback=self._update_detail_progress,
+                    stats_callback=self._update_stats
+                )
 
-        self._update_detail_progress(0) # Reset detail bar for remaining non-detail steps
+                current_step += 1
+                print_step(current_step, total_steps, "Converting videos...")
+                self._update_detail_progress(0)
+                
+                batch_convert_videos(
+                    input_folder, temp_folder, preset_file,
+                    status_callback=self._update_status,
+                    progress_callback=self._update_overall_progress,
+                    detail_progress_callback=self._update_detail_progress,
+                    stats_callback=self._update_stats
+                )
+                self._update_stats("")
+            else:
+                self._update_status("Copying files...")
+                shutil.copytree(input_folder, temp_folder, dirs_exist_ok=True)
 
-        if self.reorganize_var.get():
-            current_step += 1
-            print_step(current_step, total_steps, "Reorganizing files...")
-            self._update_overall_progress(current_step / total_steps)
-            reorganize_files(temp_folder, status_callback=self._update_status)
+            self._update_detail_progress(0)
 
-        if self.rename_var.get():
-            current_step += 1
-            print_step(current_step, total_steps, "Renaming files...")
-            self._update_overall_progress(current_step / total_steps)
-            rename_files(temp_folder, status_callback=self._update_status)
+            if do_reorganize:
+                current_step += 1
+                print_step(current_step, total_steps, "Reorganizing files...")
+                self._update_overall_progress(current_step / total_steps)
+                reorganize_files(temp_folder, status_callback=self._update_status)
 
-        # Move results from temp folder to output folder
-        self._update_status("Finalizing output...")
-        for item in os.listdir(temp_folder):
-            shutil.move(os.path.join(temp_folder, item), output_folder)
+            if do_rename:
+                current_step += 1
+                print_step(current_step, total_steps, "Renaming files...")
+                self._update_overall_progress(current_step / total_steps)
+                rename_files(temp_folder, status_callback=self._update_status)
 
-        shutil.rmtree(temp_folder)
+            # Move results from temp folder to output folder
+            self._update_status("Finalizing output...")
+            if os.path.isdir(temp_folder):
+                for item in os.listdir(temp_folder):
+                    src = os.path.join(temp_folder, item)
+                    dst = os.path.join(output_folder, item)
+                    if os.path.isdir(dst):
+                        shutil.rmtree(dst)
+                    elif os.path.isfile(dst):
+                        os.remove(dst)
+                    shutil.move(src, output_folder)
 
-        # Summary
-        elapsed = time.time() - start_time
-        minutes, seconds = divmod(int(elapsed), 60)
-        time_str = f"{minutes:02d}:{seconds:02d}"
+            if os.path.isdir(temp_folder):
+                shutil.rmtree(temp_folder)
 
-        self._update_status(f"✓ Processing complete in {time_str}!")
-        self._update_overall_progress(1.0)
-        
-        # Restore Start Button in GUI thread
-        self.after(0, lambda: self.start_processing_button.configure(state="normal"))
-        print_success("Processing complete.")
+            # Summary
+            elapsed = time.time() - start_time
+            minutes, seconds = divmod(int(elapsed), 60)
+            time_str = f"{minutes:02d}:{seconds:02d}"
+
+            self._update_status(f"✓ Processing complete in {time_str}!")
+            self._update_overall_progress(1.0)
+            print_success("Processing complete.")
+
+        except Exception as e:
+            error_msg = f"✗ Error: {e}"
+            self._update_status(error_msg)
+            print_error(f"Processing failed: {e}")
+            import traceback
+            print_error(traceback.format_exc())
+
+        finally:
+            self.after(0, lambda: self.start_processing_button.configure(state="normal"))
 
         # Post-processing options
-        if self.play_sound_var.get() == 1:
-            sound_repeat = int(self.sound_repeat_entry.get())
+        if play_sound:
             for _ in range(sound_repeat):
                 winsound.PlaySound(os.path.join(self.current_dir, 'Complete.wav'), winsound.SND_FILENAME)
 
-        if self.shutdown_var.get() == 1:
-            shutdown_delay = int(self.shutdown_delay_entry.get()) * 60
+        if do_shutdown:
             os.system(f"shutdown /s /t {shutdown_delay}")
             self.after(0, lambda: self.cancel_shutdown_button.pack(padx=20, pady=5, fill="x"))
 

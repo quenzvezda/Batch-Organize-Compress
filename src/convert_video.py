@@ -2,7 +2,7 @@ import os
 import re
 import subprocess
 from file_utils import collect_files, prepare_output_path
-from console import print_success, print_error
+from console import print_success, print_error, print_warning
 
 VIDEO_EXTENSIONS = ('.mp4', '.avi', '.mov', '.mkv')
 
@@ -24,14 +24,19 @@ def apply_metadata(metadata_file, output_video_path):
     with open(metadata_file, "r") as file:
         creation_time = file.readline().strip()
 
+    if not creation_time:
+        print_warning(f"No creation_time metadata found for {os.path.basename(output_video_path)}, skipping metadata apply.")
+        return
+
+    temp_path = output_video_path + "_temp.mp4"
     command = [
         "ffmpeg", "-i", output_video_path, "-c", "copy",
         "-metadata", f"creation_time={creation_time}", "-y",
-        output_video_path + "_temp.mp4"
+        temp_path
     ]
     subprocess.run(command, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT, creationflags=subprocess.CREATE_NO_WINDOW)
     os.remove(output_video_path)
-    os.rename(output_video_path + "_temp.mp4", output_video_path)
+    os.rename(temp_path, output_video_path)
 
 
 HANDBRAKE_STATS_RE = re.compile(r"(\d+\.\d+\s*fps).*?(ETA\s+\d+h\d+m\d+s)")
@@ -87,12 +92,20 @@ def convert_video_with_progress(input_path, output_path, preset_file,
             stats_callback("Completed")
 
         apply_metadata(metadata_file, output_path)
-        os.remove(metadata_file)
 
-    except subprocess.CalledProcessError as e:
-        print_error(f"Error converting video {input_path}: {e}")
+    except Exception as e:
+        print_error(f"Error converting video {file_name}: {e}")
         if status_callback:
             status_callback(f"Error converting {file_name}")
+        return False
+    finally:
+        if os.path.exists(metadata_file):
+            try:
+                os.remove(metadata_file)
+            except OSError:
+                pass
+
+    return True
 
 
 def batch_convert_videos(input_folder, output_folder, preset_file,
@@ -109,18 +122,33 @@ def batch_convert_videos(input_folder, output_folder, preset_file,
         print_success("No videos to convert.")
         return
 
-    for i, input_path in enumerate(video_files, start=1):
-        output_path = prepare_output_path(input_path, input_folder, output_folder, '.mp4')
+    failed_count = 0
 
-        convert_video_with_progress(
-            input_path, output_path, preset_file,
-            status_callback, detail_progress_callback, stats_callback
-        )
-        print_success(f"Successfully converted: {os.path.basename(input_path)}")
+    for i, input_path in enumerate(video_files, start=1):
+        try:
+            output_path = prepare_output_path(input_path, input_folder, output_folder, '.mp4')
+
+            success = convert_video_with_progress(
+                input_path, output_path, preset_file,
+                status_callback, detail_progress_callback, stats_callback
+            )
+
+            if success:
+                print_success(f"Successfully converted: {os.path.basename(input_path)}")
+            else:
+                failed_count += 1
+        except Exception as e:
+            failed_count += 1
+            print_error(f"Unexpected error processing {os.path.basename(input_path)}: {e}")
 
         if progress_callback:
             progress_callback(i / total_videos)
 
+    summary = f"Converted {total_videos - failed_count}/{total_videos} videos."
+    if failed_count > 0:
+        summary += f" ({failed_count} failed)"
+        print_warning(summary)
+    else:
+        print_success(summary)
     if status_callback:
-        status_callback(f"Converted {total_videos} videos.")
-    print_success(f"Converted {total_videos} videos.")
+        status_callback(summary)
