@@ -142,7 +142,8 @@ def convert_video_with_progress(input_path, output_path, preset_file,
 def batch_convert_videos(input_folder, output_folder, preset_file,
                          status_callback=None, progress_callback=None, detail_progress_callback=None,
                          stats_callback=None, folder_callback=None,
-                         file_list=None, pause_controller=None):
+                         file_list=None, pause_controller=None,
+                         remaining_tracker=None):
     """
     Konversi semua video dalam folder input ke folder output.
 
@@ -166,6 +167,9 @@ def batch_convert_videos(input_folder, output_folder, preset_file,
     remaining: list = []
 
     for i, input_path in enumerate(video_files):
+        # Update mutable tracker so on_paused closure sees the precise remaining list
+        if remaining_tracker is not None:
+            remaining_tracker[:] = video_files[i:]
         # Pause / stop checkpoint — checked before processing each video
         if pause_controller:
             should_stop = pause_controller.check_and_wait()

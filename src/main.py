@@ -700,6 +700,13 @@ class App(ctk.CTk):
                 self.pause_controller = pc
 
                 def _on_paused_save():
+                    # Use live trackers when available — they hold the precise
+                    # remaining list at the exact pause checkpoint inside the
+                    # batch function (before check_and_wait unblocks).
+                    if _img_tracker:
+                        session["remaining_images"] = list(_img_tracker)
+                    if _vid_tracker:
+                        session["remaining_videos"] = list(_vid_tracker)
                     # Update snapshot with latest counts before saving
                     session["img_success"] = img_success
                     session["img_failed"] = img_failed
@@ -709,6 +716,12 @@ class App(ctk.CTk):
                     self._enter_paused_ui()
 
                 pc.on_paused = _on_paused_save
+
+                # Mutable trackers — updated in-place inside batch functions
+                # before each check_and_wait() so _on_paused_save always sees
+                # the correct remaining list at the exact pause point.
+                _img_tracker: list = []
+                _vid_tracker: list = []
 
                 # ── Convert images ────────────────────────────────────────────
                 if has_images and remaining_images:
@@ -733,6 +746,7 @@ class App(ctk.CTk):
                             folder_callback=self._update_folder,
                             file_list=remaining_images,
                             pause_controller=pc,
+                            remaining_tracker=_img_tracker,
                         )
                         img_success += s
                         img_failed += f
@@ -764,6 +778,7 @@ class App(ctk.CTk):
                             folder_callback=self._update_folder,
                             file_list=remaining_videos,
                             pause_controller=pc,
+                            remaining_tracker=_vid_tracker,
                         )
                         vid_success += s
                         vid_failed += f

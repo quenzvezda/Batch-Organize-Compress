@@ -48,7 +48,8 @@ def _format_eta(seconds):
 def batch_convert_images(input_folder, output_folder, quality, max_resolution,
                          status_callback=None, progress_callback=None,
                          detail_progress_callback=None, stats_callback=None,
-                         folder_callback=None, file_list=None, pause_controller=None):
+                         folder_callback=None, file_list=None, pause_controller=None,
+                         remaining_tracker=None):
     """
     Konversi semua gambar dalam folder input ke folder output.
 
@@ -74,6 +75,9 @@ def batch_convert_images(input_folder, output_folder, quality, max_resolution,
     remaining: list = []
 
     for i, input_path in enumerate(image_files):
+        # Update mutable tracker so on_paused closure sees the precise remaining list
+        if remaining_tracker is not None:
+            remaining_tracker[:] = image_files[i:]
         # Pause / stop checkpoint — checked before processing each file
         if pause_controller:
             should_stop = pause_controller.check_and_wait()
