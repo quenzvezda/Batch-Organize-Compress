@@ -1,0 +1,21 @@
+- [DONE] Harusnya total progres bar menampilkan 50% phase konversi gambar 50% phase konversi video. tapi ada pengecualian jika tidak di temukan video pada proses / batch tersebut, maka phase gambar akan menggunakan 100%, begitu juga sebaliknya jika hanya video maka progres barnya 100% untuk video.
+- [DONE] Logs dipisahkan per file log per-run, bisa gunakan timestamp started task batchnya
+- [DONE] Pada log buat kayak summary log, misal all x files successfully converted, dan menampilkan jumlah berapa yang error
+- [DONE] Ini improvement cukup menarik, jadi diakhir proses/batch selesai, terutama jika task "Convert" nyala / terceklis. Maka dibagian bawah total progres bar misal tampilkan teks Successfully Converted this batch from x GB to x GB all x Images, x Videos (untuk format log anda bisa buat sendiri sekreatif anda yang bagus secara UI/UX).
+- Ada fitur jika smart yang bisa deteksi jika ada folder A,B,C,D,E misal folder D salah satu filenya ada yang gagal, tapi file lain berhasil pada folder A,B,C,E maka lanjutkan proses selanjutnya seperti re-organize dan rename. tapi folder yang ada gagalnya pindahkan ke folder "failed" pada root project.
+Lalu ada fitur tambahan, jika folder sudah selesai di proses pindahkan ke folder "completed" di root project, yang hasil konversi gagal tadi biarkan nyangkut di temp saja, tapi folder input di split pindah folder "completed" dan "failed". tambahkan 2 folder itu juga pada gitignore.
+Jadi folder input akan selalu kosong karena diakhir proses mau batchnya gagal atau berhasil pasti akan dipindahkan.
+- Tampilkan folder parent mana yang sedang di proses, kalau sekarang pada UI cuma menampilkan {nama file}.extension entah lagi konversi gambar atau lagi encode video. tapi user tidak tau itu ada di folder mana terutama parentnya, jadi saran saya tambahkan diatasnya itu Folder /{nama parent folder} tidak perlu sampai sub folder di dalam parentnya
+- UI tidak bisa diubah" confignya seperti ganti path input/output, check/uncheck dan lainnya ketika proses batch masih berjalan.
+
+# Bagian yang perlu brainstorming dan riset dan butuh clarifying
+- Buat fitur Pause/Resume
+ Fitur ini terlihat mudah apalagi pada phase convert gambar yang penting kita bisa menyimpan file gambar terakhir yang sudah di convert dan melanjutkan dan masih menyimpan file-file mana saja yang belum diconvert. jika user ditengah jalan convert gambar pause maka kita tinggal queue sampai image selesai di convert baru di pause.
+ Yang jadi masalah adalah video, kalau gambar terasa instant apalagi dengan PC modern sekarang, tapi kalau video bisa butuh puluhan detik hingga menit. Maka dari itu anda perlu riset apakah handbrake support pause/resume saat encoding ? seberapa rawan filenya akan corrupt ?
+ Lalu apakah kita bisa pausenya itu bahkan, ketika aplikasinya di tutup, masih bisa di resume, selama session / statenya ada dan folder, input dan temp tidak berubah (mungkin butuh step verifying sebelum lanjut konversi)
+- Fitur auto extract jika ada file 7z, rar, zip dan lainnya yang memiliki password maupun tidak
+Jadi folder input bisa saja berisi file rar, nah aplikasi bisa otomatis melakukan auto extract dengan logika Extract to (seperti di winrar) maksudnya adalah, misal di folder input ada ABC.rar nah ketika batch dimulai sistem mendeteksi ada rar tersebut dan melakukan extract ke temp dengan folder ABC.
+Tapikan bisa jadi ada beberapa rar yang ada passwordnya, nah saya mau buat kayak storage password gitu, maksudnya adalah kumpulan password" yang bisa di try oleh aplikasi, karena bisa jadi passwordnya beda-beda.
+Jika ada file rar yang gagal di extract karena password salah padahal sudah dicoba semua dari storage password tampilkan di log, dan pada UInya kayak tampilkan theres failed extract atau apa gitu yang informatif.
+
+Bagian ini buatkan improvement-research.md saja, untuk liat plan detail atau ada opsi-opsinya

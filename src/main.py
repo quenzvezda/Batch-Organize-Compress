@@ -14,6 +14,7 @@ from convert_video import batch_convert_videos, VIDEO_EXTENSIONS
 from file_utils import build_conversion_summary, collect_files, format_size, get_total_size
 from console import print_header, print_step, print_success, print_error, print_summary, setup_run_log
 from pause_controller import PauseController
+from session_state import save_session, load_session, clear_session, session_exists, verify_session
 
 # Set CustomTkinter theme
 ctk.set_appearance_mode("System")  # Modes: "System" (standard), "Dark", "Light"
@@ -35,6 +36,11 @@ class App(ctk.CTk):
         self.output_folder_path = os.path.join(self.parent_dir, "output")
         os.makedirs(self.input_folder_path, exist_ok=True)
         os.makedirs(self.output_folder_path, exist_ok=True)
+
+        # Session persistence
+        _sessions_dir = os.path.join(self.parent_dir, "sessions")
+        os.makedirs(_sessions_dir, exist_ok=True)
+        self._session_path = os.path.join(_sessions_dir, "session.json")
 
         # Variables
         self.reorganize_var = ctk.IntVar(value=1)
@@ -65,6 +71,9 @@ class App(ctk.CTk):
             self.play_sound_check, self.sound_repeat_entry,
             self.shutdown_check, self.shutdown_delay_entry,
         ]
+
+        # Check for a saved pause session after the window is ready
+        self.after(100, self._check_for_saved_session)
 
     # ── UI Construction ──────────────────────────────────────────────
 
@@ -329,6 +338,109 @@ class App(ctk.CTk):
             else:
                 self._update_status("Log directory not found.")
 
+    def _check_for_saved_session(self):
+        """Called once after window is shown.  If a saved session exists,
+        offer the user the option to resume or discard it."""
+        if not session_exists(self._session_path):
+            return
+
+        state = load_session(self._session_path)
+        if state is None:
+            # Corrupt / unreadable — silently discard
+            clear_session(self._session_path)
+            return
+
+        paused_at = state.get("paused_at", "unknown time")
+        remaining_imgs = len(state.get("remaining_images", []))
+        remaining_vids = len(state.get("remaining_videos", []))
+
+        msg = (
+            f"A paused batch was found from {paused_at}.\n\n"
+            f"  Remaining images : {remaining_imgs}\n"
+            f"  Remaining videos : {remaining_vids}\n\n"
+            "Resume where you left off?"
+        )
+        want_resume = messagebox.askyesno("Resume Paused Batch", msg, icon="question")
+
+        if not want_resume:
+            self._discard_saved_session(state)
+            return
+
+        # Verify the session is still intact before resuming
+        issues = verify_session(state)
+        if issues:
+            issue_text = "\n".join(f"  • {i}" for i in issues)
+            messagebox.showerror(
+                "Cannot Resume",
+                f"The saved session cannot be resumed:\n\n{issue_text}\n\n"
+                "The session will be discarded.",
+            )
+            self._discard_saved_session(state)
+            return
+
+        self._resume_from_saved_session(state)
+
+    def _discard_saved_session(self, state: dict):
+        """Clear session file and delete the temp folder from the interrupted run."""
+        clear_session(self._session_path)
+        temp_folder = state.get("temp_folder", "")
+        if temp_folder and os.path.isdir(temp_folder):
+            try:
+                shutil.rmtree(temp_folder)
+            except Exception:
+                pass
+
+    def _resume_from_saved_session(self, state: dict):
+        """Populate the GUI with config from the saved session and
+        launch _process_files in resume mode (skip temp-dir wipe)."""
+        # Restore config fields into GUI widgets
+        self.input_folder_entry.delete(0, "end")
+        self.input_folder_entry.insert(0, state.get("input_folder", ""))
+        self.output_folder_entry.delete(0, "end")
+        self.output_folder_entry.insert(0, state.get("output_folder", ""))
+        self.preset_file_entry.delete(0, "end")
+        self.preset_file_entry.insert(0, state.get("preset_file", ""))
+        self.quality_entry.delete(0, "end")
+        self.quality_entry.insert(0, str(state.get("quality", 85)))
+        res = state.get("resolution", [2000, 2000])
+        self.resolution_x_entry.delete(0, "end")
+        self.resolution_x_entry.insert(0, str(res[0]))
+        self.resolution_y_entry.delete(0, "end")
+        self.resolution_y_entry.insert(0, str(res[1]))
+
+        self.reorganize_var.set(1 if state.get("do_reorganize", True) else 0)
+        self.rename_var.set(1 if state.get("do_rename", True) else 0)
+        self.convert_var.set(1 if state.get("do_convert", True) else 0)
+        self.play_sound_var.set(1 if state.get("play_sound", True) else 0)
+        self.sound_repeat_entry.delete(0, "end")
+        self.sound_repeat_entry.insert(0, str(state.get("sound_repeat", 1)))
+        self.shutdown_var.set(1 if state.get("do_shutdown", False) else 0)
+        self.shutdown_delay_entry.delete(0, "end")
+        self.shutdown_delay_entry.insert(0, str(state.get("shutdown_delay_minutes", 1)))
+
+        # Update the summary label to show we're resuming
+        self._update_summary(
+            f"▶ Resuming paused batch — "
+            f"{len(state.get('remaining_images', []))} images, "
+            f"{len(state.get('remaining_videos', []))} videos remaining",
+            color="#F59E0B",
+        )
+
+        # Launch the batch thread in resume mode
+        self._batch_state = "running"
+        self.start_processing_button.configure(state="disabled", text="PROCESSING...")
+        self._pause_btn.grid()
+        self._force_stop_btn.grid_remove()
+        self._set_ui_locked(True)
+        self.overall_progress.set(0)
+        self.detail_progress.set(0)
+        self.folder_label.configure(text="")
+
+        processing_thread = threading.Thread(
+            target=self._process_files, kwargs={"resume_session": state}, daemon=True
+        )
+        processing_thread.start()
+
     def _start_processing(self):
         """Launch a fresh batch from the beginning."""
         self._batch_state = "running"
@@ -457,38 +569,61 @@ class App(ctk.CTk):
             steps += 1
         return steps
 
-    def _process_files(self):
+    def _process_files(self, resume_session: dict | None = None):
         start_time = time.time()
-        run_id = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+        is_resuming = resume_session is not None
 
-        # Read all GUI values upfront (avoid thread-safety issues with Tk)
-        input_folder = self.input_folder_entry.get()
-        output_folder = self.output_folder_entry.get()
-        quality = int(self.quality_entry.get())
-        resolution_x = int(self.resolution_x_entry.get())
-        resolution_y = int(self.resolution_y_entry.get())
-        resolution = (resolution_x, resolution_y)
-        preset_file = self.preset_file_entry.get()
-        do_convert = self.convert_var.get() == 1
-        do_reorganize = self.reorganize_var.get() == 1
-        do_rename = self.rename_var.get() == 1
-        play_sound = self.play_sound_var.get() == 1
-        sound_repeat = int(self.sound_repeat_entry.get())
-        do_shutdown = self.shutdown_var.get() == 1
-        shutdown_delay = int(self.shutdown_delay_entry.get()) * 60
+        # ── Config: prefer saved session values over live GUI when resuming ──
+        if is_resuming:
+            rs = resume_session
+            run_id = rs.get("run_id", datetime.now().strftime("%Y-%m-%d_%H-%M-%S"))
+            input_folder = rs["input_folder"]
+            output_folder = rs["output_folder"]
+            quality = rs.get("quality", 85)
+            resolution = tuple(rs.get("resolution", [2000, 2000]))
+            preset_file = rs.get("preset_file", "")
+            do_convert = rs.get("do_convert", True)
+            do_reorganize = rs.get("do_reorganize", True)
+            do_rename = rs.get("do_rename", True)
+            play_sound = rs.get("play_sound", True)
+            sound_repeat = rs.get("sound_repeat", 1)
+            do_shutdown = rs.get("do_shutdown", False)
+            shutdown_delay = rs.get("shutdown_delay_minutes", 1) * 60
+        else:
+            run_id = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+            input_folder = self.input_folder_entry.get()
+            output_folder = self.output_folder_entry.get()
+            quality = int(self.quality_entry.get())
+            resolution_x = int(self.resolution_x_entry.get())
+            resolution_y = int(self.resolution_y_entry.get())
+            resolution = (resolution_x, resolution_y)
+            preset_file = self.preset_file_entry.get()
+            do_convert = self.convert_var.get() == 1
+            do_reorganize = self.reorganize_var.get() == 1
+            do_rename = self.rename_var.get() == 1
+            play_sound = self.play_sound_var.get() == 1
+            sound_repeat = int(self.sound_repeat_entry.get())
+            do_shutdown = self.shutdown_var.get() == 1
+            shutdown_delay = int(self.shutdown_delay_entry.get()) * 60
 
         temp_folder = os.path.join(self.parent_dir, "temp")
 
         # Setup per-run log file
         setup_run_log(run_id)
 
-        # Track conversion stats
-        img_success, img_failed = 0, 0
-        vid_success, vid_failed = 0, 0
-        input_convert_size = 0
+        # Track conversion stats (seed from saved session if resuming)
+        img_success = resume_session.get("img_success", 0) if is_resuming else 0
+        img_failed = resume_session.get("img_failed", 0) if is_resuming else 0
+        vid_success = resume_session.get("vid_success", 0) if is_resuming else 0
+        vid_failed = resume_session.get("vid_failed", 0) if is_resuming else 0
+        input_convert_size = resume_session.get("input_convert_size", 0) if is_resuming else 0
         output_convert_size = 0
 
         pc: PauseController | None = None
+
+        # Live session dict — updated before every batch call so that on_paused
+        # always saves the most recent remaining-file lists.
+        session: dict = {}
 
         try:
             total_steps = self._count_steps(do_convert, do_reorganize, do_rename)
@@ -496,19 +631,31 @@ class App(ctk.CTk):
 
             print_header("Batch Rename and Converter UI Running")
 
-            if os.path.isdir(temp_folder):
+            # Only wipe temp on fresh start; resuming reuses existing temp output
+            if not is_resuming and os.path.isdir(temp_folder):
                 shutil.rmtree(temp_folder)
 
             if do_convert:
                 current_step += 1
                 print_step(current_step, total_steps, "Converting files...")
 
-                # Count files to determine progress bar weights
-                input_image_files = collect_files(input_folder, IMAGE_EXTENSIONS)
-                input_video_files = collect_files(input_folder, VIDEO_EXTENSIONS)
-                image_count = len(input_image_files)
-                video_count = len(input_video_files)
-                input_convert_size = get_total_size(input_image_files + input_video_files)
+                if is_resuming:
+                    # Restore file lists from saved session
+                    remaining_images = list(resume_session.get("remaining_images", []))
+                    remaining_videos = list(resume_session.get("remaining_videos", []))
+                    image_count = resume_session.get("image_count", len(remaining_images))
+                    video_count = resume_session.get("video_count", len(remaining_videos))
+                    input_convert_size = resume_session.get("input_convert_size", 0)
+                else:
+                    # Fresh start — collect everything
+                    all_images = collect_files(input_folder, IMAGE_EXTENSIONS)
+                    all_videos = collect_files(input_folder, VIDEO_EXTENSIONS)
+                    remaining_images = list(all_images)
+                    remaining_videos = list(all_videos)
+                    image_count = len(all_images)
+                    video_count = len(all_videos)
+                    input_convert_size = get_total_size(all_images + all_videos)
+
                 has_images = image_count > 0
                 has_videos = video_count > 0
 
@@ -519,19 +666,58 @@ class App(ctk.CTk):
                 else:
                     img_weight, vid_weight = 0.0, 1.0
 
-                # Create PauseController for this run
+                # Build session dict for pause-persistence
+                session = {
+                    "version": 1,
+                    "run_id": run_id,
+                    "input_folder": input_folder,
+                    "output_folder": output_folder,
+                    "temp_folder": temp_folder,
+                    "preset_file": preset_file,
+                    "quality": quality,
+                    "resolution": list(resolution),
+                    "do_convert": do_convert,
+                    "do_reorganize": do_reorganize,
+                    "do_rename": do_rename,
+                    "play_sound": play_sound,
+                    "sound_repeat": sound_repeat,
+                    "do_shutdown": do_shutdown,
+                    "shutdown_delay_minutes": shutdown_delay // 60,
+                    "remaining_images": remaining_images,
+                    "remaining_videos": remaining_videos,
+                    "img_success": img_success,
+                    "img_failed": img_failed,
+                    "vid_success": vid_success,
+                    "vid_failed": vid_failed,
+                    "image_count": image_count,
+                    "video_count": video_count,
+                    "input_convert_size": input_convert_size,
+                }
+
+                # Create PauseController — on_paused saves the live session dict
                 pc = PauseController()
-                pc.on_paused = self._enter_paused_ui
                 pc.on_resumed = self._enter_running_ui
                 self.pause_controller = pc
 
-                # Convert images — while loop for pause/resume support
-                if has_images:
+                def _on_paused_save():
+                    # Update snapshot with latest counts before saving
+                    session["img_success"] = img_success
+                    session["img_failed"] = img_failed
+                    session["vid_success"] = vid_success
+                    session["vid_failed"] = vid_failed
+                    save_session(session, self._session_path)
+                    self._enter_paused_ui()
+
+                pc.on_paused = _on_paused_save
+
+                # ── Convert images ────────────────────────────────────────────
+                if has_images and remaining_images:
                     self._update_detail_progress(0)
-                    remaining_images = list(input_image_files)
                     while remaining_images:
                         already_done = image_count - len(remaining_images)
                         batch_count = len(remaining_images)
+                        # Keep session remaining list current before each batch
+                        session["remaining_images"] = remaining_images
 
                         def img_progress(p, done=already_done, bc=batch_count):
                             self._update_overall_progress(
@@ -550,17 +736,19 @@ class App(ctk.CTk):
                         )
                         img_success += s
                         img_failed += f
+                        session["img_success"] = img_success
+                        session["img_failed"] = img_failed
+                        session["remaining_images"] = remaining_images
                         if remaining_images:
-                            # Force-stop triggered — wait for resume signal
                             pc.pause_pipeline()
 
-                # Convert videos — while loop for pause/resume support
-                if has_videos:
+                # ── Convert videos ────────────────────────────────────────────
+                if has_videos and remaining_videos:
                     self._update_detail_progress(0)
-                    remaining_videos = list(input_video_files)
                     while remaining_videos:
                         already_done = video_count - len(remaining_videos)
                         batch_count = len(remaining_videos)
+                        session["remaining_videos"] = remaining_videos
 
                         def vid_progress(p, done=already_done, bc=batch_count):
                             self._update_overall_progress(
@@ -579,6 +767,9 @@ class App(ctk.CTk):
                         )
                         vid_success += s
                         vid_failed += f
+                        session["vid_success"] = vid_success
+                        session["vid_failed"] = vid_failed
+                        session["remaining_videos"] = remaining_videos
                         if remaining_videos:
                             pc.pause_pipeline()
 
@@ -670,6 +861,10 @@ class App(ctk.CTk):
             if pc:
                 pc.reset()
             self.pause_controller = None
+            # Session file: clear on normal completion / error.
+            # It is kept alive only while the batch is paused.
+            if self._batch_state != "paused":
+                clear_session(self._session_path)
             self._reset_to_idle_ui()
 
         # Post-processing options
