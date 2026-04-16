@@ -1,7 +1,7 @@
 import os
 import re
 import subprocess
-from file_utils import collect_files, prepare_output_path
+from file_utils import collect_files, prepare_output_path, get_parent_folder_name
 from console import print_success, print_error, print_warning
 
 VIDEO_EXTENSIONS = ('.mp4', '.avi', '.mov', '.mkv')
@@ -134,7 +134,8 @@ def convert_video_with_progress(input_path, output_path, preset_file,
 
 
 def batch_convert_videos(input_folder, output_folder, preset_file,
-                         status_callback=None, progress_callback=None, detail_progress_callback=None, stats_callback=None):
+                         status_callback=None, progress_callback=None, detail_progress_callback=None, stats_callback=None,
+                         folder_callback=None):
     """
     Konversi semua video dalam folder input ke folder output.
     Returns (success_count, failed_count).
@@ -153,6 +154,10 @@ def batch_convert_videos(input_folder, output_folder, preset_file,
     for i, input_path in enumerate(video_files, start=1):
         try:
             output_path = prepare_output_path(input_path, input_folder, output_folder, '.mp4')
+
+            parent_folder = get_parent_folder_name(input_path, input_folder)
+            if folder_callback:
+                folder_callback(parent_folder)
 
             success = convert_video_with_progress(
                 input_path, output_path, preset_file,

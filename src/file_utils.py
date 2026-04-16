@@ -69,6 +69,21 @@ def build_conversion_summary(input_size, output_size, image_count, video_count, 
     return summary_text, summary_color
 
 
+def get_parent_folder_name(file_path, input_folder):
+    """
+    Return the first path segment of file_path relative to input_folder.
+    This is the top-level "album" folder name the file lives in.
+
+    :param file_path: Absolute path of the file.
+    :param input_folder: Root input folder.
+    :return: First relative path segment (e.g. album folder name), or the
+             filename itself if the file sits directly in input_folder.
+    """
+    rel = os.path.relpath(file_path, input_folder)
+    parts = rel.split(os.sep)
+    return parts[0]
+
+
 def prepare_output_path(input_path, input_folder, output_folder, new_ext):
     """
     Build the output file path mirroring the input folder structure,

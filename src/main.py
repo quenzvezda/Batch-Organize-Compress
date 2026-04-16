@@ -51,6 +51,16 @@ class App(ctk.CTk):
         self._build_action_buttons()
         self._build_progress_frame()
 
+        # Collected list of all widgets to disable during processing
+        self._lockable_widgets: list = [
+            self.input_folder_entry, self.output_folder_entry, self.preset_file_entry,
+            self._browse_input_btn, self._browse_output_btn, self._browse_preset_btn,
+            self.reorganize_check, self.rename_check, self.convert_check,
+            self.quality_entry, self.resolution_x_entry, self.resolution_y_entry,
+            self.play_sound_check, self.sound_repeat_entry,
+            self.shutdown_check, self.shutdown_delay_entry,
+        ]
+
     # ── UI Construction ──────────────────────────────────────────────
 
     def _build_header(self):
@@ -66,7 +76,8 @@ class App(ctk.CTk):
         self.input_folder_entry = ctk.CTkEntry(frame, width=350)
         self.input_folder_entry.grid(row=0, column=1, padx=10, pady=10)
         self.input_folder_entry.insert(0, self.input_folder_path)
-        ctk.CTkButton(frame, text="Browse", width=80, command=self._browse_input_folder).grid(row=0, column=2, padx=(0, 5))
+        self._browse_input_btn = ctk.CTkButton(frame, text="Browse", width=80, command=self._browse_input_folder)
+        self._browse_input_btn.grid(row=0, column=2, padx=(0, 5))
         ctk.CTkButton(frame, text="Open", width=60, fg_color="gray", hover_color="dim gray",
                       command=lambda: self._explore_folder(self.input_folder_entry.get())).grid(row=0, column=3, padx=(0, 10))
 
@@ -75,7 +86,8 @@ class App(ctk.CTk):
         self.output_folder_entry = ctk.CTkEntry(frame, width=350)
         self.output_folder_entry.grid(row=1, column=1, padx=10, pady=10)
         self.output_folder_entry.insert(0, self.output_folder_path)
-        ctk.CTkButton(frame, text="Browse", width=80, command=self._browse_output_folder).grid(row=1, column=2, padx=(0, 5))
+        self._browse_output_btn = ctk.CTkButton(frame, text="Browse", width=80, command=self._browse_output_folder)
+        self._browse_output_btn.grid(row=1, column=2, padx=(0, 5))
         ctk.CTkButton(frame, text="Open", width=60, fg_color="gray", hover_color="dim gray",
                       command=lambda: self._explore_folder(self.output_folder_entry.get())).grid(row=1, column=3, padx=(0, 10))
 
@@ -84,15 +96,19 @@ class App(ctk.CTk):
         self.preset_file_entry = ctk.CTkEntry(frame, width=350)
         self.preset_file_entry.grid(row=2, column=1, padx=10, pady=10)
         self.preset_file_entry.insert(0, os.path.join(self.parent_dir, "config", "NVENC 1080p30 35Q.json"))
-        ctk.CTkButton(frame, text="Browse", width=80, command=self._browse_preset_file).grid(row=2, column=2, padx=(0, 5))
+        self._browse_preset_btn = ctk.CTkButton(frame, text="Browse", width=80, command=self._browse_preset_file)
+        self._browse_preset_btn.grid(row=2, column=2, padx=(0, 5))
 
     def _build_checkbox_frame(self):
         frame = ctk.CTkFrame(self, fg_color="transparent")
         frame.pack(padx=20, pady=5, fill="x")
 
-        ctk.CTkCheckBox(frame, text="Re-organize", variable=self.reorganize_var).pack(side="left", padx=(10, 20))
-        ctk.CTkCheckBox(frame, text="Rename", variable=self.rename_var).pack(side="left", padx=20)
-        ctk.CTkCheckBox(frame, text="Convert", variable=self.convert_var).pack(side="left", padx=20)
+        self.reorganize_check = ctk.CTkCheckBox(frame, text="Re-organize", variable=self.reorganize_var)
+        self.reorganize_check.pack(side="left", padx=(10, 20))
+        self.rename_check = ctk.CTkCheckBox(frame, text="Rename", variable=self.rename_var)
+        self.rename_check.pack(side="left", padx=20)
+        self.convert_check = ctk.CTkCheckBox(frame, text="Convert", variable=self.convert_var)
+        self.convert_check.pack(side="left", padx=20)
 
     def _build_settings_frame(self):
         frame = ctk.CTkFrame(self)
@@ -121,14 +137,16 @@ class App(ctk.CTk):
         frame.pack(padx=20, pady=5, fill="x")
 
         # Sound
-        ctk.CTkCheckBox(frame, text="Play Sound", variable=self.play_sound_var).grid(row=0, column=0, padx=10, pady=5, sticky="w")
+        self.play_sound_check = ctk.CTkCheckBox(frame, text="Play Sound", variable=self.play_sound_var)
+        self.play_sound_check.grid(row=0, column=0, padx=10, pady=5, sticky="w")
         self.sound_repeat_entry = ctk.CTkEntry(frame, width=40)
         self.sound_repeat_entry.grid(row=0, column=1, padx=5, pady=5)
         self.sound_repeat_entry.insert(0, "1")
         ctk.CTkLabel(frame, text="Times").grid(row=0, column=2, padx=5, pady=5, sticky="w")
 
         # Shutdown
-        ctk.CTkCheckBox(frame, text="Shutdown When Finish", variable=self.shutdown_var).grid(row=0, column=3, padx=(30, 10), pady=5, sticky="w")
+        self.shutdown_check = ctk.CTkCheckBox(frame, text="Shutdown When Finish", variable=self.shutdown_var)
+        self.shutdown_check.grid(row=0, column=3, padx=(30, 10), pady=5, sticky="w")
         self.shutdown_delay_entry = ctk.CTkEntry(frame, width=40)
         self.shutdown_delay_entry.grid(row=0, column=4, padx=5, pady=5)
         self.shutdown_delay_entry.insert(0, "1")
@@ -165,9 +183,16 @@ class App(ctk.CTk):
         self.progress_frame = ctk.CTkFrame(self)
         self.progress_frame.pack(padx=20, pady=10, fill="x")
 
-        # Top row: Status Label
+        # Top row: Current parent folder label
+        self.folder_label = ctk.CTkLabel(
+            self.progress_frame, text="",
+            font=ctk.CTkFont(size=11), text_color="gray",
+        )
+        self.folder_label.pack(pady=(10, 0), padx=10, anchor="w")
+
+        # Second row: Status Label
         self.status_label = ctk.CTkLabel(self.progress_frame, text="Ready", font=ctk.CTkFont(weight="bold"))
-        self.status_label.pack(pady=(10, 5), padx=10, anchor="w")
+        self.status_label.pack(pady=(2, 5), padx=10, anchor="w")
 
         # Second row: Overall Progress
         self.overall_progress = ctk.CTkProgressBar(self.progress_frame)
@@ -222,6 +247,10 @@ class App(ctk.CTk):
         # the .after method safely updates the GUI from a background thread
         self.after(0, lambda: self.status_label.configure(text=text))
 
+    def _update_folder(self, folder_name):
+        display = f"📁  {folder_name}" if folder_name else ""
+        self.after(0, lambda: self.folder_label.configure(text=display))
+
     def _update_overall_progress(self, percent):
         self.after(0, lambda: self.overall_progress.set(percent))
 
@@ -233,6 +262,10 @@ class App(ctk.CTk):
 
     def _update_summary(self, text, color="#10B981"):
         self.after(0, lambda: self.summary_label.configure(text=text, text_color=color))
+
+    def _set_ui_locked(self, locked: bool):
+        state = "disabled" if locked else "normal"
+        self.after(0, lambda: [w.configure(state=state) for w in self._lockable_widgets])
 
     # ── Actions ──────────────────────────────────────────────────────
 
@@ -269,8 +302,10 @@ class App(ctk.CTk):
 
     def _start_processing(self):
         self.start_processing_button.configure(state="disabled")
+        self._set_ui_locked(True)
         self.overall_progress.set(0)
         self.detail_progress.set(0)
+        self.folder_label.configure(text="")
         self.summary_label.configure(text="")
         
         processing_thread = threading.Thread(target=self._process_files)
@@ -356,7 +391,8 @@ class App(ctk.CTk):
                         status_callback=self._update_status,
                         progress_callback=img_progress,
                         detail_progress_callback=self._update_detail_progress,
-                        stats_callback=self._update_stats
+                        stats_callback=self._update_stats,
+                        folder_callback=self._update_folder,
                     )
 
                 # Convert videos
@@ -369,7 +405,8 @@ class App(ctk.CTk):
                         status_callback=self._update_status,
                         progress_callback=vid_progress,
                         detail_progress_callback=self._update_detail_progress,
-                        stats_callback=self._update_stats
+                        stats_callback=self._update_stats,
+                        folder_callback=self._update_folder,
                     )
 
                 if not has_images and not has_videos:
@@ -458,6 +495,8 @@ class App(ctk.CTk):
 
         finally:
             self.after(0, lambda: self.start_processing_button.configure(state="normal"))
+            self._set_ui_locked(False)
+            self._update_folder("")
 
         # Post-processing options
         if play_sound:

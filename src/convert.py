@@ -1,7 +1,7 @@
 from PIL import Image
 import os
 import time
-from file_utils import collect_files, prepare_output_path
+from file_utils import collect_files, prepare_output_path, get_parent_folder_name
 from console import print_success, print_error
 
 IMAGE_EXTENSIONS = ('.png', '.jpeg', '.jpg', '.bmp', '.gif')
@@ -47,7 +47,8 @@ def _format_eta(seconds):
 
 def batch_convert_images(input_folder, output_folder, quality, max_resolution,
                          status_callback=None, progress_callback=None,
-                         detail_progress_callback=None, stats_callback=None):
+                         detail_progress_callback=None, stats_callback=None,
+                         folder_callback=None):
     """
     Konversi semua gambar dalam folder input ke folder output.
     Returns (success_count, failed_count).
@@ -66,6 +67,9 @@ def batch_convert_images(input_folder, output_folder, quality, max_resolution,
 
     for i, input_path in enumerate(image_files, start=1):
         file_name = os.path.basename(input_path)
+        parent_folder = get_parent_folder_name(input_path, input_folder)
+        if folder_callback:
+            folder_callback(parent_folder)
         if status_callback:
             status_callback(f"Converting image: {file_name}")
 
