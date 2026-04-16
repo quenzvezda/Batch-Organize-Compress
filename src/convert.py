@@ -48,24 +48,39 @@ def _format_eta(seconds):
 def batch_convert_images(input_folder, output_folder, quality, max_resolution,
                          status_callback=None, progress_callback=None,
                          detail_progress_callback=None, stats_callback=None,
-                         folder_callback=None):
+                         folder_callback=None, file_list=None, pause_controller=None):
     """
     Konversi semua gambar dalam folder input ke folder output.
-    Returns (success_count, failed_count).
+
+    Args:
+        file_list: explicit list of input paths to process; if None, collected
+                   from input_folder.  Pass remaining files on resume.
+        pause_controller: PauseController instance for graceful/force-stop support.
+
+    Returns (success_count, failed_count, remaining_files).
+    remaining_files is empty on normal completion; non-empty after a force-stop.
     """
-    image_files = collect_files(input_folder, IMAGE_EXTENSIONS)
+    image_files = file_list if file_list is not None else collect_files(input_folder, IMAGE_EXTENSIONS)
     total_images = len(image_files)
 
     if total_images == 0:
         if status_callback:
             status_callback("No images to convert.")
         print_success("No images to convert.")
-        return 0, 0
+        return 0, 0, []
 
     cumulative_time = 0.0
     failed_count = 0
+    remaining: list = []
 
-    for i, input_path in enumerate(image_files, start=1):
+    for i, input_path in enumerate(image_files):
+        # Pause / stop checkpoint — checked before processing each file
+        if pause_controller:
+            should_stop = pause_controller.check_and_wait()
+            if should_stop:
+                remaining = image_files[i:]
+                break
+
         file_name = os.path.basename(input_path)
         parent_folder = get_parent_folder_name(input_path, input_folder)
         if folder_callback:
@@ -80,8 +95,8 @@ def batch_convert_images(input_folder, output_folder, quality, max_resolution,
 
         elapsed = time.perf_counter() - start_time
         cumulative_time += elapsed
-        avg_time = cumulative_time / i
-        remaining = (total_images - i) * avg_time
+        avg_time = cumulative_time / (i + 1)
+        eta_seconds = (total_images - (i + 1)) * avg_time
 
         if success:
             print_success(f"Successfully converted: {file_name}")
@@ -89,25 +104,25 @@ def batch_convert_images(input_folder, output_folder, quality, max_resolution,
             failed_count += 1
 
         if detail_progress_callback:
-            detail_progress_callback(i / total_images)
+            detail_progress_callback((i + 1) / total_images)
 
         if progress_callback:
-            progress_callback(i / total_images)
+            progress_callback((i + 1) / total_images)
 
         if stats_callback:
-            eta_str = _format_eta(remaining)
-            stats_callback(f"{i}/{total_images} | {eta_str}")
+            eta_str = _format_eta(eta_seconds)
+            stats_callback(f"{i + 1}/{total_images} | {eta_str}")
 
-    success_count = total_images - failed_count
+    success_count = (total_images - len(remaining)) - failed_count
 
-    if stats_callback:
-        stats_callback("")
+    if not remaining:
+        if stats_callback:
+            stats_callback("")
+        summary = f"Converted {success_count}/{total_images} images."
+        if failed_count > 0:
+            summary += f" ({failed_count} failed)"
+        if status_callback:
+            status_callback(summary)
+        print_success(summary)
 
-    summary = f"Converted {success_count}/{total_images} images."
-    if failed_count > 0:
-        summary += f" ({failed_count} failed)"
-    if status_callback:
-        status_callback(summary)
-    print_success(summary)
-
-    return success_count, failed_count
+    return success_count, failed_count, remaining

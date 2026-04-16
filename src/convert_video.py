@@ -49,7 +49,8 @@ def apply_metadata(metadata_file, output_video_path):
 
 
 def convert_video_with_progress(input_path, output_path, preset_file,
-                                status_callback=None, detail_progress_callback=None, stats_callback=None):
+                                status_callback=None, detail_progress_callback=None,
+                                stats_callback=None, pause_controller=None):
     metadata_file = os.path.splitext(input_path)[0] + ".txt"
     file_name = os.path.basename(input_path)
     process = None
@@ -67,6 +68,9 @@ def convert_video_with_progress(input_path, output_path, preset_file,
             encoding='utf-8', errors='replace', bufsize=1,
             creationflags=subprocess.CREATE_NO_WINDOW
         )
+
+        if pause_controller:
+            pause_controller.register_video(process, input_path, output_path)
 
         buffer = ""
         for char in iter(lambda: process.stdout.read(1), ""):
@@ -123,6 +127,8 @@ def convert_video_with_progress(input_path, output_path, preset_file,
                         process.wait(timeout=5)
             except Exception:
                 pass
+        if pause_controller:
+            pause_controller.unregister_video()
         # Clean up metadata file
         if os.path.exists(metadata_file):
             try:
@@ -134,24 +140,39 @@ def convert_video_with_progress(input_path, output_path, preset_file,
 
 
 def batch_convert_videos(input_folder, output_folder, preset_file,
-                         status_callback=None, progress_callback=None, detail_progress_callback=None, stats_callback=None,
-                         folder_callback=None):
+                         status_callback=None, progress_callback=None, detail_progress_callback=None,
+                         stats_callback=None, folder_callback=None,
+                         file_list=None, pause_controller=None):
     """
     Konversi semua video dalam folder input ke folder output.
-    Returns (success_count, failed_count).
+
+    Args:
+        file_list: explicit list of input paths; if None, collected from input_folder.
+        pause_controller: PauseController instance for graceful/force-stop support.
+
+    Returns (success_count, failed_count, remaining_files).
+    remaining_files is empty on normal completion; non-empty after a force-stop.
     """
-    video_files = collect_files(input_folder, VIDEO_EXTENSIONS)
+    video_files = file_list if file_list is not None else collect_files(input_folder, VIDEO_EXTENSIONS)
     total_videos = len(video_files)
 
     if total_videos == 0:
         if status_callback:
             status_callback("No videos to convert.")
         print_success("No videos to convert.")
-        return 0, 0
+        return 0, 0, []
 
     failed_count = 0
+    remaining: list = []
 
-    for i, input_path in enumerate(video_files, start=1):
+    for i, input_path in enumerate(video_files):
+        # Pause / stop checkpoint — checked before processing each video
+        if pause_controller:
+            should_stop = pause_controller.check_and_wait()
+            if should_stop:
+                remaining = video_files[i:]
+                break
+
         try:
             output_path = prepare_output_path(input_path, input_folder, output_folder, '.mp4')
 
@@ -161,28 +182,35 @@ def batch_convert_videos(input_folder, output_folder, preset_file,
 
             success = convert_video_with_progress(
                 input_path, output_path, preset_file,
-                status_callback, detail_progress_callback, stats_callback
+                status_callback, detail_progress_callback, stats_callback,
+                pause_controller=pause_controller,
             )
 
-            if success:
-                print_success(f"Successfully converted: {os.path.basename(input_path)}")
-            else:
+            if not success:
+                if pause_controller and pause_controller.is_stop_requested:
+                    # Force-stop killed this video — re-queue it for resume
+                    remaining = video_files[i:]
+                    break
                 failed_count += 1
+            else:
+                print_success(f"Successfully converted: {os.path.basename(input_path)}")
         except Exception as e:
             failed_count += 1
             print_error(f"Unexpected error processing {os.path.basename(input_path)}: {e}")
 
         if progress_callback:
-            progress_callback(i / total_videos)
+            progress_callback((i + 1) / total_videos)
 
-    success_count = total_videos - failed_count
-    summary = f"Converted {success_count}/{total_videos} videos."
-    if failed_count > 0:
-        summary += f" ({failed_count} failed)"
-        print_warning(summary)
-    else:
-        print_success(summary)
-    if status_callback:
-        status_callback(summary)
+    success_count = (total_videos - len(remaining)) - failed_count
 
-    return success_count, failed_count
+    if not remaining:
+        summary = f"Converted {success_count}/{total_videos} videos."
+        if failed_count > 0:
+            summary += f" ({failed_count} failed)"
+            print_warning(summary)
+        else:
+            print_success(summary)
+        if status_callback:
+            status_callback(summary)
+
+    return success_count, failed_count, remaining
