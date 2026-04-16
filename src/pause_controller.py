@@ -51,6 +51,10 @@ class PauseController:
     def is_paused(self) -> bool:
         return not self._run_event.is_set()
 
+    @property
+    def is_pause_requested(self) -> bool:
+        return not self._run_event.is_set() and not self._stop_event.is_set()
+
     # ── Background-thread API ────────────────────────────────────────
 
     def check_and_wait(self) -> bool:

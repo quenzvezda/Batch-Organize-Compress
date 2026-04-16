@@ -9,6 +9,11 @@ __pycache__/
 /temp
 /logs
 /sessions
+config/archive_passwords.json
+improment-notes.txt
+verify-setup.ps1
+docs/superpowers/
+/temp_extract/
 
 # IDE
 .idea

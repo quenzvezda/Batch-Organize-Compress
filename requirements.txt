@@ -3,3 +3,5 @@ natsort
 piexif
 rich
 customtkinter
+py7zr
+rarfile

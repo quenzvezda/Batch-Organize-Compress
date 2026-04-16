@@ -174,10 +174,29 @@ class TestVerifySession(unittest.TestCase):
         self.assertTrue(any("input" in i.lower() for i in issues))
 
     def test_detects_missing_temp_folder(self):
-        state = _make_session(self.tmp_dir)
+        state = _make_session(self.tmp_dir, img_success=1)
         state["temp_folder"] = "/nonexistent/path/temp"
         issues = verify_session(state)
         self.assertTrue(any("temp" in i.lower() for i in issues))
+
+    def test_does_not_require_temp_before_conversion_starts(self):
+        extract_staging = os.path.join(self.tmp_dir, "temp_extract")
+        os.makedirs(os.path.join(extract_staging, "archive"), exist_ok=True)
+        with open(os.path.join(extract_staging, "archive", "a.jpg"), "w", encoding="utf-8") as f:
+            f.write("")
+
+        state = _make_session(
+            self.tmp_dir,
+            temp_folder="/nonexistent/path/temp",
+            remaining_images=[],
+            remaining_videos=[],
+            remaining_staged_images=[os.path.join(extract_staging, "archive", "a.jpg")],
+        )
+        state["extract_staging"] = extract_staging
+
+        issues = verify_session(state)
+
+        self.assertEqual(issues, [])
 
     def test_ignores_empty_remaining_lists(self):
         state = _make_session(self.tmp_dir, remaining_images=[], remaining_videos=[])

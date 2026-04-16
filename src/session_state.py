@@ -74,7 +74,13 @@ def verify_session(state: dict) -> list[str]:
         issues.append(f"Input folder not found: {input_folder}")
 
     temp_folder = state.get("temp_folder", "")
-    if not os.path.isdir(temp_folder):
+    temp_required = (
+        state.get("img_success", 0) > 0
+        or state.get("vid_success", 0) > 0
+        or len(state.get("remaining_images", [])) > 0
+        or len(state.get("remaining_videos", [])) > 0
+    )
+    if temp_required and not os.path.isdir(temp_folder):
         issues.append(f"Temp folder not found: {temp_folder}")
 
     for img_path in state.get("remaining_images", []):

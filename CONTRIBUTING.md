@@ -54,6 +54,8 @@ Input Folder
 | `session_state.py` | Persistent pause-session state; atomic JSON save/load/clear/verify; enables resume-after-app-close |
 | `move.py` | Flatten nested subfolders, rename with `folder_index` pattern |
 | `rename.py` | Sequential rename: `FolderName 1.ext`, `FolderName 2.ext`, etc. |
+| `extract.py` | Archive scanning, password-retry extraction, staging to `temp_extract/` |
+| `password_vault.py` | Atomic read/write of `config/archive_passwords.json` password store |
 
 ### HandBrakeCLI Progress Parsing
 

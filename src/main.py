@@ -15,10 +15,141 @@ from file_utils import build_conversion_summary, collect_files, format_size, get
 from console import print_header, print_step, print_success, print_error, print_summary, setup_run_log
 from pause_controller import PauseController
 from session_state import save_session, load_session, clear_session, session_exists, verify_session
+from extract import check_rar_available, auto_extract_archives, ARCHIVE_EXTENSIONS
+from password_vault import load_passwords, save_passwords
 
 # Set CustomTkinter theme
 ctk.set_appearance_mode("System")  # Modes: "System" (standard), "Dark", "Light"
 ctk.set_default_color_theme("blue")  # Themes: "blue" (standard), "green", "dark-blue"
+
+
+def _show_fatal_error_dialog(title: str, details: str, log_path: str | None = None) -> None:
+    """Show a copyable error dialog for fatal startup/runtime failures."""
+    import tkinter as tk
+    from tkinter import scrolledtext
+
+    root = tk.Tk()
+    root.withdraw()
+
+    win = tk.Toplevel(root)
+    win.title(title)
+    win.geometry("900x600")
+    win.minsize(700, 400)
+
+    frame = tk.Frame(win, padx=12, pady=12)
+    frame.pack(fill="both", expand=True)
+
+    tk.Label(frame, text=title, font=("Segoe UI", 12, "bold")).pack(anchor="w")
+    if log_path:
+        tk.Label(frame, text=f"Log file: {log_path}", fg="gray").pack(anchor="w", pady=(2, 8))
+    else:
+        tk.Label(frame, text="Copy the error below:", fg="gray").pack(anchor="w", pady=(2, 8))
+
+    text = scrolledtext.ScrolledText(frame, wrap="word")
+    text.pack(fill="both", expand=True)
+    text.insert("1.0", details)
+    text.configure(state="disabled")
+
+    button_row = tk.Frame(frame)
+    button_row.pack(fill="x", pady=(10, 0))
+
+    def copy_text():
+        root.clipboard_clear()
+        root.clipboard_append(details)
+        root.update()
+
+    tk.Button(button_row, text="Copy", command=copy_text).pack(side="left")
+    tk.Button(button_row, text="Close", command=root.destroy).pack(side="right")
+
+    win.protocol("WM_DELETE_WINDOW", root.destroy)
+    win.transient(root)
+    win.grab_set()
+    root.deiconify()
+    root.mainloop()
+
+
+def _get_resume_staged_lists(state: dict) -> tuple[list[str], list[str]]:
+    """Return staged image/video queues for a paused session."""
+    extract_staging = state.get("extract_staging", "")
+    staged_images = list(state.get("remaining_staged_images", []))
+    staged_videos = list(state.get("remaining_staged_videos", []))
+
+    if extract_staging and os.path.isdir(extract_staging):
+        if not staged_images:
+            staged_images = collect_files(extract_staging, IMAGE_EXTENSIONS)
+        if not staged_videos:
+            staged_videos = collect_files(extract_staging, VIDEO_EXTENSIONS)
+
+    return staged_images, staged_videos
+
+
+def _get_resume_staged_counts(state: dict) -> tuple[int, int]:
+    """Return staged image/video counts for a paused session."""
+    staged_images, staged_videos = _get_resume_staged_lists(state)
+
+    image_count = state.get("staged_image_count", 0)
+    if image_count <= 0:
+        image_count = len(staged_images)
+
+    video_count = state.get("staged_video_count", 0)
+    if video_count <= 0:
+        video_count = len(staged_videos)
+
+    return image_count, video_count
+
+
+def _get_resume_item_counts(state: dict) -> tuple[int, int]:
+    """Return total remaining image/video counts for a saved resume session."""
+    remaining_images = len(state.get("remaining_images", []))
+    remaining_videos = len(state.get("remaining_videos", []))
+    staged_images, staged_videos = _get_resume_staged_lists(state)
+    return remaining_images + len(staged_images), remaining_videos + len(staged_videos)
+
+
+def _get_resume_archive_count(state: dict) -> int:
+    """Return the number of archives still waiting to be extracted."""
+    return len(state.get("remaining_archives", []))
+
+
+def _apply_pause_snapshot(
+    session: dict,
+    session_path: str,
+    *,
+    phase: str,
+    archive_tracker: list,
+    img_tracker: list,
+    vid_tracker: list,
+    staged_img_tracker: list,
+    staged_vid_tracker: list,
+    img_success: int,
+    img_failed: int,
+    vid_success: int,
+    vid_failed: int,
+) -> None:
+    """Persist a pause snapshot tailored to the current pipeline phase."""
+    if phase == "extract":
+        session["remaining_archives"] = list(archive_tracker)
+        session["remaining_images"] = []
+        session["remaining_videos"] = []
+        session["remaining_staged_images"] = []
+        session["remaining_staged_videos"] = []
+    else:
+        if archive_tracker:
+            session["remaining_archives"] = list(archive_tracker)
+        if img_tracker:
+            session["remaining_images"] = list(img_tracker)
+        if vid_tracker:
+            session["remaining_videos"] = list(vid_tracker)
+        if staged_img_tracker:
+            session["remaining_staged_images"] = list(staged_img_tracker)
+        if staged_vid_tracker:
+            session["remaining_staged_videos"] = list(staged_vid_tracker)
+
+    session["img_success"] = img_success
+    session["img_failed"] = img_failed
+    session["vid_success"] = vid_success
+    session["vid_failed"] = vid_failed
+    save_session(session, session_path)
 
 
 class App(ctk.CTk):
@@ -26,7 +157,7 @@ class App(ctk.CTk):
         super().__init__()
         self.title("Batch Rename and Converter")
         # Set window size and prevent resizing for cleaner look
-        self.geometry("700x650")
+        self.geometry("700x800")
         self.resizable(False, False)
 
         # Paths
@@ -42,12 +173,17 @@ class App(ctk.CTk):
         os.makedirs(_sessions_dir, exist_ok=True)
         self._session_path = os.path.join(_sessions_dir, "session.json")
 
+        # Archive extraction settings
+        self._passwords_path = os.path.join(self.parent_dir, "config", "archive_passwords.json")
+        self._rar_available = check_rar_available()
+
         # Variables
         self.reorganize_var = ctk.IntVar(value=1)
         self.rename_var = ctk.IntVar(value=1)
         self.convert_var = ctk.IntVar(value=1)
         self.play_sound_var = ctk.IntVar(value=1)
         self.shutdown_var = ctk.IntVar(value=0)
+        self.extract_var = ctk.IntVar(value=1)
 
         # Batch state machine: idle | running | pausing | paused
         self._batch_state = "idle"
@@ -59,6 +195,7 @@ class App(ctk.CTk):
         self._build_checkbox_frame()
         self._build_settings_frame()
         self._build_options_frame()
+        self._build_password_vault_frame()
         self._build_action_buttons()
         self._build_progress_frame()
 
@@ -66,7 +203,7 @@ class App(ctk.CTk):
         self._lockable_widgets: list = [
             self.input_folder_entry, self.output_folder_entry, self.preset_file_entry,
             self._browse_input_btn, self._browse_output_btn, self._browse_preset_btn,
-            self.reorganize_check, self.rename_check, self.convert_check,
+            self.reorganize_check, self.rename_check, self.convert_check, self.extract_check,
             self.quality_entry, self.resolution_x_entry, self.resolution_y_entry,
             self.play_sound_check, self.sound_repeat_entry,
             self.shutdown_check, self.shutdown_delay_entry,
@@ -123,6 +260,8 @@ class App(ctk.CTk):
         self.rename_check.pack(side="left", padx=20)
         self.convert_check = ctk.CTkCheckBox(frame, text="Convert", variable=self.convert_var)
         self.convert_check.pack(side="left", padx=20)
+        self.extract_check = ctk.CTkCheckBox(frame, text="Auto-Extract", variable=self.extract_var)
+        self.extract_check.pack(side="left", padx=20)
 
     def _build_settings_frame(self):
         frame = ctk.CTkFrame(self)
@@ -165,6 +304,108 @@ class App(ctk.CTk):
         self.shutdown_delay_entry.grid(row=0, column=4, padx=5, pady=5)
         self.shutdown_delay_entry.insert(0, "1")
         ctk.CTkLabel(frame, text="Min Delay").grid(row=0, column=5, padx=5, pady=5, sticky="w")
+
+    def _build_password_vault_frame(self):
+        """Collapsible password vault section for archive extraction passwords."""
+        outer = ctk.CTkFrame(self, fg_color="transparent")
+        outer.pack(padx=20, pady=(0, 5), fill="x")
+
+        # Header row: toggle button + optional RAR warning
+        header_row = ctk.CTkFrame(outer, fg_color="transparent")
+        header_row.pack(fill="x")
+
+        self._vault_toggle_btn = ctk.CTkButton(
+            header_row,
+            text="▶ Archive Passwords",
+            font=ctk.CTkFont(size=12, weight="bold"),
+            fg_color="transparent",
+            text_color=("gray20", "gray80"),
+            hover_color=("gray90", "gray20"),
+            anchor="w",
+            command=self._toggle_vault,
+        )
+        self._vault_toggle_btn.pack(side="left", fill="x", expand=True)
+
+        self._rar_warning_label = ctk.CTkLabel(
+            header_row, text="",
+            font=ctk.CTkFont(size=10), text_color="#F59E0B",
+        )
+        self._rar_warning_label.pack(side="right", padx=(0, 5))
+
+        if not self._rar_available:
+            self._rar_warning_label.configure(text="⚠ unrar not found — RAR disabled")
+
+        # Collapsible content (hidden by default)
+        self._vault_content = ctk.CTkFrame(outer)
+
+        # Add-password row
+        add_row = ctk.CTkFrame(self._vault_content, fg_color="transparent")
+        add_row.pack(fill="x", padx=10, pady=(8, 4))
+
+        self._new_password_entry = ctk.CTkEntry(
+            add_row, show="*", placeholder_text="New password...", width=260
+        )
+        self._new_password_entry.pack(side="left", padx=(0, 5))
+        ctk.CTkButton(add_row, text="+ Add", width=70, command=self._add_vault_password).pack(side="left")
+
+        # Scrollable password list
+        self._vault_list_frame = ctk.CTkScrollableFrame(self._vault_content, height=80)
+        self._vault_list_frame.pack(fill="x", padx=10, pady=(0, 8))
+
+        self._refresh_vault_list()
+
+    def _toggle_vault(self):
+        if self._vault_content.winfo_ismapped():
+            self._vault_content.pack_forget()
+            self._vault_toggle_btn.configure(text="▶ Archive Passwords")
+        else:
+            self._vault_content.pack(fill="x", pady=(2, 0))
+            self._vault_toggle_btn.configure(text="▼ Archive Passwords")
+
+    def _add_vault_password(self):
+        pwd = self._new_password_entry.get().strip()
+        if not pwd:
+            return
+        passwords = load_passwords(self._passwords_path)
+        if pwd not in passwords:
+            passwords.append(pwd)
+            save_passwords(passwords, self._passwords_path)
+        self._new_password_entry.delete(0, 'end')
+        self._refresh_vault_list()
+
+    def _remove_vault_password(self, pwd: str):
+        passwords = load_passwords(self._passwords_path)
+        if pwd in passwords:
+            passwords.remove(pwd)
+            save_passwords(passwords, self._passwords_path)
+        self._refresh_vault_list()
+
+    def _refresh_vault_list(self):
+        for w in self._vault_list_frame.winfo_children():
+            w.destroy()
+        passwords = load_passwords(self._passwords_path)
+        if not passwords:
+            ctk.CTkLabel(
+                self._vault_list_frame,
+                text="No passwords stored",
+                text_color="gray",
+                font=ctk.CTkFont(size=11),
+            ).pack(anchor="w", padx=5, pady=5)
+            return
+        for pwd in passwords:
+            row = ctk.CTkFrame(self._vault_list_frame, fg_color="transparent")
+            row.pack(fill="x", pady=2)
+            ctk.CTkLabel(
+                row,
+                text="●" * min(len(pwd), 12),
+                font=ctk.CTkFont(size=12),
+                anchor="w",
+            ).pack(side="left", fill="x", expand=True, padx=(5, 0))
+            ctk.CTkButton(
+                row, text="✕", width=30, height=24,
+                fg_color="#EF4444", hover_color="#DC2626",
+                command=lambda p=pwd: self._remove_vault_password(p),
+            ).pack(side="right", padx=(0, 5))
 
     def _build_action_buttons(self):
         frame = ctk.CTkFrame(self, fg_color="transparent")
@@ -252,6 +493,12 @@ class App(ctk.CTk):
         self.summary_label = ctk.CTkLabel(self.progress_frame, text="", font=ctk.CTkFont(size=12))
         self.summary_label.pack(pady=(0, 10), padx=10, anchor="w")
 
+        self.extract_warning_label = ctk.CTkLabel(
+            self.progress_frame, text="",
+            font=ctk.CTkFont(size=11), text_color="#F59E0B",
+        )
+        self.extract_warning_label.pack(pady=(0, 5), padx=10, anchor="w")
+
     # ── Browse Dialogs ───────────────────────────────────────────────
 
     def _browse_input_folder(self):
@@ -300,6 +547,11 @@ class App(ctk.CTk):
 
     def _update_summary(self, text, color="#10B981"):
         self.after(0, lambda: self.summary_label.configure(text=text, text_color=color))
+
+    def _update_extract_warning(self, text: str, color: str = "#F59E0B"):
+        self.after(0, lambda: self.extract_warning_label.configure(
+            text=text, text_color=color
+        ))
 
     def _set_ui_locked(self, locked: bool):
         state = "disabled" if locked else "normal"
@@ -351,8 +603,8 @@ class App(ctk.CTk):
             return
 
         paused_at = state.get("paused_at", "unknown time")
-        remaining_imgs = len(state.get("remaining_images", []))
-        remaining_vids = len(state.get("remaining_videos", []))
+        remaining_imgs, remaining_vids = _get_resume_item_counts(state)
+        remaining_archives = _get_resume_archive_count(state)
 
         msg = (
             f"A paused batch was found from {paused_at}.\n\n"
@@ -360,6 +612,14 @@ class App(ctk.CTk):
             f"  Remaining videos : {remaining_vids}\n\n"
             "Resume where you left off?"
         )
+        if remaining_archives:
+            msg = (
+                f"A paused batch was found from {paused_at}.\n\n"
+                f"  Remaining archives : {remaining_archives}\n"
+                f"  Remaining images   : {remaining_imgs}\n"
+                f"  Remaining videos   : {remaining_vids}\n\n"
+                "Resume where you left off?"
+            )
         want_resume = messagebox.askyesno("Resume Paused Batch", msg, icon="question")
 
         if not want_resume:
@@ -387,6 +647,12 @@ class App(ctk.CTk):
         if temp_folder and os.path.isdir(temp_folder):
             try:
                 shutil.rmtree(temp_folder)
+            except Exception:
+                pass
+        staging = state.get("extract_staging", "")
+        if staging and os.path.isdir(staging):
+            try:
+                shutil.rmtree(staging)
             except Exception:
                 pass
 
@@ -559,8 +825,10 @@ class App(ctk.CTk):
         for w in self._lockable_widgets:
             w.configure(state=state)
 
-    def _count_steps(self, do_convert, do_reorganize, do_rename):
+    def _count_steps(self, do_extract, do_convert, do_reorganize, do_rename):
         steps = 0
+        if do_extract:
+            steps += 1
         if do_convert:
             steps += 1  # conversion phase (images + videos combined)
         if do_reorganize:
@@ -585,6 +853,7 @@ class App(ctk.CTk):
             do_convert = rs.get("do_convert", True)
             do_reorganize = rs.get("do_reorganize", True)
             do_rename = rs.get("do_rename", True)
+            do_extract = rs.get("do_extract", False)
             play_sound = rs.get("play_sound", True)
             sound_repeat = rs.get("sound_repeat", 1)
             do_shutdown = rs.get("do_shutdown", False)
@@ -601,15 +870,19 @@ class App(ctk.CTk):
             do_convert = self.convert_var.get() == 1
             do_reorganize = self.reorganize_var.get() == 1
             do_rename = self.rename_var.get() == 1
+            do_extract = self.extract_var.get() == 1
             play_sound = self.play_sound_var.get() == 1
             sound_repeat = int(self.sound_repeat_entry.get())
             do_shutdown = self.shutdown_var.get() == 1
             shutdown_delay = int(self.shutdown_delay_entry.get()) * 60
 
         temp_folder = os.path.join(self.parent_dir, "temp")
+        extract_staging = os.path.join(self.parent_dir, "temp_extract")
+        os.makedirs(temp_folder, exist_ok=True)
 
         # Setup per-run log file
         setup_run_log(run_id)
+        self._update_extract_warning("")
 
         # Track conversion stats (seed from saved session if resuming)
         img_success = resume_session.get("img_success", 0) if is_resuming else 0
@@ -619,23 +892,142 @@ class App(ctk.CTk):
         input_convert_size = resume_session.get("input_convert_size", 0) if is_resuming else 0
         output_convert_size = 0
 
-        pc: PauseController | None = None
+        pc: PauseController | None = PauseController()
+        pc.on_resumed = self._enter_running_ui
+        self.pause_controller = pc
 
-        # Live session dict — updated before every batch call so that on_paused
-        # always saves the most recent remaining-file lists.
-        session: dict = {}
+        # Live trackers used by on_paused() to persist the exact remaining queue.
+        _archive_tracker: list = []
+        _img_tracker: list = []
+        _vid_tracker: list = []
+        _staged_img_tracker: list = []
+        _staged_vid_tracker: list = []
+
+        # Base session snapshot — later updated with conversion counts.
+        session: dict = {
+            "version": 1,
+            "run_id": run_id,
+            "input_folder": input_folder,
+            "output_folder": output_folder,
+            "temp_folder": temp_folder,
+            "preset_file": preset_file,
+            "quality": quality,
+            "resolution": list(resolution),
+            "do_convert": do_convert,
+            "do_reorganize": do_reorganize,
+            "do_rename": do_rename,
+            "play_sound": play_sound,
+            "sound_repeat": sound_repeat,
+            "do_shutdown": do_shutdown,
+            "shutdown_delay_minutes": shutdown_delay // 60,
+            "remaining_archives": list(resume_session.get("remaining_archives", [])) if is_resuming else [],
+            "remaining_images": list(resume_session.get("remaining_images", [])) if is_resuming else [],
+            "remaining_videos": list(resume_session.get("remaining_videos", [])) if is_resuming else [],
+            "remaining_staged_images": list(resume_session.get("remaining_staged_images", [])) if is_resuming else [],
+            "remaining_staged_videos": list(resume_session.get("remaining_staged_videos", [])) if is_resuming else [],
+            "img_success": img_success,
+            "img_failed": img_failed,
+            "vid_success": vid_success,
+            "vid_failed": vid_failed,
+            "image_count": resume_session.get("image_count", 0) if is_resuming else 0,
+            "video_count": resume_session.get("video_count", 0) if is_resuming else 0,
+            "input_convert_size": input_convert_size,
+            "do_extract": do_extract,
+            "extract_staging": extract_staging,
+            "staged_image_count": resume_session.get("staged_image_count", 0) if is_resuming else 0,
+            "staged_video_count": resume_session.get("staged_video_count", 0) if is_resuming else 0,
+        }
+        phase_state = {"name": "extract" if do_extract else "convert"}
+
+        def _on_paused_save():
+            _apply_pause_snapshot(
+                session,
+                self._session_path,
+                phase=phase_state["name"],
+                archive_tracker=_archive_tracker,
+                img_tracker=_img_tracker,
+                vid_tracker=_vid_tracker,
+                staged_img_tracker=_staged_img_tracker,
+                staged_vid_tracker=_staged_vid_tracker,
+                img_success=img_success,
+                img_failed=img_failed,
+                vid_success=vid_success,
+                vid_failed=vid_failed,
+            )
+            self._enter_paused_ui()
+
+        pc.on_paused = _on_paused_save
 
         try:
-            total_steps = self._count_steps(do_convert, do_reorganize, do_rename)
+            total_steps = self._count_steps(do_extract, do_convert, do_reorganize, do_rename)
             current_step = 0
 
             print_header("Batch Rename and Converter UI Running")
+
+            # ── Step: Auto-extract archives ───────────────────────────────────
+            if do_extract:
+                current_step += 1
+                self._update_status(f"Step {current_step}/{total_steps}: Extracting archives...")
+                print_step(current_step, total_steps, "Extracting archives...")
+
+                remaining_archives = list(session.get("remaining_archives", []))
+                passwords = load_passwords(self._passwords_path)
+                extract_result = None
+
+                if remaining_archives:
+                    if os.path.isdir(extract_staging):
+                        print_step(current_step, total_steps, "Resuming archive extraction queue.")
+                        extract_result = auto_extract_archives(
+                            input_folder, extract_staging, passwords,
+                            status_callback=self._update_status,
+                            rar_available=self._rar_available,
+                            pause_controller=pc,
+                            archive_paths=remaining_archives,
+                            remaining_tracker=_archive_tracker,
+                        )
+                    else:
+                        print_error("Staging folder missing on resume; re-extracting archives...")
+                        session["remaining_archives"] = []
+                        remaining_archives = []
+
+                if extract_result is None:
+                    if is_resuming and os.path.isdir(extract_staging):
+                        print_step(current_step, total_steps, "Using existing extracted staging folder.")
+                    else:
+                        if is_resuming and not os.path.isdir(extract_staging):
+                            print_error("Staging folder missing on resume; re-extracting archives...")
+                        if os.path.isdir(extract_staging):
+                            shutil.rmtree(extract_staging)
+                        extract_result = auto_extract_archives(
+                            input_folder, extract_staging, passwords,
+                            status_callback=self._update_status,
+                            rar_available=self._rar_available,
+                            pause_controller=pc,
+                            remaining_tracker=_archive_tracker,
+                        )
+
+                if extract_result is not None:
+                    if extract_result.failed:
+                        n_failed = len(extract_result.failed)
+                        warning = f"⚠ {n_failed} archive{'s' if n_failed > 1 else ''} failed to extract"
+                        self._update_extract_warning(warning)
+                        for arc_path, reason in extract_result.failed:
+                            print_error(f"Failed to extract {os.path.basename(arc_path)}: {reason}")
+                    if extract_result.succeeded:
+                        print_success(f"Extracted {len(extract_result.succeeded)} archive(s) to staging.")
+                    session["remaining_archives"] = list(extract_result.remaining_archives)
+                _archive_tracker.clear()
+
+                if pc.is_pause_requested:
+                    pc.pause_pipeline()
+
 
             # Only wipe temp on fresh start; resuming reuses existing temp output
             if not is_resuming and os.path.isdir(temp_folder):
                 shutil.rmtree(temp_folder)
 
             if do_convert:
+                phase_state["name"] = "convert"
                 current_step += 1
                 print_step(current_step, total_steps, "Converting files...")
 
@@ -646,6 +1038,8 @@ class App(ctk.CTk):
                     image_count = resume_session.get("image_count", len(remaining_images))
                     video_count = resume_session.get("video_count", len(remaining_videos))
                     input_convert_size = resume_session.get("input_convert_size", 0)
+                    remaining_staged_images, remaining_staged_videos = _get_resume_staged_lists(resume_session)
+                    staged_image_count, staged_video_count = _get_resume_staged_counts(resume_session)
                 else:
                     # Fresh start — collect everything
                     all_images = collect_files(input_folder, IMAGE_EXTENSIONS)
@@ -655,9 +1049,22 @@ class App(ctk.CTk):
                     image_count = len(all_images)
                     video_count = len(all_videos)
                     input_convert_size = get_total_size(all_images + all_videos)
+                    if do_extract and os.path.isdir(extract_staging):
+                        staged_images = collect_files(extract_staging, IMAGE_EXTENSIONS)
+                        staged_videos = collect_files(extract_staging, VIDEO_EXTENSIONS)
+                    else:
+                        staged_images = []
+                        staged_videos = []
+                    staged_image_count = len(staged_images)
+                    staged_video_count = len(staged_videos)
+                    remaining_staged_images = list(staged_images)
+                    remaining_staged_videos = list(staged_videos)
+                    input_convert_size += get_total_size(staged_images + staged_videos)
 
-                has_images = image_count > 0
-                has_videos = video_count > 0
+                total_image_count = image_count + staged_image_count
+                total_video_count = video_count + staged_video_count
+                has_images = total_image_count > 0
+                has_videos = total_video_count > 0
 
                 if has_images and has_videos:
                     img_weight, vid_weight = 0.5, 0.5
@@ -666,23 +1073,7 @@ class App(ctk.CTk):
                 else:
                     img_weight, vid_weight = 0.0, 1.0
 
-                # Build session dict for pause-persistence
-                session = {
-                    "version": 1,
-                    "run_id": run_id,
-                    "input_folder": input_folder,
-                    "output_folder": output_folder,
-                    "temp_folder": temp_folder,
-                    "preset_file": preset_file,
-                    "quality": quality,
-                    "resolution": list(resolution),
-                    "do_convert": do_convert,
-                    "do_reorganize": do_reorganize,
-                    "do_rename": do_rename,
-                    "play_sound": play_sound,
-                    "sound_repeat": sound_repeat,
-                    "do_shutdown": do_shutdown,
-                    "shutdown_delay_minutes": shutdown_delay // 60,
+                session.update({
                     "remaining_images": remaining_images,
                     "remaining_videos": remaining_videos,
                     "img_success": img_success,
@@ -692,36 +1083,11 @@ class App(ctk.CTk):
                     "image_count": image_count,
                     "video_count": video_count,
                     "input_convert_size": input_convert_size,
-                }
-
-                # Create PauseController — on_paused saves the live session dict
-                pc = PauseController()
-                pc.on_resumed = self._enter_running_ui
-                self.pause_controller = pc
-
-                def _on_paused_save():
-                    # Use live trackers when available — they hold the precise
-                    # remaining list at the exact pause checkpoint inside the
-                    # batch function (before check_and_wait unblocks).
-                    if _img_tracker:
-                        session["remaining_images"] = list(_img_tracker)
-                    if _vid_tracker:
-                        session["remaining_videos"] = list(_vid_tracker)
-                    # Update snapshot with latest counts before saving
-                    session["img_success"] = img_success
-                    session["img_failed"] = img_failed
-                    session["vid_success"] = vid_success
-                    session["vid_failed"] = vid_failed
-                    save_session(session, self._session_path)
-                    self._enter_paused_ui()
-
-                pc.on_paused = _on_paused_save
-
-                # Mutable trackers — updated in-place inside batch functions
-                # before each check_and_wait() so _on_paused_save always sees
-                # the correct remaining list at the exact pause point.
-                _img_tracker: list = []
-                _vid_tracker: list = []
+                    "remaining_staged_images": remaining_staged_images,
+                    "remaining_staged_videos": remaining_staged_videos,
+                    "staged_image_count": staged_image_count,
+                    "staged_video_count": staged_video_count,
+                })
 
                 # ── Convert images ────────────────────────────────────────────
                 if has_images and remaining_images:
@@ -732,9 +1098,9 @@ class App(ctk.CTk):
                         # Keep session remaining list current before each batch
                         session["remaining_images"] = remaining_images
 
-                        def img_progress(p, done=already_done, bc=batch_count):
+                        def img_progress(p, done=already_done, bc=batch_count, total=total_image_count):
                             self._update_overall_progress(
-                                (done + p * bc) / image_count * img_weight
+                                (done + p * bc) / total * img_weight
                             )
 
                         s, f, remaining_images = batch_convert_images(
@@ -759,6 +1125,40 @@ class App(ctk.CTk):
                     # not write the stale last-item value during video-phase pause.
                     _img_tracker.clear()
 
+                # ── Convert staged images (from extracted archives) ────────────
+                if has_images and remaining_staged_images and do_extract:
+                    self._update_detail_progress(0)
+                    while remaining_staged_images:
+                        already_done = image_count + (staged_image_count - len(remaining_staged_images))
+                        batch_count = len(remaining_staged_images)
+                        session["remaining_staged_images"] = remaining_staged_images
+
+                        def staged_img_progress(p, done=already_done, bc=batch_count,
+                                                total=total_image_count):
+                            self._update_overall_progress(
+                                (done + p * bc) / total * img_weight
+                            )
+
+                        s, f, remaining_staged_images = batch_convert_images(
+                            extract_staging, temp_folder, quality, resolution,
+                            status_callback=self._update_status,
+                            progress_callback=staged_img_progress,
+                            detail_progress_callback=self._update_detail_progress,
+                            stats_callback=self._update_stats,
+                            folder_callback=self._update_folder,
+                            file_list=remaining_staged_images,
+                            pause_controller=pc,
+                            remaining_tracker=_staged_img_tracker,
+                        )
+                        img_success += s
+                        img_failed += f
+                        session["img_success"] = img_success
+                        session["img_failed"] = img_failed
+                        session["remaining_staged_images"] = remaining_staged_images
+                        if remaining_staged_images:
+                            pc.pause_pipeline()
+                    _staged_img_tracker.clear()
+
                 # ── Convert videos ────────────────────────────────────────────
                 if has_videos and remaining_videos:
                     self._update_detail_progress(0)
@@ -767,9 +1167,9 @@ class App(ctk.CTk):
                         batch_count = len(remaining_videos)
                         session["remaining_videos"] = remaining_videos
 
-                        def vid_progress(p, done=already_done, bc=batch_count):
+                        def vid_progress(p, done=already_done, bc=batch_count, total=total_video_count):
                             self._update_overall_progress(
-                                img_weight + (done + p * bc) / video_count * vid_weight
+                                img_weight + (done + p * bc) / total * vid_weight
                             )
 
                         s, f, remaining_videos = batch_convert_videos(
@@ -792,6 +1192,40 @@ class App(ctk.CTk):
                             pc.pause_pipeline()
                     # Video phase done — clear tracker.
                     _vid_tracker.clear()
+
+                # ── Convert staged videos (from extracted archives) ────────────
+                if has_videos and remaining_staged_videos and do_extract:
+                    self._update_detail_progress(0)
+                    while remaining_staged_videos:
+                        already_done = video_count + (staged_video_count - len(remaining_staged_videos))
+                        batch_count = len(remaining_staged_videos)
+                        session["remaining_staged_videos"] = remaining_staged_videos
+
+                        def staged_vid_progress(p, done=already_done, bc=batch_count,
+                                                 total=total_video_count):
+                            self._update_overall_progress(
+                                img_weight + (done + p * bc) / total * vid_weight
+                            )
+
+                        s, f, remaining_staged_videos = batch_convert_videos(
+                            extract_staging, temp_folder, preset_file,
+                            status_callback=self._update_status,
+                            progress_callback=staged_vid_progress,
+                            detail_progress_callback=self._update_detail_progress,
+                            stats_callback=self._update_stats,
+                            folder_callback=self._update_folder,
+                            file_list=remaining_staged_videos,
+                            pause_controller=pc,
+                            remaining_tracker=_staged_vid_tracker,
+                        )
+                        vid_success += s
+                        vid_failed += f
+                        session["vid_success"] = vid_success
+                        session["vid_failed"] = vid_failed
+                        session["remaining_staged_videos"] = remaining_staged_videos
+                        if remaining_staged_videos:
+                            pc.pause_pipeline()
+                    _staged_vid_tracker.clear()
 
                 if not has_images and not has_videos:
                     self._update_status("No files found to convert.")
@@ -817,7 +1251,27 @@ class App(ctk.CTk):
                     self._update_summary(summary_text, color=summary_color)
             else:
                 self._update_status("Copying files...")
-                shutil.copytree(input_folder, temp_folder, dirs_exist_ok=True)
+                if do_extract:
+                    shutil.copytree(
+                        input_folder, temp_folder, dirs_exist_ok=True,
+                        ignore=shutil.ignore_patterns(*[f'*{ext}' for ext in ARCHIVE_EXTENSIONS])
+                    )
+                    if os.path.isdir(extract_staging):
+                        shutil.copytree(extract_staging, temp_folder, dirs_exist_ok=True)
+                else:
+                    shutil.copytree(input_folder, temp_folder, dirs_exist_ok=True)
+
+            if (do_reorganize or do_rename) and not os.path.isdir(temp_folder):
+                self._update_status("Preparing files...")
+                if do_extract:
+                    shutil.copytree(
+                        input_folder, temp_folder, dirs_exist_ok=True,
+                        ignore=shutil.ignore_patterns(*[f'*{ext}' for ext in ARCHIVE_EXTENSIONS])
+                    )
+                    if os.path.isdir(extract_staging):
+                        shutil.copytree(extract_staging, temp_folder, dirs_exist_ok=True)
+                else:
+                    shutil.copytree(input_folder, temp_folder, dirs_exist_ok=True)
 
             self._update_detail_progress(0)
 
@@ -875,7 +1329,21 @@ class App(ctk.CTk):
             self._update_summary(f"✗ Processing failed", color="#EF4444")
             print_error(f"Processing failed: {e}")
             import traceback
-            print_error(traceback.format_exc())
+            trace_text = traceback.format_exc()
+            print_error(trace_text)
+            try:
+                log_dir = os.path.join(self.parent_dir, "logs")
+                os.makedirs(log_dir, exist_ok=True)
+                error_log = os.path.join(log_dir, "runtime_error.log")
+                with open(error_log, "w", encoding="utf-8") as f:
+                    f.write(trace_text)
+                self.after(0, lambda: _show_fatal_error_dialog(
+                    "Processing Failed",
+                    trace_text,
+                    error_log,
+                ))
+            except Exception:
+                pass
 
         finally:
             if pc:
@@ -885,6 +1353,11 @@ class App(ctk.CTk):
             # It is kept alive only while the batch is paused.
             if self._batch_state != "paused":
                 clear_session(self._session_path)
+            if self._batch_state != "paused" and os.path.isdir(extract_staging):
+                try:
+                    shutil.rmtree(extract_staging)
+                except Exception:
+                    pass
             self._reset_to_idle_ui()
 
         # Post-processing options
@@ -898,5 +1371,24 @@ class App(ctk.CTk):
 
 
 if __name__ == "__main__":
-    app = App()
-    app.mainloop()
+    try:
+        app = App()
+        app.mainloop()
+    except Exception:
+        import traceback
+
+        error_text = traceback.format_exc()
+        print(error_text)
+        log_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "logs")
+        os.makedirs(log_dir, exist_ok=True)
+        error_log = os.path.join(log_dir, "startup_error.log")
+        try:
+            with open(error_log, "w", encoding="utf-8") as f:
+                f.write(error_text)
+        except Exception:
+            error_log = None
+        try:
+            _show_fatal_error_dialog("Startup Error", error_text, error_log)
+        except Exception:
+            pass
+        raise
