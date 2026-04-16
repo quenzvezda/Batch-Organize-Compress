@@ -755,6 +755,9 @@ class App(ctk.CTk):
                         session["remaining_images"] = remaining_images
                         if remaining_images:
                             pc.pause_pipeline()
+                    # Image phase done — clear tracker so _on_paused_save does
+                    # not write the stale last-item value during video-phase pause.
+                    _img_tracker.clear()
 
                 # ── Convert videos ────────────────────────────────────────────
                 if has_videos and remaining_videos:
@@ -787,6 +790,8 @@ class App(ctk.CTk):
                         session["remaining_videos"] = remaining_videos
                         if remaining_videos:
                             pc.pause_pipeline()
+                    # Video phase done — clear tracker.
+                    _vid_tracker.clear()
 
                 if not has_images and not has_videos:
                     self._update_status("No files found to convert.")

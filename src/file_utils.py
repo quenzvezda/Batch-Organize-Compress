@@ -1,21 +1,23 @@
 import os
+from natsort import natsorted
 
 
 def collect_files(input_folder, extensions):
     """
     Walk through input_folder recursively and collect all files matching
-    the given extensions.
+    the given extensions, in natural sort order (dirs and files both).
 
     :param input_folder: Root folder to search.
     :param extensions: Tuple of file extensions to match (e.g. ('.png', '.jpg')).
-    :return: List of absolute file paths.
+    :return: List of absolute file paths in natural sort order.
     """
-    return [
-        os.path.join(root, file)
-        for root, dirs, files in os.walk(input_folder)
-        for file in files
-        if file.lower().endswith(extensions)
-    ]
+    result = []
+    for root, dirs, files in os.walk(input_folder):
+        dirs[:] = natsorted(dirs)   # ensure consistent walk order across subdirs
+        for file in natsorted(files):
+            if file.lower().endswith(extensions):
+                result.append(os.path.join(root, file))
+    return result
 
 
 def get_total_size(file_paths):

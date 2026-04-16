@@ -147,7 +147,13 @@ class TestImageRemainingTracker(unittest.TestCase):
         self.assertEqual(r, [])
 
     def test_tracker_empty_after_full_completion(self):
-        """After batch finishes without pause, tracker should hold [] (empty list from last iter+1)."""
+        """
+        After batch finishes without pause, tracker holds [last_item] from the
+        final iteration's pre-processing update.  The CALLER (main.py) is
+        responsible for clearing the tracker after the while loop exits so that
+        _on_paused_save does not write a stale remaining_images into the session
+        during a subsequent video-phase pause.
+        """
         from convert import batch_convert_images
 
         images = ["img0.jpg", "img1.jpg"]
@@ -165,10 +171,38 @@ class TestImageRemainingTracker(unittest.TestCase):
                 remaining_tracker=tracker,
             )
 
-        # Last update: i=1 (last item) → tracker = file_list[1:] = ["img1.jpg"]
-        # But since no pause, we just verify the batch completed and r==[]
         self.assertEqual(s, 2)
         self.assertEqual(r, [])
+        # Tracker still has [last_item] — main.py must clear it after the loop
+        self.assertEqual(tracker, ["img1.jpg"])
+
+        # Simulate what main.py now does: clear after phase completes
+        tracker.clear()
+        self.assertEqual(tracker, [])
+
+    def test_stale_tracker_is_not_used_after_image_phase_done(self):
+        """
+        Regression: when _img_tracker is cleared after image phase completes,
+        _on_paused_save must NOT overwrite session['remaining_images'] with
+        the stale last-item value.
+        """
+        # Simulate the _on_paused_save logic directly
+        session = {"remaining_images": [], "remaining_videos": ["vid1.mp4", "vid2.mp4"]}
+        img_tracker = []   # cleared by main.py after image loop
+        vid_tracker = ["vid1.mp4", "vid2.mp4"]
+
+        def on_paused_save():
+            if img_tracker:
+                session["remaining_images"] = list(img_tracker)
+            if vid_tracker:
+                session["remaining_videos"] = list(vid_tracker)
+
+        on_paused_save()
+
+        # img_tracker empty → remaining_images must stay []
+        self.assertEqual(session["remaining_images"], [])
+        # vid_tracker has values → remaining_videos updated correctly
+        self.assertEqual(session["remaining_videos"], ["vid1.mp4", "vid2.mp4"])
 
 
 # ── Video batch tracker tests ─────────────────────────────────────────────────
