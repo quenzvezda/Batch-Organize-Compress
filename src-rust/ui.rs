@@ -255,16 +255,8 @@ impl App {
                                 .parent()
                                 .unwrap_or(Path::new("."))
                                 .join("logs");
-                            let result = std::fs::create_dir_all(&path).and_then(|_| {
-                                #[cfg(windows)]
-                                let program = "explorer.exe";
-                                #[cfg(not(windows))]
-                                let program = "xdg-open";
-                                std::process::Command::new(program)
-                                    .arg(&path)
-                                    .spawn()
-                                    .map(|_| ())
-                            });
+                            let result =
+                                std::fs::create_dir_all(&path).and_then(|_| open_folder(&path));
                             if let Err(error) = result {
                                 self.notice = Some((format!("Cannot open logs: {error}"), true));
                             }
@@ -294,18 +286,23 @@ impl App {
                         ui.add_enabled_ui(enabled, |ui| {
                             full_card(ui, |ui| {
                                 section(ui, "Folders", "Choose where your media goes.");
-                                path_field(
-                                    ui,
-                                    "Source folder",
-                                    &mut self.input,
-                                    PathPicker::Folder,
-                                );
-                                path_field(
-                                    ui,
-                                    "Destination folder",
-                                    &mut self.output,
-                                    PathPicker::Folder,
-                                );
+                                let errors = [
+                                    path_field(
+                                        ui,
+                                        "Source folder",
+                                        &mut self.input,
+                                        PathPicker::Folder,
+                                    ),
+                                    path_field(
+                                        ui,
+                                        "Destination folder",
+                                        &mut self.output,
+                                        PathPicker::Folder,
+                                    ),
+                                ];
+                                if let Some(error) = errors.into_iter().flatten().next() {
+                                    self.notice = Some((error, true));
+                                }
                                 ui.label(
                                     RichText::new("Original files stay untouched.")
                                         .size(12.0)
@@ -504,6 +501,15 @@ impl App {
                             && ui.add_enabled(!self.pending,egui::Button::new("Edit setup")).clicked() { self.send(Command::CloseQueue); }
                         if failed > 0 && matches!(state,Some(BatchState::Finished | BatchState::Paused))
                             && ui.add_enabled(!self.pending,egui::Button::new("Retry failed")).clicked() { self.send(Command::RetryFailed); }
+                        // The setup column is locked while a queue exists, so offer the output
+                        // folder here once there is something to look at.
+                        if matches!(state, Some(BatchState::Finished | BatchState::Paused))
+                            && let Some(output) = self.batch.as_ref().map(|s| s.config.output.clone())
+                            && ui.add_enabled(output.is_dir(), egui::Button::new("Open output")).clicked()
+                            && let Err(error) = open_folder(&output)
+                        {
+                            self.notice = Some((format!("Cannot open {}: {error}", output.display()), true));
+                        }
                         if self.can_edit() && self.checkpoint.is_file() && ui.button("Restore queue").clicked() { self.restore(); }
                         if self.pending { ui.spinner(); }
                     });
@@ -956,17 +962,36 @@ enum PathPicker {
     Preset,
     Executable,
 }
-fn path_field(ui: &mut egui::Ui, label: &str, value: &mut String, kind: PathPicker) {
-    path_field_named(ui, label, value, kind, None);
+/// Open a folder in the platform file manager without waiting for it.
+fn open_folder(path: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    let program = "explorer.exe";
+    #[cfg(not(windows))]
+    let program = "xdg-open";
+    std::process::Command::new(program)
+        .arg(path)
+        .spawn()
+        .map(|_| ())
+}
+/// Returns an error message when the user asked to open a folder and that failed.
+fn path_field(
+    ui: &mut egui::Ui,
+    label: &str,
+    value: &mut String,
+    kind: PathPicker,
+) -> Option<String> {
+    path_field_named(ui, label, value, kind, None)
 }
 /// Path input whose label row shows `name`, or the final path component when `name` is None.
+/// Folder fields also get an Open button. Returns an error message if opening failed.
 fn path_field_named(
     ui: &mut egui::Ui,
     label: &str,
     value: &mut String,
     kind: PathPicker,
     name: Option<String>,
-) {
+) -> Option<String> {
+    let mut error = None;
     // The text field shows the start of the path, so long paths hide the part that
     // tells folders apart. Echo the final component next to the label instead.
     let name = name.or_else(|| {
@@ -995,6 +1020,22 @@ fn path_field_named(
         Vec2::new(ui.available_width(), 34.0),
         egui::Layout::right_to_left(egui::Align::Center),
         |ui| {
+            if matches!(kind, PathPicker::Folder) {
+                let folder = Path::new(value.trim());
+                let exists = folder.is_dir();
+                let open = ui
+                    .add_enabled(
+                        exists,
+                        egui::Button::new("Open").min_size(Vec2::new(54.0, 34.0)),
+                    )
+                    .on_hover_text("Show this folder in File Explorer")
+                    .on_disabled_hover_text("This folder does not exist yet.");
+                if open.clicked()
+                    && let Err(e) = open_folder(folder)
+                {
+                    error = Some(format!("Cannot open {}: {e}", folder.display()));
+                }
+            }
             let browse = ui.add(egui::Button::new("Browse").min_size(Vec2::new(64.0, 34.0)));
             let width = ui.available_width();
             let response = ui.add_sized(
@@ -1028,6 +1069,7 @@ fn path_field_named(
             }
         },
     );
+    error
 }
 fn filename(path: &Path) -> String {
     path.file_name()
