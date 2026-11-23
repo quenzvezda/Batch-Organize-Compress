@@ -162,6 +162,10 @@ impl App {
                 .as_ref()
                 .is_none_or(|s| matches!(s.state, BatchState::Finished | BatchState::Stopped))
     }
+    /// Source exists and a destination is named: the next step is scanning.
+    fn folders_ready(&self) -> bool {
+        Path::new(self.input.trim()).is_dir() && !self.output.trim().is_empty()
+    }
     fn receive(&mut self, ctx: &egui::Context) {
         while let Ok(event) = self.engine.events.try_recv() {
             self.pending = false;
@@ -242,11 +246,11 @@ impl App {
                         );
                     });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let (label, color) = self
-                            .batch
-                            .as_ref()
-                            .map(|s| batch_label(s.state))
-                            .unwrap_or(("Ready to set up", MUTED));
+                        let (label, color) = match &self.batch {
+                            Some(batch) => batch_label(batch.state),
+                            None if self.folders_ready() => ("Ready to scan", BLUE),
+                            None => ("Ready to set up", MUTED),
+                        };
                         badge(ui, label, color);
                         if ui.button("Open logs").clicked() {
                             let path = self
@@ -275,12 +279,15 @@ impl App {
     fn settings(&mut self, ctx: &egui::Context) {
         let enabled = self.can_edit();
         egui::SidePanel::left("setup")
-            .exact_width(360.0)
-            .resizable(false)
+            .resizable(true)
+            .default_width(420.0)
+            .width_range(360.0..=600.0)
             .frame(egui::Frame::new().fill(PANEL).inner_margin(18))
             .show(ctx, |ui| {
-                ui.set_width(324.0);
                 ui.spacing_mut().item_spacing.y = 6.0;
+                // A solid bar that reserves its own space makes it obvious the
+                // setup column scrolls; floating bars stay hidden until hovered.
+                ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
                 egui::ScrollArea::vertical()
                     .id_salt("setup_scroll")
                     .auto_shrink([false, false])
@@ -288,7 +295,7 @@ impl App {
                         eyebrow(ui, "BATCH SETUP");
                         ui.add_space(4.0);
                         ui.add_enabled_ui(enabled, |ui| {
-                            card().show(ui, |ui| {
+                            full_card(ui, |ui| {
                                 section(ui, "Folders", "Choose where your media goes.");
                                 path_field(
                                     ui,
@@ -309,7 +316,7 @@ impl App {
                                 );
                             });
                             ui.add_space(4.0);
-                            card().show(ui, |ui| {
+                            full_card(ui, |ui| {
                                 section(ui, "Conversion", "Image and video output settings.");
                                 ui.horizontal(|ui| {
                                     ui.label("JPEG quality");
@@ -364,17 +371,17 @@ impl App {
                                 );
                             });
                             ui.add_space(4.0);
-                            card().show(ui, |ui| {
+                            full_card(ui, |ui| {
                                 section(
                                     ui,
                                     "Output organization",
                                     "Keep folders or simplify the result.",
                                 );
-                                ui.checkbox(&mut self.flatten, "Re-organize child folders")
+                                check(ui, &mut self.flatten, "Re-organize child folders")
                                     .on_hover_text(
                                         "Keep each parent album and flatten child folders inside that album.",
                                     );
-                                ui.checkbox(&mut self.rename, "Rename within each parent")
+                                check(ui, &mut self.rename, "Rename within each parent")
                                     .on_hover_text("Use the album name and a counter starting at 1 for each parent. Root files keep their names.");
                                 let hint = if self.rename {
                                     "Example: Album A 1.jpg"
@@ -384,9 +391,9 @@ impl App {
                                 ui.label(RichText::new(hint).size(12.0).color(MUTED));
                             });
                             ui.add_space(6.0);
-                            card().show(ui,|ui| {
+                            full_card(ui,|ui| {
                                 section(ui,"Completion sound","Notify me when the whole batch is finished.");
-                                ui.checkbox(&mut self.sound.enabled,"Play sound when batch finishes");
+                                check(ui, &mut self.sound.enabled,"Play sound when batch finishes");
                                 ui.horizontal(|ui| {
                                     ui.label("Repeat");
                                     ui.add(egui::DragValue::new(&mut self.sound.repeats).range(1..=10).suffix(" times"));
@@ -421,6 +428,8 @@ impl App {
                                 .color(MUTED),
                             );
                         }
+                        // Keep the last card clear of the panel edge when scrolled to the end.
+                        ui.add_space(16.0);
                     });
             });
     }
@@ -441,6 +450,7 @@ impl App {
                     Some(BatchState::Paused) => ("Your queue is paused", "Resume from the next pending file, or edit the setup."),
                     Some(BatchState::Ready) => ("Review your queue", "Check the destinations, then start your batch."),
                     Some(BatchState::Finished) => ("Batch finished", "Review the results below. Failed jobs can be retried."),
+                    _ if self.folders_ready() => ("Ready to scan", "Scan the source to preview the batch before converting."),
                     _ => ("Ready when you are", "Choose your folders, then scan to preview the batch."),
                 };
                 ui.horizontal(|ui| {
@@ -557,7 +567,10 @@ impl App {
                 });
             });
     }
-    fn empty_state(&self, ui: &mut egui::Ui) {
+    fn empty_state(&mut self, ui: &mut egui::Ui) {
+        let ready = self.folders_ready();
+        let missing_source =
+            !self.input.trim().is_empty() && !Path::new(self.input.trim()).is_dir();
         let height = (ui.available_height() - 20.0).max(180.0);
         ui.allocate_ui_with_layout(
             Vec2::new(ui.available_width(), height),
@@ -579,29 +592,58 @@ impl App {
                     );
                 }
                 ui.add_space(14.0);
-                ui.label(
-                    RichText::new("Your next batch starts here")
-                        .size(22.0)
-                        .strong(),
-                );
-                ui.label(
-                    RichText::new("Choose a source and destination on the left.").color(MUTED),
-                );
+                let (title, hint) = if ready {
+                    (
+                        "Folders are set",
+                        "Scan the source to preview every file before anything converts.",
+                    )
+                } else if missing_source {
+                    (
+                        "Source folder not found",
+                        "Pick an existing source folder on the left.",
+                    )
+                } else {
+                    (
+                        "Your next batch starts here",
+                        "Choose a source and destination on the left.",
+                    )
+                };
+                ui.label(RichText::new(title).size(22.0).strong());
+                ui.label(RichText::new(hint).color(if missing_source { AMBER } else { MUTED }));
                 ui.label(
                     RichText::new("Scan first. Review the queue. Convert when you're ready.")
                         .color(MUTED)
                         .size(13.0),
                 );
+                if ready {
+                    ui.add_space(16.0);
+                    let enabled = self.can_edit() && !self.pending;
+                    if ui.add_enabled(enabled, primary("Scan folders")).clicked() {
+                        self.send(Command::Plan(self.config()));
+                    }
+                }
                 ui.add_space(20.0);
                 ui.horizontal_wrapped(|ui| {
                     ui.add_space((ui.available_width() - 440.0).max(0.0) / 2.0);
-                    for (number, label) in [
+                    let current = if ready { 1 } else { 0 };
+                    for (index, (number, label)) in [
                         ("01", "Choose folders"),
                         ("02", "Review files"),
                         ("03", "Start batch"),
-                    ] {
-                        badge(ui, number, BLUE);
-                        ui.label(RichText::new(label).size(12.0).color(MUTED));
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        if index < current {
+                            badge(ui, "✔", GREEN);
+                            ui.label(RichText::new(label).size(12.0).color(GREEN));
+                        } else if index == current {
+                            badge(ui, number, BLUE);
+                            ui.label(RichText::new(label).size(12.0).strong());
+                        } else {
+                            badge(ui, number, MUTED);
+                            ui.label(RichText::new(label).size(12.0).color(MUTED));
+                        }
                     }
                 });
             },
@@ -747,6 +789,40 @@ fn card() -> egui::Frame {
         .stroke(egui::Stroke::new(1.0_f32, LINE))
         .inner_margin(14)
 }
+/// A card that always spans the full column width, regardless of how wide its content is.
+fn full_card<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    card()
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            add(ui)
+        })
+        .inner
+}
+/// Checkbox with a visible outline on the dark card background and an accent fill when checked.
+fn check(ui: &mut egui::Ui, value: &mut bool, label: &str) -> egui::Response {
+    ui.scope(|ui| {
+        let (fill, outline) = if *value {
+            (BLUE.gamma_multiply(0.25), BLUE)
+        } else {
+            (BG, Color32::from_rgb(96, 118, 148))
+        };
+        let mark = egui::Stroke::new(2.0_f32, BLUE);
+        let widgets = &mut ui.visuals_mut().widgets;
+        for state in [
+            &mut widgets.inactive,
+            &mut widgets.hovered,
+            &mut widgets.active,
+        ] {
+            state.bg_fill = fill;
+            state.weak_bg_fill = fill;
+            state.fg_stroke = mark;
+        }
+        widgets.inactive.bg_stroke = egui::Stroke::new(1.5_f32, outline);
+        widgets.hovered.bg_stroke = egui::Stroke::new(1.5_f32, BLUE);
+        ui.checkbox(value, label)
+    })
+    .inner
+}
 fn eyebrow(ui: &mut egui::Ui, text: &str) {
     ui.label(RichText::new(text).size(11.0).strong().color(MUTED));
 }
@@ -792,35 +868,65 @@ enum PathPicker {
     Executable,
 }
 fn path_field(ui: &mut egui::Ui, label: &str, value: &mut String, kind: PathPicker) {
-    ui.label(RichText::new(label).size(13.0));
-    ui.horizontal(|ui| {
-        let width = (ui.available_width() - 84.0).max(100.0);
-        ui.add_sized(
-            [width, 34.0],
-            egui::TextEdit::singleline(value)
-                .desired_width(width)
-                .font(egui::FontId::proportional(13.0)),
-        );
-        if ui
-            .add_sized([64.0, 34.0], egui::Button::new("Browse"))
-            .clicked()
-        {
-            let mut dialog = rfd::FileDialog::new().set_title(label);
-            // Existing folders open at themselves; preset/executable files open
-            // at their parent. For a new destination, use its closest existing ancestor.
-            if let Some(directory) = Path::new(value.as_str()).ancestors().find(|p| p.is_dir()) {
-                dialog = dialog.set_directory(directory);
+    // The text field shows the start of the path, so long paths hide the part that
+    // tells folders apart. Echo the final component next to the label instead.
+    let name = Path::new(value.trim())
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned());
+    ui.allocate_ui_with_layout(
+        Vec2::new(ui.available_width(), 18.0),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            ui.label(RichText::new(label).size(13.0));
+            if let Some(name) = name {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.add(
+                        egui::Label::new(RichText::new(name).size(12.0).strong().color(BLUE))
+                            .truncate(),
+                    );
+                });
             }
-            let selected = match kind {
-                PathPicker::Folder => dialog.pick_folder(),
-                PathPicker::Preset => dialog.add_filter("HandBrake preset", &["json"]).pick_file(),
-                PathPicker::Executable => dialog.add_filter("Executable", &["exe"]).pick_file(),
-            };
-            if let Some(path) = selected {
-                *value = path.display().to_string();
+        },
+    );
+    // Lay out right-to-left so Browse keeps its natural width and the field takes exactly
+    // the rest. Fixed widths that overshoot the column make a resizable panel grow every frame.
+    ui.allocate_ui_with_layout(
+        Vec2::new(ui.available_width(), 34.0),
+        egui::Layout::right_to_left(egui::Align::Center),
+        |ui| {
+            let browse = ui.add(egui::Button::new("Browse").min_size(Vec2::new(64.0, 34.0)));
+            let width = ui.available_width();
+            let response = ui.add_sized(
+                [width, 34.0],
+                egui::TextEdit::singleline(value)
+                    .desired_width(width)
+                    .vertical_align(egui::Align::Center)
+                    .font(egui::FontId::proportional(13.0)),
+            );
+            if !response.has_focus() && !value.is_empty() {
+                response.on_hover_text(value.as_str());
             }
-        }
-    });
+            if browse.clicked() {
+                let mut dialog = rfd::FileDialog::new().set_title(label);
+                // Existing folders open at themselves; preset/executable files open
+                // at their parent. For a new destination, use its closest existing ancestor.
+                if let Some(directory) = Path::new(value.as_str()).ancestors().find(|p| p.is_dir())
+                {
+                    dialog = dialog.set_directory(directory);
+                }
+                let selected = match kind {
+                    PathPicker::Folder => dialog.pick_folder(),
+                    PathPicker::Preset => {
+                        dialog.add_filter("HandBrake preset", &["json"]).pick_file()
+                    }
+                    PathPicker::Executable => dialog.add_filter("Executable", &["exe"]).pick_file(),
+                };
+                if let Some(path) = selected {
+                    *value = path.display().to_string();
+                }
+            }
+        },
+    );
 }
 fn filename(path: &Path) -> String {
     path.file_name()
