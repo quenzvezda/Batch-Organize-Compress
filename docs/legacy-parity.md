@@ -43,6 +43,9 @@ Additional legacy details to lock down with fixtures:
 
 ## Subsequent milestones
 
+The current, ordered port plan with sub-milestones is in
+[porting-milestones.md](porting-milestones.md). The list below is the original outline.
+
 1. Port the folder rules and independent Convert/Re-organize/Rename options, with
    the fixture matrix above and end-to-end output-tree comparisons.
 2. Add completion events and sound options. Default to one batch notification;
