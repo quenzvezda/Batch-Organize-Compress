@@ -95,6 +95,8 @@ pub struct App {
     python: String,
     handbrake: String,
     preset: String,
+    /// Preset path and the `PresetName` read from it, cached so the file is parsed once per change.
+    preset_name: (String, Option<String>),
     quality: u8,
     width: u32,
     height: u32,
@@ -119,6 +121,7 @@ impl App {
             python: locations.python.display().to_string(),
             handbrake: locations.handbrake.display().to_string(),
             preset: locations.preset.display().to_string(),
+            preset_name: (String::new(), None),
             quality: 85,
             width: 2000,
             height: 2000,
@@ -226,32 +229,26 @@ impl App {
             .frame(
                 egui::Frame::new()
                     .fill(PANEL)
-                    .inner_margin(egui::Margin::symmetric(24, 18)),
+                    .inner_margin(egui::Margin::symmetric(24, 10)),
             )
             .show(ctx, |ui| {
+                // The window title already names the app, so the header stays one slim row.
+                // Batch status lives in the action bar only.
                 ui.horizontal(|ui| {
                     egui::Frame::new()
                         .fill(Color32::from_rgb(34, 58, 91))
-                        .corner_radius(10)
-                        .inner_margin(12)
+                        .corner_radius(7)
+                        .inner_margin(egui::Margin::symmetric(8, 5))
                         .show(ui, |ui| {
-                            ui.label(RichText::new("BM").size(22.0).strong().color(BLUE));
+                            ui.label(RichText::new("BM").size(15.0).strong().color(BLUE));
                         });
-                    ui.vertical(|ui| {
-                        ui.label(RichText::new("Batch Mover").size(27.0).strong());
-                        ui.label(
-                            RichText::new("A clearer path from source to finished media.")
-                                .color(MUTED)
-                                .size(13.0),
-                        );
-                    });
+                    ui.label(RichText::new("Batch Mover").size(20.0).strong());
+                    ui.label(
+                        RichText::new("A clearer path from source to finished media.")
+                            .color(MUTED)
+                            .size(13.0),
+                    );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let (label, color) = match &self.batch {
-                            Some(batch) => batch_label(batch.state),
-                            None if self.folders_ready() => ("Ready to scan", BLUE),
-                            None => ("Ready to set up", MUTED),
-                        };
-                        badge(ui, label, color);
                         if ui.button("Open logs").clicked() {
                             let path = self
                                 .checkpoint
@@ -331,8 +328,7 @@ impl App {
                                         },
                                     );
                                 });
-                                ui.spacing_mut().slider_width =
-                                    (ui.available_width() - 15.0).max(100.0);
+                                ui.spacing_mut().slider_width = ui.available_width();
                                 ui.add(
                                     egui::Slider::new(&mut self.quality, 1..=100)
                                         .show_value(false)
@@ -358,11 +354,16 @@ impl App {
                                             .speed(10.0),
                                     );
                                 });
-                                path_field(
+                                if self.preset_name.0 != self.preset {
+                                    self.preset_name =
+                                        (self.preset.clone(), preset_name(Path::new(&self.preset)));
+                                }
+                                path_field_named(
                                     ui,
                                     "Video preset",
                                     &mut self.preset,
                                     PathPicker::Preset,
+                                    self.preset_name.1.clone(),
                                 );
                                 ui.label(
                                     RichText::new("Images: JPG    |    Videos: MP4")
@@ -381,26 +382,44 @@ impl App {
                                     .on_hover_text(
                                         "Keep each parent album and flatten child folders inside that album.",
                                     );
+                                check_hint(
+                                    ui,
+                                    if self.flatten {
+                                        "Child folders are flattened into each parent album."
+                                    } else {
+                                        "The folder structure is copied as-is."
+                                    },
+                                );
                                 check(ui, &mut self.rename, "Rename within each parent")
                                     .on_hover_text("Use the album name and a counter starting at 1 for each parent. Root files keep their names.");
-                                let hint = if self.rename {
-                                    "Example: Album A 1.jpg"
-                                } else {
-                                    "Keep the original filenames."
-                                };
-                                ui.label(RichText::new(hint).size(12.0).color(MUTED));
+                                check_hint(
+                                    ui,
+                                    if self.rename {
+                                        "Example: Album A 1.jpg"
+                                    } else {
+                                        "Original filenames are kept."
+                                    },
+                                );
                             });
                             ui.add_space(6.0);
-                            full_card(ui,|ui| {
-                                section(ui,"Completion sound","Notify me when the whole batch is finished.");
-                                check(ui, &mut self.sound.enabled,"Play sound when batch finishes");
-                                ui.horizontal(|ui| {
-                                    ui.label("Repeat");
-                                    ui.add(egui::DragValue::new(&mut self.sound.repeats).range(1..=10).suffix(" times"));
-                                    if ui.button("Test sound").clicked() {self.send(Command::TestSound(self.sound));}
+                            // Rarely changed, so it stays collapsed with its state in the title.
+                            let sound = if self.sound.enabled {
+                                format!("On · {}×", self.sound.repeats)
+                            } else {
+                                "Off".to_owned()
+                            };
+                            egui::CollapsingHeader::new(format!("Completion sound · {sound}"))
+                                .id_salt("completion_sound")
+                                .show(ui, |ui| {
+                                    check(ui, &mut self.sound.enabled, "Play sound when batch finishes");
+                                    ui.horizontal(|ui| {
+                                        ui.label("Repeat");
+                                        ui.add(egui::DragValue::new(&mut self.sound.repeats).range(1..=10).suffix(" times"));
+                                        if ui.button("Test sound").clicked() {
+                                            self.send(Command::TestSound(self.sound));
+                                        }
+                                    });
                                 });
-                            });
-                            ui.add_space(6.0);
                             egui::CollapsingHeader::new("Advanced · conversion tools").show(
                                 ui,
                                 |ui| {
@@ -453,8 +472,21 @@ impl App {
                     _ if self.folders_ready() => ("Ready to scan", "Scan the source to preview the batch before converting."),
                     _ => ("Ready when you are", "Choose your folders, then scan to preview the batch."),
                 };
+                let status = match state {
+                    Some(state) => batch_label(state).1,
+                    None if self.folders_ready() => BLUE,
+                    None => MUTED,
+                };
                 ui.horizontal(|ui| {
-                    ui.vertical(|ui| { ui.strong(title); ui.label(RichText::new(hint).size(12.0).color(MUTED)); });
+                    ui.vertical(|ui| {
+                        // Not ui.horizontal: that reserves a full button height for one text line.
+                        ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), 18.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            let (dot, _) = ui.allocate_exact_size(Vec2::splat(10.0), egui::Sense::hover());
+                            ui.painter().circle_filled(dot.center(), 4.5, status);
+                            ui.strong(title);
+                        });
+                        ui.label(RichText::new(hint).size(12.0).color(MUTED));
+                    });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let (label,command,enabled) = if self.can_edit() { ("Scan folders",Command::Plan(self.config()),true) }
                             else { match state {
@@ -496,18 +528,21 @@ impl App {
                 let total = self.batch.as_ref().map_or(0, |s| s.jobs.len());
                 let completed = self.batch.as_ref().map_or(0, Session::completed);
                 let failed = self.batch.as_ref().map_or(0, Session::failed);
-                ui.columns(3, |cols| {
-                    metric(&mut cols[0], "FILES IN QUEUE", total, BLUE);
-                    metric(&mut cols[1], "COMPLETED", completed, GREEN);
-                    metric(
-                        &mut cols[2],
-                        "NEEDS ATTENTION",
-                        failed,
-                        if failed > 0 { AMBER } else { MUTED },
-                    );
-                });
-                ui.add_space(12.0);
+                // With nothing scanned the counters are all zero and the tab counts say the
+                // same thing, so the summary row only appears once there is a queue.
                 if total > 0 {
+                    ui.columns(3, |cols| {
+                        metric(&mut cols[0], "FILES IN QUEUE", total, BLUE);
+                        metric(&mut cols[1], "COMPLETED", completed, GREEN);
+                        metric(
+                            &mut cols[2],
+                            "NEEDS ATTENTION",
+                            failed,
+                            if failed > 0 { AMBER } else { MUTED },
+                        );
+                    });
+                    ui.add_space(12.0);
+
                     let staged = self.batch.as_ref().map_or(0, |s| {
                         s.jobs
                             .iter()
@@ -544,16 +579,44 @@ impl App {
                     });
                     ui.add_space(8.0);
                 }
+                let count = |kind: Kind| {
+                    self.batch
+                        .as_ref()
+                        .map_or(0, |s| s.jobs.iter().filter(|j| j.kind == kind).count())
+                };
+                let tabs = [
+                    (Filter::All, "All files", total),
+                    (Filter::Images, "Images", count(Kind::Image)),
+                    (Filter::Videos, "Videos", count(Kind::Video)),
+                    (Filter::Failed, "Failed", failed),
+                ];
                 card().show(ui, |ui| {
                     ui.set_width(ui.available_width());
+                    // Fill the rest of the panel instead of leaving a dead band below the card.
+                    ui.set_min_height(ui.available_height());
                     ui.horizontal(|ui| {
-                        for (filter, name) in [
-                            (Filter::All, "All files"),
-                            (Filter::Images, "Images"),
-                            (Filter::Videos, "Videos"),
-                            (Filter::Failed, "Failed"),
-                        ] {
-                            ui.selectable_value(&mut self.filter, filter, name);
+                        for (filter, name, n) in tabs {
+                            let mut text = egui::text::LayoutJob::default();
+                            RichText::new(format!("{name}  ")).append_to(
+                                &mut text,
+                                ui.style(),
+                                egui::FontSelection::Default,
+                                egui::Align::Center,
+                            );
+                            RichText::new(n.to_string())
+                                .size(12.0)
+                                .color(if filter == Filter::Failed && n > 0 {
+                                    AMBER
+                                } else {
+                                    MUTED
+                                })
+                                .append_to(
+                                    &mut text,
+                                    ui.style(),
+                                    egui::FontSelection::Default,
+                                    egui::Align::Center,
+                                );
+                            ui.selectable_value(&mut self.filter, filter, text);
                         }
                     });
                     ui.add_space(4.0);
@@ -823,6 +886,28 @@ fn check(ui: &mut egui::Ui, value: &mut bool, label: &str) -> egui::Response {
     })
     .inner
 }
+/// Muted description aligned with a checkbox label, directly under that checkbox.
+fn check_hint(ui: &mut egui::Ui, text: &str) {
+    let indent = ui.spacing().icon_width + ui.spacing().icon_spacing;
+    ui.allocate_ui_with_layout(
+        Vec2::new(ui.available_width(), 16.0),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            ui.add_space(indent);
+            ui.label(RichText::new(text).size(12.0).color(MUTED));
+        },
+    );
+    ui.add_space(4.0);
+}
+/// The `PresetName` of the first preset in a HandBrake preset export.
+fn preset_name(path: &Path) -> Option<String> {
+    let json: serde_json::Value = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+    json.get("PresetList")?
+        .get(0)?
+        .get("PresetName")?
+        .as_str()
+        .map(str::to_owned)
+}
 fn eyebrow(ui: &mut egui::Ui, text: &str) {
     ui.label(RichText::new(text).size(11.0).strong().color(MUTED));
 }
@@ -851,16 +936,20 @@ fn primary(label: &str) -> egui::Button<'_> {
     .min_size(Vec2::new(155.0, 42.0))
 }
 fn metric(ui: &mut egui::Ui, label: &str, value: usize, color: Color32) {
-    card().show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        eyebrow(ui, label);
-        ui.label(
-            RichText::new(value.to_string())
-                .size(29.0)
-                .strong()
-                .color(color),
-        );
-    });
+    card()
+        .inner_margin(egui::Margin::symmetric(14, 8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(value.to_string())
+                        .size(22.0)
+                        .strong()
+                        .color(color),
+                );
+                eyebrow(ui, label);
+            });
+        });
 }
 enum PathPicker {
     Folder,
@@ -868,11 +957,23 @@ enum PathPicker {
     Executable,
 }
 fn path_field(ui: &mut egui::Ui, label: &str, value: &mut String, kind: PathPicker) {
+    path_field_named(ui, label, value, kind, None);
+}
+/// Path input whose label row shows `name`, or the final path component when `name` is None.
+fn path_field_named(
+    ui: &mut egui::Ui,
+    label: &str,
+    value: &mut String,
+    kind: PathPicker,
+    name: Option<String>,
+) {
     // The text field shows the start of the path, so long paths hide the part that
     // tells folders apart. Echo the final component next to the label instead.
-    let name = Path::new(value.trim())
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned());
+    let name = name.or_else(|| {
+        Path::new(value.trim())
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+    });
     ui.allocate_ui_with_layout(
         Vec2::new(ui.available_width(), 18.0),
         egui::Layout::left_to_right(egui::Align::Center),
