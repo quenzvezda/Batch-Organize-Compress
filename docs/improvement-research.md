@@ -1,5 +1,7 @@
 # Improvement Research: Pause/Resume & Auto-Extract
 
+> **Correction (2026-11-23):** The conclusion below that HandBrakeCLI has no native pause/resume is incorrect. Versioned official source confirms interactive `p`/`r` commands. Windows console control and persistent recovery require separate handling. See [HandBrakeCLI native pause/resume research](handbrake-native-pause-research.md) for the updated findings and remaining integration checks. Treat the older pause analysis below as historical research.
+
 > **Status:** Research-only — no code changes in this document.  
 > **Scope:** Two proposed features: (1) Pause/Resume pipeline execution, (2) Auto-Extract archives.  
 > **OS Target Assumption:** Windows-primary (app currently uses `CREATE_NO_WINDOW`, `winsound`, `os.startfile`). Cross-platform notes included where relevant.

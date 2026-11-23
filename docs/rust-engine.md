@@ -1,0 +1,144 @@
+# Rust desktop application: first working slice
+
+The native GUI uses egui/eframe. A dedicated Rust engine thread owns the session,
+job states and converter process handles. The GUI sends commands and receives
+snapshots; it never mutates an active session. No rust-anything dependency is used.
+
+Structured local diagnostics and the user-operated investigation workflow are
+documented in [debugging.md](debugging.md). Use Open logs in the GUI and
+`scripts/query-logs.ps1` for a bounded, filtered timeline rather than dumping logs.
+
+## Run the compiled application
+
+Open `Batch Mover.exe` beside the README. Normal launches require no Cargo, Rust
+compiler, terminal or batch file. Python with Pillow and HandBrakeCLI are still
+external conversion dependencies. Executable discovery checks the inherited PATH
+and Windows user/machine PATH registry entries without changing the environment.
+
+To rebuild the executable after source changes, use `start-rust.bat --build`
+(requires the Rust MSVC toolchain and linker). This copies the release binary to
+`Batch Mover.exe`. `start-rust.bat` also opens that copy when present. For development:
+
+```powershell
+cargo run --bin batch-mover
+```
+
+The batch launcher refreshes PATH for its child process and resolves Cargo from
+`CARGO_HOME`, PATH, or the standard user `.cargo/bin` installation. This handles
+Explorer inheriting an older PATH than a newly opened PowerShell. Run
+`start-rust.bat --check` to verify Cargo discovery without building or opening the GUI.
+
+Select separate source/destination folders in the setup sidebar, adjust settings,
+then Scan folders. Review the queue and press Start batch. Queue filters select
+images, videos or failed jobs; selecting a row shows paths and error details.
+Executable paths can be changed under Advanced. Video jobs use the first named preset in the chosen
+HandBrake JSON. Images become JPEG and videos become MP4.
+
+Before scanning, input must be an existing accessible folder and both paths must
+be absolute, valid, non-overlapping folders. A missing output displays an English
+Yes/No confirmation before creation. A non-empty output also asks Yes/No and states
+that existing files will not be overwritten or deleted. No cancels without creating
+directories or starting conversion. Yes is scoped to the reviewed paths, which are
+checked again before preparing the queue. All planned file/folder conflicts are
+rejected before conversion; non-conflicting files in an existing output are kept.
+Missing/unavailable drives, invalid Windows names, input/output file paths, blocked
+subfolder ancestors and linked output subfolders escaping the destination are rejected.
+
+Defaults are relative to the running executable. Cargo development builds detect
+their checkout at runtime. If no adjacent preset exists, an embedded default is
+written to `%LOCALAPPDATA%\BatchMover`. The Pillow worker is embedded as well;
+Python with Pillow and HandBrakeCLI must be installed separately. This is a
+compiled application, not yet an installer bundling all external media tools.
+
+## Ownership and recovery
+
+- Rust discovers and naturally sorts inputs, plans output paths, detects filename
+  collisions, and preserves first-level parent albums when Re-organize is enabled.
+  Child folders are flattened inside each album. Rename numbers direct album files
+  from 1 per parent; root files and nested files without Re-organize keep their names.
+  Sources are preserved. These four option combinations are compared against the
+  actual legacy Python Re-organize/Rename functions using disposable fixtures.
+- Pillow receives one versioned JSON request on stdin, writes only the supplied
+  staging file, returns a job-identified result, and exits. Its script is embedded
+  in the Rust binary. Python owns no queue, GUI or pause controller.
+- Rust invokes HandBrakeCLI directly with the supplied input, staging path and
+  named preset. Separate threads continuously drain its stdout and stderr into a
+  bounded diagnostic buffer so a full pipe does not block encoding.
+- Pause after current file enters Pausing, finishes the active conversion, writes
+  its checkpoint, then enters Paused. No new job is scheduled in that state.
+- Stop current file terminates/reaps the process, removes its partial staging
+  file and requeues it. Normal window close performs the same cleanup and saves.
+- Windows converters are assigned to a kill-on-close Job Object. This closes the
+  process group if the owning host exits. There is still a short spawn-to-assignment
+  window; this first version does not claim atomic process creation/assignment.
+- The checkpoint is `%LOCALAPPDATA%\BatchMover\rust-session.json`, separate from
+  legacy Python sessions. An existing checkout `sessions/rust-session.json` is
+  retained for compatibility. Each update flushes a temporary file and replaces the checkpoint.
+  Interrupted jobs restart from their beginning. Completed jobs remain completed.
+- New sessions (schema 2) stage conversions in a sibling workspace:
+  `<output parent>/.batch-mover-temp/<session UUID>/converted`. A separate `extracted`
+  directory is reserved for the upcoming extraction implementation; it does not
+  mean Auto-Extract is available yet. A session/output ownership marker is checked
+  before recursive cleanup. Other batches and source folders are never removed.
+- Converted files have a Staged state. Output publication begins only after all
+  pending conversions have been attempted, in the explicit Finalizing phase.
+  Publication is recoverable per file, not one atomic transaction for the whole batch.
+- Output publication uses a same-volume hard link that refuses to overwrite an
+  existing output. Staging remains linked until completion is checkpointed, allowing
+  recovery from a crash between publication and checkpoint. Output storage must
+  support hard links (for example NTFS). Power-loss durability across filesystem
+  metadata updates is not guaranteed.
+- Successful batches clean the complete owned workspace, including both temporary
+  areas. Pause/ordinary close preserves staged data. Failed batches retain temporary
+  data for Retry failed; Edit setup or a new scan discards the old owned workspace.
+  Cleanup errors are reported, not silently ignored. Version-1 checkpoints retain
+  their recorded destination paths and use conservative known-file cleanup.
+- Source size/modification time is checked before dispatch. This is a lightweight
+  change check, not a content hash or a lock against external modification.
+
+## Completion sound
+
+The setup sidebar includes Play sound when batch finishes, a repeat count (1–10),
+and Test sound. The old `Complete.wav` is embedded in the executable. Windows audio
+plays on a separate worker thread; conversion and GUI handling do not wait for it.
+Sound settings are captured when scanning the batch and restored with its checkpoint.
+
+The engine requests notification after finalization/cleanup, once per batch cycle,
+including a completed batch with failed jobs. Pause, individual file completion,
+fatal engine errors and restoration of a finished checkpoint do not trigger it.
+Retry failed starts another notification cycle. A checkpoint marker is committed
+before queuing sound, giving at-most-once scheduling: a crash in that small window
+can lose a notification rather than replay it after restart. Closing the application
+cancels remaining repetitions and waits for the currently playing clip to return.
+
+Playback errors appear in the UI/logs and do not change completed conversion results.
+The queue is bounded; a busy sound worker reports a skipped request rather than
+building an unbounded audio backlog. Non-Windows playback is not implemented.
+Automated tests use an injected audio backend without making audible sound; use
+Test sound to verify the local output device and volume.
+
+## Current scope and remaining migration
+
+Working slice: image/video conversion, preview, natural ordering, legacy parent/child
+Re-organize and per-parent Rename, queue status, graceful pause/resume, stop/requeue,
+retry failed jobs and restore checkpoint. Convert-Off/copy-only behavior is still
+a later milestone; this version always converts supported media files.
+
+Native HandBrake `p`/`r` control via Windows console/ConPTY remains a separate
+integration milestone; the GUI deliberately offers only finish-current-file pause.
+See `handbrake-native-pause-research.md`. Mid-encode progress, FFmpeg creation-time
+metadata restoration, archive extraction/password vault, shutdown options,
+and complete legacy-flow parity are not implemented in this first slice.
+
+## Checks
+
+```powershell
+cargo fmt --all -- --check
+cargo clippy --all-targets -- -D warnings
+cargo test --all-targets
+python tests-rust/test_pillow_worker.py
+```
+
+Rust integration and process-lifecycle tests require `python` on PATH and Pillow.
+All conversion fixtures use temporary folders; no real input/output collection is
+used. HandBrake runtime tests are separate from these checks.

@@ -1,4 +1,6 @@
 # Python
+/target/
+/Batch Mover.exe
 __pycache__/
 *.pyc
 *.pyo
@@ -14,6 +16,7 @@ improment-notes.txt
 verify-setup.ps1
 docs/superpowers/
 /temp_extract/
+/.batch-mover-temp/
 
 # IDE
 .idea

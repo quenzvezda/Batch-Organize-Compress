@@ -1,0 +1,850 @@
+use batch_mover::{
+    engine::{Command, Engine, Event},
+    model::*,
+    runtime::Locations,
+    session,
+};
+use eframe::egui::{self, Color32, RichText, Vec2};
+use std::{
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+const BG: Color32 = Color32::from_rgb(14, 19, 28);
+const PANEL: Color32 = Color32::from_rgb(19, 26, 38);
+const CARD: Color32 = Color32::from_rgb(24, 33, 47);
+const LINE: Color32 = Color32::from_rgb(43, 56, 75);
+const TEXT: Color32 = Color32::from_rgb(229, 237, 248);
+const MUTED: Color32 = Color32::from_rgb(142, 160, 184);
+const BLUE: Color32 = Color32::from_rgb(105, 166, 255);
+const GREEN: Color32 = Color32::from_rgb(105, 211, 169);
+const AMBER: Color32 = Color32::from_rgb(244, 192, 104);
+const RED: Color32 = Color32::from_rgb(248, 135, 143);
+
+pub fn configure(ctx: &egui::Context) {
+    let mut style = (*ctx.style()).clone();
+    style.visuals = egui::Visuals::dark();
+    style.visuals.panel_fill = PANEL;
+    style.visuals.window_fill = CARD;
+    style.visuals.extreme_bg_color = BG;
+    style.visuals.faint_bg_color = CARD;
+    style.visuals.override_text_color = Some(TEXT);
+    style.visuals.selection.bg_fill = Color32::from_rgb(43, 78, 124);
+    style.visuals.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0_f32, LINE);
+    style.visuals.widgets.inactive.bg_fill = Color32::from_rgb(33, 46, 65);
+    style.visuals.widgets.inactive.weak_bg_fill = Color32::from_rgb(33, 46, 65);
+    style.visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.0_f32, LINE);
+    style.visuals.widgets.hovered.bg_fill = Color32::from_rgb(44, 63, 89);
+    style.visuals.widgets.hovered.weak_bg_fill = Color32::from_rgb(44, 63, 89);
+    style.visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0_f32, BLUE);
+    style.visuals.widgets.active.bg_fill = Color32::from_rgb(53, 86, 132);
+    style.visuals.widgets.active.weak_bg_fill = Color32::from_rgb(53, 86, 132);
+    style.spacing.item_spacing = Vec2::new(10.0, 9.0);
+    style.spacing.button_padding = Vec2::new(14.0, 9.0);
+    style.spacing.interact_size = Vec2::new(40.0, 34.0);
+    style
+        .text_styles
+        .insert(egui::TextStyle::Body, egui::FontId::proportional(15.0));
+    style
+        .text_styles
+        .insert(egui::TextStyle::Button, egui::FontId::proportional(14.0));
+    style
+        .text_styles
+        .insert(egui::TextStyle::Small, egui::FontId::proportional(12.0));
+    style
+        .text_styles
+        .insert(egui::TextStyle::Heading, egui::FontId::proportional(25.0));
+    ctx.set_style(style);
+}
+
+pub fn icon() -> egui::IconData {
+    let mut rgba = Vec::with_capacity(64 * 64 * 4);
+    for y in 0..64 {
+        for x in 0..64 {
+            let tile = (12..30).contains(&x) || (34..52).contains(&x);
+            let row = (12..30).contains(&y) || (34..52).contains(&y);
+            let color = if tile && row {
+                if x > 32 && y > 32 { GREEN } else { BLUE }
+            } else {
+                BG
+            };
+            rgba.extend_from_slice(&color.to_array());
+        }
+    }
+    egui::IconData {
+        rgba,
+        width: 64,
+        height: 64,
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Filter {
+    All,
+    Images,
+    Videos,
+    Failed,
+}
+
+pub struct App {
+    engine: Engine,
+    checkpoint: PathBuf,
+    batch: Option<Session>,
+    input: String,
+    output: String,
+    python: String,
+    handbrake: String,
+    preset: String,
+    quality: u8,
+    width: u32,
+    height: u32,
+    flatten: bool,
+    rename: bool,
+    sound: SoundSettings,
+    notice: Option<(String, bool)>,
+    pending: bool,
+    closing: bool,
+    filter: Filter,
+    selected: Option<uuid::Uuid>,
+}
+
+impl App {
+    pub fn new(locations: Locations) -> Self {
+        Self {
+            engine: Engine::spawn(locations.checkpoint.clone()),
+            checkpoint: locations.checkpoint,
+            batch: None,
+            input: locations.root.join("input").display().to_string(),
+            output: locations.root.join("output").display().to_string(),
+            python: locations.python.display().to_string(),
+            handbrake: locations.handbrake.display().to_string(),
+            preset: locations.preset.display().to_string(),
+            quality: 85,
+            width: 2000,
+            height: 2000,
+            flatten: false,
+            rename: false,
+            sound: SoundSettings::default(),
+            notice: None,
+            pending: false,
+            closing: false,
+            filter: Filter::All,
+            selected: None,
+        }
+    }
+    fn send(&mut self, command: Command) {
+        match self.engine.commands.send(command) {
+            Ok(()) => {
+                self.pending = true;
+                self.notice = None;
+            }
+            Err(error) => self.notice = Some((error.to_string(), true)),
+        }
+    }
+    fn config(&self) -> Config {
+        Config {
+            input: self.input.clone().into(),
+            output: self.output.clone().into(),
+            python: self.python.clone().into(),
+            handbrake: self.handbrake.clone().into(),
+            preset: self.preset.clone().into(),
+            quality: self.quality,
+            resolution: [self.width, self.height],
+            reorganize: self.flatten,
+            rename: self.rename,
+            sound: self.sound,
+        }
+    }
+    fn can_edit(&self) -> bool {
+        !self.pending
+            && self
+                .batch
+                .as_ref()
+                .is_none_or(|s| matches!(s.state, BatchState::Finished | BatchState::Stopped))
+    }
+    fn receive(&mut self, ctx: &egui::Context) {
+        while let Ok(event) = self.engine.events.try_recv() {
+            self.pending = false;
+            match event {
+                Event::ConfirmationRequired {
+                    request_id,
+                    title,
+                    message,
+                } => {
+                    let answer = rfd::MessageDialog::new()
+                        .set_title(title)
+                        .set_description(message)
+                        .set_level(rfd::MessageLevel::Warning)
+                        .set_buttons(rfd::MessageButtons::YesNo)
+                        .show();
+                    self.send(Command::ConfirmPlan {
+                        request_id,
+                        accepted: answer == rfd::MessageDialogResult::Yes,
+                    });
+                }
+                Event::PlanCancelled => {
+                    self.notice = Some(("Scan cancelled. No conversion was started.".into(), false))
+                }
+                Event::Notice(message) => self.notice = Some((message, false)),
+                Event::Snapshot(batch) => {
+                    if self.batch.as_ref().is_none_or(|s| s.id != batch.id) {
+                        self.input = batch.config.input.display().to_string();
+                        self.output = batch.config.output.display().to_string();
+                        self.preset = batch.config.preset.display().to_string();
+                        self.python = batch.config.python.display().to_string();
+                        self.handbrake = batch.config.handbrake.display().to_string();
+                        self.quality = batch.config.quality;
+                        [self.width, self.height] = batch.config.resolution;
+                        self.flatten = batch.config.reorganize;
+                        self.rename = batch.config.rename;
+                        self.sound = batch.config.sound;
+                        self.selected = None;
+                        self.filter = Filter::All;
+                    }
+                    self.batch = Some(batch);
+                }
+                Event::Error(error) => self.notice = Some((error, true)),
+                Event::Closed => {
+                    self.closing = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
+        }
+    }
+    fn restore(&mut self) {
+        match session::load(&self.checkpoint) {
+            Ok(batch) => self.send(Command::Start(batch)),
+            Err(error) => self.notice = Some((format!("{error:#}"), true)),
+        }
+    }
+    fn header(&mut self, ctx: &egui::Context) {
+        egui::TopBottomPanel::top("header")
+            .frame(
+                egui::Frame::new()
+                    .fill(PANEL)
+                    .inner_margin(egui::Margin::symmetric(24, 18)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    egui::Frame::new()
+                        .fill(Color32::from_rgb(34, 58, 91))
+                        .corner_radius(10)
+                        .inner_margin(12)
+                        .show(ui, |ui| {
+                            ui.label(RichText::new("BM").size(22.0).strong().color(BLUE));
+                        });
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new("Batch Mover").size(27.0).strong());
+                        ui.label(
+                            RichText::new("A clearer path from source to finished media.")
+                                .color(MUTED)
+                                .size(13.0),
+                        );
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let (label, color) = self
+                            .batch
+                            .as_ref()
+                            .map(|s| batch_label(s.state))
+                            .unwrap_or(("Ready to set up", MUTED));
+                        badge(ui, label, color);
+                        if ui.button("Open logs").clicked() {
+                            let path = self
+                                .checkpoint
+                                .parent()
+                                .unwrap_or(Path::new("."))
+                                .join("logs");
+                            let result = std::fs::create_dir_all(&path).and_then(|_| {
+                                #[cfg(windows)]
+                                let program = "explorer.exe";
+                                #[cfg(not(windows))]
+                                let program = "xdg-open";
+                                std::process::Command::new(program)
+                                    .arg(&path)
+                                    .spawn()
+                                    .map(|_| ())
+                            });
+                            if let Err(error) = result {
+                                self.notice = Some((format!("Cannot open logs: {error}"), true));
+                            }
+                        }
+                    });
+                });
+            });
+    }
+    fn settings(&mut self, ctx: &egui::Context) {
+        let enabled = self.can_edit();
+        egui::SidePanel::left("setup")
+            .exact_width(360.0)
+            .resizable(false)
+            .frame(egui::Frame::new().fill(PANEL).inner_margin(18))
+            .show(ctx, |ui| {
+                ui.set_width(324.0);
+                ui.spacing_mut().item_spacing.y = 6.0;
+                egui::ScrollArea::vertical()
+                    .id_salt("setup_scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        eyebrow(ui, "BATCH SETUP");
+                        ui.add_space(4.0);
+                        ui.add_enabled_ui(enabled, |ui| {
+                            card().show(ui, |ui| {
+                                section(ui, "Folders", "Choose where your media goes.");
+                                path_field(
+                                    ui,
+                                    "Source folder",
+                                    &mut self.input,
+                                    PathPicker::Folder,
+                                );
+                                path_field(
+                                    ui,
+                                    "Destination folder",
+                                    &mut self.output,
+                                    PathPicker::Folder,
+                                );
+                                ui.label(
+                                    RichText::new("Original files stay untouched.")
+                                        .size(12.0)
+                                        .color(GREEN),
+                                );
+                            });
+                            ui.add_space(4.0);
+                            card().show(ui, |ui| {
+                                section(ui, "Conversion", "Image and video output settings.");
+                                ui.horizontal(|ui| {
+                                    ui.label("JPEG quality");
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            ui.label(
+                                                RichText::new(format!("{}%", self.quality))
+                                                    .color(BLUE)
+                                                    .strong(),
+                                            );
+                                        },
+                                    );
+                                });
+                                ui.spacing_mut().slider_width =
+                                    (ui.available_width() - 15.0).max(100.0);
+                                ui.add(
+                                    egui::Slider::new(&mut self.quality, 1..=100)
+                                        .show_value(false)
+                                        .trailing_fill(true),
+                                );
+                                ui.label(
+                                    RichText::new("Maximum image dimensions")
+                                        .size(13.0)
+                                        .color(MUTED),
+                                );
+                                ui.horizontal(|ui| {
+                                    ui.add(
+                                        egui::DragValue::new(&mut self.width)
+                                            .range(1..=20000)
+                                            .suffix(" px")
+                                            .speed(10.0),
+                                    );
+                                    ui.label(RichText::new("×").color(MUTED));
+                                    ui.add(
+                                        egui::DragValue::new(&mut self.height)
+                                            .range(1..=20000)
+                                            .suffix(" px")
+                                            .speed(10.0),
+                                    );
+                                });
+                                path_field(
+                                    ui,
+                                    "Video preset",
+                                    &mut self.preset,
+                                    PathPicker::Preset,
+                                );
+                                ui.label(
+                                    RichText::new("Images: JPG    |    Videos: MP4")
+                                        .size(12.0)
+                                        .color(MUTED),
+                                );
+                            });
+                            ui.add_space(4.0);
+                            card().show(ui, |ui| {
+                                section(
+                                    ui,
+                                    "Output organization",
+                                    "Keep folders or simplify the result.",
+                                );
+                                ui.checkbox(&mut self.flatten, "Re-organize child folders")
+                                    .on_hover_text(
+                                        "Keep each parent album and flatten child folders inside that album.",
+                                    );
+                                ui.checkbox(&mut self.rename, "Rename within each parent")
+                                    .on_hover_text("Use the album name and a counter starting at 1 for each parent. Root files keep their names.");
+                                let hint = if self.rename {
+                                    "Example: Album A 1.jpg"
+                                } else {
+                                    "Keep the original filenames."
+                                };
+                                ui.label(RichText::new(hint).size(12.0).color(MUTED));
+                            });
+                            ui.add_space(6.0);
+                            card().show(ui,|ui| {
+                                section(ui,"Completion sound","Notify me when the whole batch is finished.");
+                                ui.checkbox(&mut self.sound.enabled,"Play sound when batch finishes");
+                                ui.horizontal(|ui| {
+                                    ui.label("Repeat");
+                                    ui.add(egui::DragValue::new(&mut self.sound.repeats).range(1..=10).suffix(" times"));
+                                    if ui.button("Test sound").clicked() {self.send(Command::TestSound(self.sound));}
+                                });
+                            });
+                            ui.add_space(6.0);
+                            egui::CollapsingHeader::new("Advanced · conversion tools").show(
+                                ui,
+                                |ui| {
+                                    path_field(
+                                        ui,
+                                        "Python executable",
+                                        &mut self.python,
+                                        PathPicker::Executable,
+                                    );
+                                    path_field(
+                                        ui,
+                                        "HandBrakeCLI executable",
+                                        &mut self.handbrake,
+                                        PathPicker::Executable,
+                                    );
+                                },
+                            );
+                        });
+                        if !enabled {
+                            ui.label(
+                                RichText::new(
+                                    "Pause and choose Edit setup to change these settings.",
+                                )
+                                .size(12.0)
+                                .color(MUTED),
+                            );
+                        }
+                    });
+            });
+    }
+    fn actions(&mut self, ctx: &egui::Context) {
+        egui::TopBottomPanel::bottom("actions").frame(egui::Frame::new().fill(PANEL).inner_margin(egui::Margin::symmetric(24,16)))
+            .show(ctx, |ui| {
+                if let Some((message,error)) = &self.notice {
+                    egui::Frame::new().fill(if *error { Color32::from_rgb(62,33,43) } else { CARD }).corner_radius(6).inner_margin(10)
+                        .show(ui, |ui| { ui.set_width(ui.available_width()); ui.label(RichText::new(message).color(if *error { RED } else { TEXT })); });
+                    ui.add_space(4.0);
+                }
+                let state = self.batch.as_ref().map(|s| s.state);
+                let failed = self.batch.as_ref().map_or(0, Session::failed);
+                let (title,hint) = match state {
+                    Some(BatchState::Finalizing) => ("Finalizing output", "Publishing converted files and cleaning temporary data."),
+                    Some(BatchState::Running) => ("Batch in progress", "Pause finishes the current file before holding the queue."),
+                    Some(BatchState::Pausing) => ("Finishing the current file", "The next file will wait until you resume."),
+                    Some(BatchState::Paused) => ("Your queue is paused", "Resume from the next pending file, or edit the setup."),
+                    Some(BatchState::Ready) => ("Review your queue", "Check the destinations, then start your batch."),
+                    Some(BatchState::Finished) => ("Batch finished", "Review the results below. Failed jobs can be retried."),
+                    _ => ("Ready when you are", "Choose your folders, then scan to preview the batch."),
+                };
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| { ui.strong(title); ui.label(RichText::new(hint).size(12.0).color(MUTED)); });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let (label,command,enabled) = if self.can_edit() { ("Scan folders",Command::Plan(self.config()),true) }
+                            else { match state {
+                                Some(BatchState::Ready) => ("Start batch",Command::Resume,true),
+                                Some(BatchState::Paused) => ("Resume batch",Command::Resume,true),
+                                Some(BatchState::Running | BatchState::Finalizing) => ("Pause after file",Command::Pause,true),
+                                _ => (if self.pending { "Please wait…" } else { "Pausing…" },Command::Pause,false),
+                            }};
+                        if ui.add_enabled(enabled && !self.pending, primary(label)).clicked() { self.send(command); }
+                        if matches!(state,Some(BatchState::Running | BatchState::Pausing))
+                            && ui.add_enabled(!self.pending,egui::Button::new(RichText::new("Stop & requeue").color(AMBER))).on_hover_text("Stop the active converter. Its partial file is removed and that job restarts on resume.").clicked() {
+                            self.send(Command::StopAndRequeue);
+                        }
+                        if matches!(state,Some(BatchState::Ready | BatchState::Paused))
+                            && ui.add_enabled(!self.pending,egui::Button::new("Edit setup")).clicked() { self.send(Command::CloseQueue); }
+                        if failed > 0 && matches!(state,Some(BatchState::Finished | BatchState::Paused))
+                            && ui.add_enabled(!self.pending,egui::Button::new("Retry failed")).clicked() { self.send(Command::RetryFailed); }
+                        if self.can_edit() && self.checkpoint.is_file() && ui.button("Restore queue").clicked() { self.restore(); }
+                        if self.pending { ui.spinner(); }
+                    });
+                });
+            });
+    }
+    fn workspace(&mut self, ctx: &egui::Context) {
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(BG).inner_margin(24))
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.heading("Conversion queue");
+                        ui.label(
+                            RichText::new("Every file, destination, and result in one place.")
+                                .color(MUTED)
+                                .size(13.0),
+                        );
+                    });
+                });
+                ui.add_space(12.0);
+                let total = self.batch.as_ref().map_or(0, |s| s.jobs.len());
+                let completed = self.batch.as_ref().map_or(0, Session::completed);
+                let failed = self.batch.as_ref().map_or(0, Session::failed);
+                ui.columns(3, |cols| {
+                    metric(&mut cols[0], "FILES IN QUEUE", total, BLUE);
+                    metric(&mut cols[1], "COMPLETED", completed, GREEN);
+                    metric(
+                        &mut cols[2],
+                        "NEEDS ATTENTION",
+                        failed,
+                        if failed > 0 { AMBER } else { MUTED },
+                    );
+                });
+                ui.add_space(12.0);
+                if total > 0 {
+                    let staged = self.batch.as_ref().map_or(0, |s| {
+                        s.jobs
+                            .iter()
+                            .filter(|j| j.state == JobState::Staged)
+                            .count()
+                    });
+                    let progress = (completed + failed + staged) as f32 / total as f32;
+                    ui.add(
+                        egui::ProgressBar::new(progress)
+                            .fill(BLUE)
+                            .desired_height(6.0),
+                    );
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "{} of {total} processed · {staged} awaiting finalization",
+                                completed + failed + staged
+                            ))
+                            .size(12.0)
+                            .color(MUTED),
+                        );
+                        if let Some(job) = self
+                            .batch
+                            .as_ref()
+                            .and_then(|s| s.jobs.iter().find(|j| j.state == JobState::Running))
+                        {
+                            ui.label(
+                                RichText::new(format!("Now converting: {}", filename(&job.input)))
+                                    .size(12.0)
+                                    .color(BLUE),
+                            )
+                            .on_hover_text(job.input.display().to_string());
+                        }
+                    });
+                    ui.add_space(8.0);
+                }
+                card().show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        for (filter, name) in [
+                            (Filter::All, "All files"),
+                            (Filter::Images, "Images"),
+                            (Filter::Videos, "Videos"),
+                            (Filter::Failed, "Failed"),
+                        ] {
+                            ui.selectable_value(&mut self.filter, filter, name);
+                        }
+                    });
+                    ui.add_space(4.0);
+                    ui.separator();
+                    ui.add_space(4.0);
+                    if total == 0 {
+                        self.empty_state(ui);
+                    } else {
+                        self.queue(ui);
+                    }
+                });
+            });
+    }
+    fn empty_state(&self, ui: &mut egui::Ui) {
+        let height = (ui.available_height() - 20.0).max(180.0);
+        ui.allocate_ui_with_layout(
+            Vec2::new(ui.available_width(), height),
+            egui::Layout::top_down(egui::Align::Center),
+            |ui| {
+                ui.add_space((height * 0.22).clamp(15.0, 80.0));
+                let (rect, _) = ui.allocate_exact_size(Vec2::splat(62.0), egui::Sense::hover());
+                ui.painter()
+                    .rect_filled(rect, 14, Color32::from_rgb(31, 49, 74));
+                for (x, y) in [(0., 0.), (1., 0.), (0., 1.), (1., 1.)] {
+                    let tile = egui::Rect::from_min_size(
+                        rect.min + Vec2::new(15. + x * 18., 15. + y * 18.),
+                        Vec2::splat(13.),
+                    );
+                    ui.painter().rect_filled(
+                        tile,
+                        3,
+                        if x == 1. && y == 1. { GREEN } else { BLUE },
+                    );
+                }
+                ui.add_space(14.0);
+                ui.label(
+                    RichText::new("Your next batch starts here")
+                        .size(22.0)
+                        .strong(),
+                );
+                ui.label(
+                    RichText::new("Choose a source and destination on the left.").color(MUTED),
+                );
+                ui.label(
+                    RichText::new("Scan first. Review the queue. Convert when you're ready.")
+                        .color(MUTED)
+                        .size(13.0),
+                );
+                ui.add_space(20.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.add_space((ui.available_width() - 440.0).max(0.0) / 2.0);
+                    for (number, label) in [
+                        ("01", "Choose folders"),
+                        ("02", "Review files"),
+                        ("03", "Start batch"),
+                    ] {
+                        badge(ui, number, BLUE);
+                        ui.label(RichText::new(label).size(12.0).color(MUTED));
+                    }
+                });
+            },
+        );
+    }
+    fn queue(&mut self, ui: &mut egui::Ui) {
+        let Some(batch) = &self.batch else {
+            return;
+        };
+        let jobs: Vec<_> = batch
+            .jobs
+            .iter()
+            .filter(|job| match self.filter {
+                Filter::All => true,
+                Filter::Images => job.kind == Kind::Image,
+                Filter::Videos => job.kind == Kind::Video,
+                Filter::Failed => matches!(job.state, JobState::Failed(_)),
+            })
+            .collect();
+        if jobs.is_empty() {
+            ui.add_space(30.0);
+            ui.label(RichText::new("No files in this view.").color(MUTED));
+            ui.add_space(30.0);
+            return;
+        }
+        let list_height = (ui.available_height() - 125.0).max(120.0);
+        egui::ScrollArea::vertical()
+            .id_salt("job_list")
+            .max_height(list_height)
+            .show_rows(ui, 64.0, jobs.len(), |ui, range| {
+                for i in range {
+                    let job = jobs[i];
+                    let selected = self.selected == Some(job.id);
+                    let response = egui::Frame::new()
+                        .fill(if selected {
+                            Color32::from_rgb(30, 48, 72)
+                        } else if i % 2 == 0 {
+                            PANEL
+                        } else {
+                            CARD
+                        })
+                        .corner_radius(6)
+                        .inner_margin(10)
+                        .show(ui, |ui| {
+                            ui.set_width((ui.available_width() - 2.0).max(0.0));
+                            ui.horizontal(|ui| {
+                                badge(
+                                    ui,
+                                    if job.kind == Kind::Image {
+                                        "IMG"
+                                    } else {
+                                        "VID"
+                                    },
+                                    if job.kind == Kind::Image { BLUE } else { AMBER },
+                                );
+                                let name_width = (ui.available_width() - 120.0).max(120.0);
+                                ui.allocate_ui_with_layout(
+                                    Vec2::new(name_width, 40.0),
+                                    egui::Layout::top_down(egui::Align::Min),
+                                    |ui| {
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(filename(&job.input)).strong(),
+                                            )
+                                            .truncate(),
+                                        )
+                                        .on_hover_text(job.input.display().to_string());
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(format!(
+                                                    "to {}",
+                                                    filename(&job.output)
+                                                ))
+                                                .size(12.0)
+                                                .color(MUTED),
+                                            )
+                                            .truncate(),
+                                        )
+                                        .on_hover_text(job.output.display().to_string());
+                                    },
+                                );
+                                let (label, color) = job_label(&job.state);
+                                badge(ui, label, color);
+                            });
+                        })
+                        .response
+                        .interact(egui::Sense::click());
+                    if response.clicked() {
+                        self.selected = Some(job.id);
+                    }
+                }
+            });
+        ui.add_space(8.0);
+        ui.separator();
+        if let Some(job) = batch.jobs.iter().find(|j| Some(j.id) == self.selected) {
+            ui.label(
+                RichText::new("FILE DETAILS")
+                    .size(11.0)
+                    .color(MUTED)
+                    .strong(),
+            );
+            ui.add(egui::Label::new(format!("From  {}", job.input.display())).truncate())
+                .on_hover_text(job.input.display().to_string());
+            ui.add(egui::Label::new(format!("To       {}", job.output.display())).truncate())
+                .on_hover_text(job.output.display().to_string());
+            if let JobState::Failed(error) = &job.state {
+                egui::ScrollArea::vertical()
+                    .id_salt("job_error")
+                    .max_height(75.0)
+                    .show(ui, |ui| {
+                        ui.label(RichText::new(error).color(RED).size(12.0));
+                    });
+            }
+        } else {
+            ui.label(
+                RichText::new("Select a file to inspect its full destination or error details.")
+                    .size(12.0)
+                    .color(MUTED),
+            );
+        }
+    }
+}
+
+impl eframe::App for App {
+    fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        self.receive(ctx);
+        if ctx.input(|i| i.viewport().close_requested()) && !self.closing {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.send(Command::Shutdown);
+        }
+        ctx.request_repaint_after(Duration::from_millis(100));
+        self.header(ctx);
+        self.actions(ctx);
+        self.settings(ctx);
+        self.workspace(ctx);
+    }
+}
+
+fn card() -> egui::Frame {
+    egui::Frame::new()
+        .fill(CARD)
+        .corner_radius(10)
+        .stroke(egui::Stroke::new(1.0_f32, LINE))
+        .inner_margin(14)
+}
+fn eyebrow(ui: &mut egui::Ui, text: &str) {
+    ui.label(RichText::new(text).size(11.0).strong().color(MUTED));
+}
+fn section(ui: &mut egui::Ui, title: &str, hint: &str) {
+    ui.label(RichText::new(title).size(16.0).strong());
+    ui.label(RichText::new(hint).size(12.0).color(MUTED));
+    ui.add_space(3.0);
+}
+fn badge(ui: &mut egui::Ui, label: &str, color: Color32) {
+    egui::Frame::new()
+        .fill(color.gamma_multiply(0.13))
+        .corner_radius(5)
+        .inner_margin(egui::Margin::symmetric(8, 5))
+        .show(ui, |ui| {
+            ui.label(RichText::new(label).color(color).size(12.0).strong());
+        });
+}
+fn primary(label: &str) -> egui::Button<'_> {
+    egui::Button::new(
+        RichText::new(label)
+            .strong()
+            .color(Color32::from_rgb(12, 26, 46)),
+    )
+    .fill(BLUE)
+    .corner_radius(7)
+    .min_size(Vec2::new(155.0, 42.0))
+}
+fn metric(ui: &mut egui::Ui, label: &str, value: usize, color: Color32) {
+    card().show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        eyebrow(ui, label);
+        ui.label(
+            RichText::new(value.to_string())
+                .size(29.0)
+                .strong()
+                .color(color),
+        );
+    });
+}
+enum PathPicker {
+    Folder,
+    Preset,
+    Executable,
+}
+fn path_field(ui: &mut egui::Ui, label: &str, value: &mut String, kind: PathPicker) {
+    ui.label(RichText::new(label).size(13.0));
+    ui.horizontal(|ui| {
+        let width = (ui.available_width() - 84.0).max(100.0);
+        ui.add_sized(
+            [width, 34.0],
+            egui::TextEdit::singleline(value)
+                .desired_width(width)
+                .font(egui::FontId::proportional(13.0)),
+        );
+        if ui
+            .add_sized([64.0, 34.0], egui::Button::new("Browse"))
+            .clicked()
+        {
+            let mut dialog = rfd::FileDialog::new().set_title(label);
+            // Existing folders open at themselves; preset/executable files open
+            // at their parent. For a new destination, use its closest existing ancestor.
+            if let Some(directory) = Path::new(value.as_str()).ancestors().find(|p| p.is_dir()) {
+                dialog = dialog.set_directory(directory);
+            }
+            let selected = match kind {
+                PathPicker::Folder => dialog.pick_folder(),
+                PathPicker::Preset => dialog.add_filter("HandBrake preset", &["json"]).pick_file(),
+                PathPicker::Executable => dialog.add_filter("Executable", &["exe"]).pick_file(),
+            };
+            if let Some(path) = selected {
+                *value = path.display().to_string();
+            }
+        }
+    });
+}
+fn filename(path: &Path) -> String {
+    path.file_name()
+        .unwrap_or(path.as_os_str())
+        .to_string_lossy()
+        .into_owned()
+}
+fn batch_label(state: BatchState) -> (&'static str, Color32) {
+    match state {
+        BatchState::Ready => ("Ready to start", BLUE),
+        BatchState::Running => ("Converting", BLUE),
+        BatchState::Finalizing => ("Finalizing output", BLUE),
+        BatchState::Pausing => ("Pausing after this file", AMBER),
+        BatchState::Paused => ("Paused", AMBER),
+        BatchState::Finished => ("Batch finished", GREEN),
+        BatchState::Stopped => ("Ready to set up", MUTED),
+    }
+}
+fn job_label(state: &JobState) -> (&'static str, Color32) {
+    match state {
+        JobState::Pending => ("Pending", MUTED),
+        JobState::Running => ("Converting", BLUE),
+        JobState::Staged => ("Converted", BLUE),
+        JobState::Completed => ("Completed", GREEN),
+        JobState::Failed(_) => ("Failed", RED),
+    }
+}

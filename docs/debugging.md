@@ -1,0 +1,85 @@
+# User-operated debugging
+
+The user operates the native GUI. Diagnostic inspection is read-only and filtered;
+do not replay a real conversion or delete a workspace just to obtain logs.
+
+## Temporary-file behavior
+
+A fresh Scan creates a batch UUID. Resume keeps that same UUID. A new application
+launch has a separate log instance UUID, so events from a restored batch can be
+correlated across launches using `batch_id`.
+
+With output `E:\Batch Rename - Mover\output`, a new batch writes first to:
+
+```text
+E:\Batch Rename - Mover\.batch-mover-temp\<batch UUID>\converted\<job UUID>.jpg
+```
+
+`extracted` is a separate area in the same owned workspace, reserved for archive
+extraction. All conversion attempts finish before Finalizing publishes successful
+jobs to their final destinations. Publication is per file, not an atomic whole-batch
+rename. A one-image batch can pass through staging and finalization too quickly to
+notice in Explorer. A paused batch preserves staging. Successful finalization cleans
+the workspace; failed batches retain it for retry. Schema-1 restored queues retain
+their historical paths. Never infer which executable/session ran from folder timing
+alone: use `job_started`, `conversion_staged` and `output_published` events.
+
+## Log location and schema
+
+Use **Open logs** in the GUI. Logs are in a `logs` folder beside the active Rust
+checkpoint: normally `%LOCALAPPDATA%\BatchMover\logs`; an existing development
+checkpoint under `sessions` uses `sessions\logs` instead. The directory is also
+recorded in `engine_started`.
+
+Each line is a JSON object with UTC RFC3339 `timestamp`, monotonic `elapsed_ms`,
+ordered `sequence`, `instance_id`, `batch_id`, `job_id`, host `pid`, `app_version`,
+`level`, `event` and typed `data`. Files rotate at about 8 MiB and keep their instance
+ID across numbered parts. Lines are flushed individually; this is not a guarantee
+against power loss. Logs are not automatically deleted by legacy-folder cleanup.
+
+Important events include commands received/applied, checkpoint state and counts,
+converter PID/executable/input/staging/output, conversion result, publication,
+cleanup result and engine errors. Converter progress output is not dumped on every
+frame. Conversion errors include the existing bounded diagnostic tail. Passwords
+and credentials must never be added to diagnostic fields when archive support is
+implemented. Paths and filenames are local debugging data; review before sharing.
+
+Path confirmations emit `path_confirmation_requested` and
+`path_confirmation_answered` with a request UUID, the reviewed output and the
+accepted boolean. Input errors and output collisions appear as `engine_error`
+after the corresponding plan command. Querying logs while the app is writing is
+supported: the reader explicitly shares read/write/delete access and tolerates a
+partially written final JSON line.
+
+Completion sound emits `sound_requested` (or `sound_disabled`), `sound_started`,
+and `sound_finished` / `sound_failed` / `sound_cancelled`. A busy queue produces
+`sound_not_queued`. Filter with `-Event 'sound_*' -Json`; playback records carry
+the batch ID and their own request ID. A manual Test sound request has no batch ID.
+
+## Filter instead of dumping entire files
+
+```powershell
+# Last 50 records in the most recently written application instance.
+.\scripts\query-logs.ps1
+# Summarize that instance by event/level.
+.\scripts\query-logs.ps1 -Summary
+# Only errors, or output lifecycle events.
+.\scripts\query-logs.ps1 -Level ERROR -Json
+.\scripts\query-logs.ps1 -Event 'output_*' -Json
+# A batch across launches, one job, or events after a timestamp.
+.\scripts\query-logs.ps1 -BatchId '<UUID>' -Limit 100 -Json
+.\scripts\query-logs.ps1 -JobId '<UUID>' -Json
+.\scripts\query-logs.ps1 -Since '2026-11-23T22:00:00+07:00' -Json
+```
+
+`-LogDir` selects a specific log directory. `-AllInstances` includes older launches.
+`-Event` accepts a PowerShell wildcard. Truncated/invalid JSON records are counted
+on stderr and skipped. `-Json` keeps stdout as JSONL for further machine filtering.
+The script reads records without changing them, defaults to a bounded result count,
+and filters before displaying full event details.
+
+After an issue, provide the approximate time and what you clicked. Start diagnosis
+with the latest instance summary/errors, identify the batch/job, then query only
+that lifecycle. Check whether `output_published` followed `conversion_staged` and
+whether `cleanup_finished`, `cleanup_failed`, or an intentional retained workspace
+explains the final directories.

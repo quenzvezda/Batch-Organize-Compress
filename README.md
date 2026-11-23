@@ -1,5 +1,12 @@
 # Batch Rename and Converter
 
+## Rust migration branch
+
+Open `Batch Mover.exe` directly to launch the native Rust GUI and job engine.
+Rebuild after source changes with `start-rust.bat --build`; normal launches do not compile.
+See [Rust engine setup, behavior and current scope](docs/rust-engine.md).
+The Python GUI below remains the legacy application while migration continues.
+
 An application for batch organizing, renaming, and converting image and video files.
 
 ## ✨ Features
