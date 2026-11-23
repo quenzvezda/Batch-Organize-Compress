@@ -117,6 +117,10 @@ impl Conversion {
     pub fn poll(&mut self) -> Result<Option<ExitStatus>> {
         Ok(self.child.try_wait()?)
     }
+    /// Latest HandBrake progress line in the captured output, if any.
+    pub fn progress(&self) -> Option<VideoProgress> {
+        parse_progress(&self.output())
+    }
     pub fn output(&self) -> String {
         self.tail
             .lock()
@@ -203,6 +207,66 @@ impl Drop for Conversion {
     }
 }
 
+const PROGRESS: &str = "Encoding: task ";
+
+/// Parse the newest complete HandBrakeCLI progress line, e.g.
+/// `Encoding: task 1 of 1, 45.30 % (120.05 fps, avg 110.33 fps, ETA 00h01m23s)`.
+///
+/// HandBrake rewrites the line with a carriage return, and pipe reads can split it, so
+/// the newest line is only trusted once it is terminated or carries its closing parenthesis.
+pub fn parse_progress(text: &str) -> Option<VideoProgress> {
+    text.rmatch_indices(PROGRESS)
+        .take(4)
+        .find_map(|(start, _)| {
+            let rest = &text[start + PROGRESS.len()..];
+            let end = rest.find(['\r', '\n']);
+            let line = &rest[..end.unwrap_or(rest.len())];
+            if end.is_none() && !line.contains(')') {
+                return None;
+            }
+            parse_line(line)
+        })
+}
+
+fn parse_line(line: &str) -> Option<VideoProgress> {
+    let (task, rest) = line.split_once(" of ")?;
+    let (tasks, rest) = rest.split_once(',')?;
+    let (percent, rest) = rest.split_once('%')?;
+    let mut progress = VideoProgress {
+        task: task.trim().parse().ok()?,
+        tasks: tasks.trim().parse().ok()?,
+        percent: percent.trim().parse().ok()?,
+        fps: None,
+        avg_fps: None,
+        eta_seconds: None,
+    };
+    if let Some((_, stats)) = rest.split_once('(') {
+        let stats = stats.split_once(')')?.0;
+        for part in stats.split(',').map(str::trim) {
+            if let Some(eta) = part.strip_prefix("ETA ") {
+                progress.eta_seconds = parse_eta(eta);
+            } else if let Some(avg) = part.strip_prefix("avg ") {
+                progress.avg_fps = avg.strip_suffix(" fps")?.trim().parse().ok();
+            } else if let Some(fps) = part.strip_suffix(" fps") {
+                progress.fps = fps.trim().parse().ok();
+            }
+        }
+    }
+    Some(progress)
+}
+
+/// `00h01m23s` -> 83.
+fn parse_eta(text: &str) -> Option<u64> {
+    let (hours, rest) = text.split_once('h')?;
+    let (minutes, rest) = rest.split_once('m')?;
+    let seconds = rest.strip_suffix('s')?;
+    Some(
+        hours.parse::<u64>().ok()? * 3600
+            + minutes.parse::<u64>().ok()? * 60
+            + seconds.parse::<u64>().ok()?,
+    )
+}
+
 #[cfg(test)]
 impl Conversion {
     pub(crate) fn sleeping_fixture() -> Self {
@@ -232,6 +296,58 @@ impl Conversion {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn parses_full_progress_line() {
+        let text =
+            "x264 log\rEncoding: task 1 of 1, 45.30 % (120.05 fps, avg 110.33 fps, ETA 00h01m23s)";
+        let p = parse_progress(text).unwrap();
+        assert_eq!((p.task, p.tasks), (1, 1));
+        assert!((p.percent - 45.3).abs() < 0.001);
+        assert_eq!(p.fps, Some(120.05));
+        assert_eq!(p.avg_fps, Some(110.33));
+        assert_eq!(p.eta_seconds, Some(83));
+        assert!((p.fraction() - 0.453).abs() < 0.001);
+    }
+    #[test]
+    fn early_line_without_stats_needs_a_terminator() {
+        assert!(parse_progress("Encoding: task 1 of 1, 0.52 %").is_none());
+        let p =
+            parse_progress("Encoding: task 1 of 1, 0.52 %\rEncoding: task 1 of 1, 0.6").unwrap();
+        assert!((p.percent - 0.52).abs() < 0.001);
+        assert_eq!(p.fps, None);
+    }
+    #[test]
+    fn partial_newest_line_falls_back_to_previous_update() {
+        let text = "\rEncoding: task 1 of 1, 10.00 % (90.00 fps, avg 88.00 fps, ETA 00h02m00s)\rEncoding: task 1 of 1, 11.00 % (91.0";
+        let p = parse_progress(text).unwrap();
+        assert!((p.percent - 10.0).abs() < 0.001);
+        assert_eq!(p.eta_seconds, Some(120));
+    }
+    #[test]
+    fn multi_pass_fraction_counts_finished_passes() {
+        let p = parse_progress(
+            "\rEncoding: task 2 of 2, 50.00 % (60.00 fps, avg 60.00 fps, ETA 00h00m30s)\r",
+        )
+        .unwrap();
+        assert!((p.fraction() - 0.75).abs() < 0.001);
+    }
+    #[test]
+    fn parses_captured_handbrake_cli_output() {
+        // Verbatim stdout from HandBrakeCLI 1.x with the bundled NVENC preset: stats only
+        // appear after a few seconds, and Muxing follows the last progress line.
+        let early = "\rEncoding: task 1 of 1, 0.31 %\rEncoding: task 1 of 1, 0.93 %\rEncoding: task 1 of 1, 1.35 %";
+        assert!((parse_progress(early).unwrap().percent - 0.93).abs() < 0.001);
+        let late = "\rEncoding: task 1 of 1, 51.35 % (136.86 fps, avg 138.22 fps, ETA 00h00m25s)\rEncoding: task 1 of 1, 99.99 % (137.11 fps, avg 137.43 fps, ETA 00h00m01s)\rMuxing: this may take awhile...\r\n";
+        let p = parse_progress(late).unwrap();
+        assert!((p.percent - 99.99).abs() < 0.001);
+        assert_eq!(p.fps, Some(137.11));
+        assert_eq!(p.eta_seconds, Some(1));
+    }
+    #[test]
+    fn ignores_output_without_progress() {
+        let text = "[12:00:00] hb_init: starting libhb thread\nMuxing: this may take awhile...";
+        assert!(parse_progress(text).is_none());
+    }
     #[test]
     fn stop_reaps_a_live_converter() {
         let mut conversion = Conversion::sleeping_fixture();

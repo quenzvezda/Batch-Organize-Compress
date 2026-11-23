@@ -101,6 +101,67 @@ fn real_pillow_pipeline_publishes_and_restores_completed_job() {
     );
 }
 
+/// Needs HandBrakeCLI and ffmpeg on PATH: `cargo test -- --ignored real_handbrake`.
+#[test]
+#[ignore]
+fn real_handbrake_pipeline_reports_encode_progress() {
+    let root = tempfile::tempdir().unwrap();
+    let input = root.path().join("input");
+    fs::create_dir(&input).unwrap();
+    assert!(
+        Process::new("ffmpeg")
+            .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi"])
+            .args(["-i", "testsrc2=size=1280x720:rate=30", "-t", "20"])
+            .args(["-pix_fmt", "yuv420p"])
+            .arg(input.join("clip.mp4"))
+            .status()
+            .expect("ffmpeg is required to generate the test clip")
+            .success()
+    );
+    let config = Config {
+        input,
+        output: root.path().join("output"),
+        python: "python".into(),
+        handbrake: "HandBrakeCLI".into(),
+        preset: std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("config/NVENC 1080p30 35Q.json"),
+        quality: 85,
+        resolution: [2000, 2000],
+        reorganize: false,
+        rename: false,
+        sound: SoundSettings::silent(),
+    };
+    fs::create_dir_all(&config.output).unwrap();
+    let planned = planner::plan(config).unwrap();
+    let video = planned.jobs[0].id;
+    let engine = Engine::spawn(root.path().join("session.json"));
+    engine.commands.send(Command::Start(planned)).unwrap();
+    engine.commands.send(Command::Resume).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(240);
+    let mut updates = Vec::new();
+    loop {
+        assert!(Instant::now() < deadline, "Pipeline timed out");
+        match engine.events.recv_timeout(Duration::from_secs(30)).unwrap() {
+            Event::Progress { job, progress } => {
+                assert_eq!(job, video);
+                updates.push(progress.fraction());
+            }
+            Event::Snapshot(s) if s.state == BatchState::Finished => {
+                assert_eq!(s.completed(), 1, "{s:?}");
+                break;
+            }
+            Event::Error(e) => panic!("{e}"),
+            _ => {}
+        }
+    }
+    assert!(
+        updates.len() >= 2,
+        "expected several progress updates: {updates:?}"
+    );
+    assert!(updates.windows(2).all(|w| w[0] <= w[1]), "{updates:?}");
+    assert!(*updates.last().unwrap() > 0.5, "{updates:?}");
+}
+
 #[test]
 fn parent_child_plans_match_the_actual_legacy_organize_and_rename() {
     for reorganize in [false, true] {

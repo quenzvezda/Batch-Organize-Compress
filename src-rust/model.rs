@@ -74,6 +74,28 @@ pub struct Job {
     pub source_modified: u128,
 }
 
+/// Live HandBrake encode progress for the running video. Transient: never checkpointed.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VideoProgress {
+    /// 1-based encode pass (multi-pass presets run several tasks).
+    pub task: u8,
+    pub tasks: u8,
+    /// Percent of the current task, 0..=100.
+    pub percent: f32,
+    pub fps: Option<f32>,
+    pub avg_fps: Option<f32>,
+    /// HandBrake's estimate for the current task.
+    pub eta_seconds: Option<u64>,
+}
+impl VideoProgress {
+    /// Fraction of the whole job, counting earlier passes as complete.
+    pub fn fraction(&self) -> f32 {
+        let tasks = f32::from(self.tasks.max(1));
+        let done = f32::from(self.task.clamp(1, self.tasks.max(1)) - 1);
+        ((done + self.percent.clamp(0.0, 100.0) / 100.0) / tasks).clamp(0.0, 1.0)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BatchState {
     Ready,

@@ -51,6 +51,12 @@ pub enum Event {
     PlanCancelled,
     Notice(String),
     Snapshot(Session),
+    /// Live encode progress for a running video job. Sent only when it changes and
+    /// never written to the checkpoint.
+    Progress {
+        job: uuid::Uuid,
+        progress: VideoProgress,
+    },
     Error(String),
     Closed,
 }
@@ -72,6 +78,7 @@ impl Engine {
                 send,
                 session: None,
                 active: None,
+                progress: None,
                 log: None,
                 pending_plan: None,
                 audio: None,
@@ -102,6 +109,8 @@ struct Actor {
     send: Sender<Event>,
     session: Option<Session>,
     active: Option<(usize, Conversion)>,
+    /// Last progress sent for the active conversion, to send only changes.
+    progress: Option<VideoProgress>,
     log: Option<Log>,
     pending_plan: Option<(uuid::Uuid, Config, paths::Review)>,
     audio: Option<sound::Player>,
@@ -395,10 +404,25 @@ impl Actor {
         Ok(false)
     }
     fn tick(&mut self) -> Result<()> {
+        if self.active.is_none() {
+            self.progress = None;
+        }
         if let Some((index, process)) = self.active.as_mut() {
             if process.poll()?.is_none() {
+                if let Some(job) = self.session.as_ref().map(|s| &s.jobs[*index])
+                    && job.kind == Kind::Video
+                    && let Some(progress) = process.progress()
+                    && self.progress != Some(progress)
+                {
+                    self.progress = Some(progress);
+                    let _ = self.send.send(Event::Progress {
+                        job: job.id,
+                        progress,
+                    });
+                }
                 return Ok(());
             }
+            self.progress = None;
             let index = *index;
             let (_, mut process) = self.active.take().context("Missing conversion")?;
             let s = self.session.as_mut().context("Missing session")?;
@@ -740,6 +764,7 @@ mod tests {
             send,
             session: None,
             active: None,
+            progress: None,
             log: None,
             pending_plan: None,
             audio: None,

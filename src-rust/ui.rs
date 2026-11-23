@@ -108,6 +108,8 @@ pub struct App {
     closing: bool,
     filter: Filter,
     selected: Option<uuid::Uuid>,
+    /// Latest encode progress, valid only while that job is still running.
+    progress: Option<(uuid::Uuid, VideoProgress)>,
 }
 
 impl App {
@@ -133,6 +135,7 @@ impl App {
             closing: false,
             filter: Filter::All,
             selected: None,
+            progress: None,
         }
     }
     fn send(&mut self, command: Command) {
@@ -169,10 +172,23 @@ impl App {
     fn folders_ready(&self) -> bool {
         Path::new(self.input.trim()).is_dir() && !self.output.trim().is_empty()
     }
+    /// Encode progress for `job`, only while it is the job currently running.
+    fn live_progress(&self, job: &Job) -> Option<VideoProgress> {
+        self.progress
+            .filter(|(id, _)| *id == job.id && job.state == JobState::Running)
+            .map(|(_, progress)| progress)
+    }
     fn receive(&mut self, ctx: &egui::Context) {
         while let Ok(event) = self.engine.events.try_recv() {
+            // Progress streams in while a command may still be in flight, so it must not
+            // clear `pending` the way command responses do.
+            if let Event::Progress { job, progress } = event {
+                self.progress = Some((job, progress));
+                continue;
+            }
             self.pending = false;
             match event {
+                Event::Progress { .. } => unreachable!("handled above"),
                 Event::ConfirmationRequired {
                     request_id,
                     title,
@@ -555,7 +571,14 @@ impl App {
                             .filter(|j| j.state == JobState::Staged)
                             .count()
                     });
-                    let progress = (completed + failed + staged) as f32 / total as f32;
+                    let running = self
+                        .batch
+                        .as_ref()
+                        .and_then(|s| s.jobs.iter().find(|j| j.state == JobState::Running));
+                    let live = running.and_then(|job| self.live_progress(job));
+                    // Count the running video's encoded fraction so long encodes move the bar.
+                    let partial = live.map_or(0.0, |p| p.fraction());
+                    let progress = ((completed + failed + staged) as f32 + partial) / total as f32;
                     ui.add(
                         egui::ProgressBar::new(progress)
                             .fill(BLUE)
@@ -570,15 +593,14 @@ impl App {
                             .size(12.0)
                             .color(MUTED),
                         );
-                        if let Some(job) = self
-                            .batch
-                            .as_ref()
-                            .and_then(|s| s.jobs.iter().find(|j| j.state == JobState::Running))
-                        {
-                            ui.label(
-                                RichText::new(format!("Now converting: {}", filename(&job.input)))
-                                    .size(12.0)
-                                    .color(BLUE),
+                        if let Some(job) = running {
+                            let mut text = format!("Now converting: {}", filename(&job.input));
+                            if let Some(p) = live {
+                                text.push_str(&format!(" · {}", progress_text(&p)));
+                            }
+                            ui.add(
+                                egui::Label::new(RichText::new(text).size(12.0).color(BLUE))
+                                    .truncate(),
                             )
                             .on_hover_text(job.input.display().to_string());
                         }
@@ -719,6 +741,7 @@ impl App {
         );
     }
     fn queue(&mut self, ui: &mut egui::Ui) {
+        let live = self.progress;
         let Some(batch) = &self.batch else {
             return;
         };
@@ -795,7 +818,21 @@ impl App {
                                     },
                                 );
                                 let (label, color) = job_label(&job.state);
-                                badge(ui, label, color);
+                                match live.filter(|(id, _)| {
+                                    *id == job.id && job.state == JobState::Running
+                                }) {
+                                    Some((_, p)) => {
+                                        let response = badge(
+                                            ui,
+                                            &format!("{label} {:.0}%", p.fraction() * 100.0),
+                                            color,
+                                        );
+                                        response.on_hover_text(progress_text(&p));
+                                    }
+                                    None => {
+                                        badge(ui, label, color);
+                                    }
+                                }
                             });
                         })
                         .response
@@ -922,14 +959,36 @@ fn section(ui: &mut egui::Ui, title: &str, hint: &str) {
     ui.label(RichText::new(hint).size(12.0).color(MUTED));
     ui.add_space(3.0);
 }
-fn badge(ui: &mut egui::Ui, label: &str, color: Color32) {
+fn badge(ui: &mut egui::Ui, label: &str, color: Color32) -> egui::Response {
     egui::Frame::new()
         .fill(color.gamma_multiply(0.13))
         .corner_radius(5)
         .inner_margin(egui::Margin::symmetric(8, 5))
         .show(ui, |ui| {
             ui.label(RichText::new(label).color(color).size(12.0).strong());
-        });
+        })
+        .response
+}
+/// `45% · 120 fps · ETA 1m 23s`, plus the pass when the preset encodes in several.
+fn progress_text(p: &VideoProgress) -> String {
+    let mut parts = vec![format!("{:.0}%", p.fraction() * 100.0)];
+    if p.tasks > 1 {
+        parts.push(format!("pass {} of {}", p.task, p.tasks));
+    }
+    if let Some(fps) = p.fps {
+        parts.push(format!("{fps:.0} fps"));
+    }
+    if let Some(eta) = p.eta_seconds {
+        parts.push(format!("ETA {}", duration_text(eta)));
+    }
+    parts.join(" · ")
+}
+fn duration_text(seconds: u64) -> String {
+    match (seconds / 3600, seconds / 60 % 60, seconds % 60) {
+        (0, 0, s) => format!("{s}s"),
+        (0, m, s) => format!("{m}m {s:02}s"),
+        (h, m, _) => format!("{h}h {m:02}m"),
+    }
 }
 fn primary(label: &str) -> egui::Button<'_> {
     egui::Button::new(
