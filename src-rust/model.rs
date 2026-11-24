@@ -1,5 +1,8 @@
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::{
+    path::{Path, PathBuf},
+    time::{Duration, SystemTime},
+};
 use uuid::Uuid;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -16,6 +19,10 @@ pub struct Config {
     #[serde(default = "crate::runtime::ffmpeg")]
     pub ffmpeg: PathBuf,
     pub preset: PathBuf,
+    /// Convert media to JPEG/MP4. Off copies every input file unchanged, as legacy Convert
+    /// Off did. Sessions written before copy-only support load with it on.
+    #[serde(default = "converting")]
+    pub convert: bool,
     pub quality: u8,
     pub resolution: [u32; 2],
     #[serde(alias = "flatten")]
@@ -29,6 +36,10 @@ pub struct Config {
     /// Absent from sessions written before shutdown support; those load with it off.
     #[serde(default)]
     pub shutdown: ShutdownSettings,
+}
+
+fn converting() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -105,6 +116,31 @@ impl ShutdownSettings {
 pub enum Kind {
     Image,
     Video,
+    /// Any file, media or not, published unchanged because Convert is off.
+    Copy,
+}
+
+/// Windows and macOS system files that a copy-only batch leaves out, in lower case. They
+/// only describe the folder they sit in (thumbnail caches, folder view settings), so a
+/// copy renamed into an album would be junk that also takes a Rename number. Legacy
+/// copied them; leaving them out is a deliberate divergence.
+pub const SYSTEM_FILES: &[&str] = &["desktop.ini", "thumbs.db", "ehthumbs.db", ".ds_store"];
+
+/// True for a file named like one of `SYSTEM_FILES`, in any case.
+pub fn is_system_file(path: &Path) -> bool {
+    path.file_name()
+        .is_some_and(|name| SYSTEM_FILES.contains(&name.to_string_lossy().to_lowercase().as_str()))
+}
+
+/// The media type of a file by its extension, as the converters accept it. `None` for
+/// every other file. Never returns `Kind::Copy`.
+pub fn media_kind(path: &Path) -> Option<Kind> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    match ext.as_str() {
+        "png" | "jpg" | "jpeg" | "bmp" | "gif" => Some(Kind::Image),
+        "mp4" | "avi" | "mov" | "mkv" => Some(Kind::Video),
+        _ => None,
+    }
 }
 
 /// Which step a job runs when it is dispatched next. Persisted so an interrupted or failed
@@ -145,8 +181,17 @@ pub struct Job {
     #[serde(default)]
     pub creation_time: Option<String>,
 }
+impl Job {
+    /// The source's modified time recorded at planning.
+    pub fn source_time(&self) -> anyhow::Result<SystemTime> {
+        let nanos = u64::try_from(self.source_modified)
+            .map_err(|_| anyhow::anyhow!("The source modified time is out of range"))?;
+        Ok(SystemTime::UNIX_EPOCH + Duration::from_nanos(nanos))
+    }
+}
 
-/// Live HandBrake encode progress for the running video. Transient: never checkpointed.
+/// Live HandBrake encode progress for the running video, or the copied share of a copy job
+/// (one task, no fps). Transient: never checkpointed.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct VideoProgress {
     /// 1-based encode pass (multi-pass presets run several tasks).
@@ -188,6 +233,15 @@ pub struct Session {
     pub jobs: Vec<Job>,
     #[serde(default)]
     pub completion_notified: bool,
+    /// Empty input folders that a copy-only batch still has to create in the output, as
+    /// legacy `copytree` did. Finalization creates them after the files and removes each
+    /// entry once it exists. Absent from older sessions; always empty when converting.
+    #[serde(default)]
+    pub folders: Vec<PathBuf>,
+    /// System files (`SYSTEM_FILES`) a copy-only scan left out, relative to the input.
+    /// Absent from older sessions; always empty when converting.
+    #[serde(default)]
+    pub skipped: Vec<PathBuf>,
 }
 
 impl Session {
@@ -219,6 +273,46 @@ mod tests {
         assert!(!config.keep_modified_time);
         assert!(config.ffprobe.to_string_lossy().contains("ffprobe"));
         assert!(config.ffmpeg.to_string_lossy().contains("ffmpeg"));
+        assert!(config.convert); // Older sessions always converted.
+    }
+    #[test]
+    fn sessions_without_folders_load_and_copy_jobs_round_trip() {
+        let session: Session = serde_json::from_value(serde_json::json!({
+            "version":2,"id":uuid::Uuid::nil(),"state":"Paused","jobs":[],
+            "config":{"input":"C:/in","output":"C:/out","python":"","handbrake":"",
+                "preset":"","quality":85,"resolution":[2000,2000],"reorganize":true,"rename":true}}))
+        .unwrap();
+        assert!(session.folders.is_empty());
+        let job: Job = serde_json::from_value(serde_json::json!({
+            "id":uuid::Uuid::nil(),"input":"C:/in/notes.txt","output":"C:/out/notes.txt",
+            "staging":"C:/temp/x.copy","kind":"Copy","state":"Staged",
+            "source_size":0,"source_modified":2}))
+        .unwrap();
+        assert_eq!(job.kind, Kind::Copy);
+        assert_eq!(serde_json::to_value(job.kind).unwrap(), "Copy");
+    }
+    #[test]
+    fn media_kind_follows_the_converter_extensions() {
+        assert_eq!(media_kind(Path::new("a/B.PNG")), Some(Kind::Image));
+        assert_eq!(media_kind(Path::new("clip.mkv")), Some(Kind::Video));
+        for other in ["notes.txt", "Thumbs.db", "README", ".png"] {
+            assert_eq!(media_kind(Path::new(other)), None, "{other}");
+        }
+    }
+    #[test]
+    fn system_files_match_in_any_case() {
+        for name in [
+            "desktop.ini",
+            "a/DESKTOP.INI",
+            "Thumbs.db",
+            "EHTHUMBS.DB",
+            "b/.DS_Store",
+        ] {
+            assert!(is_system_file(Path::new(name)), "{name}");
+        }
+        for name in ["desktop.ini.bak", "my thumbs.db", "DS_Store", "photo.png"] {
+            assert!(!is_system_file(Path::new(name)), "{name}");
+        }
     }
     #[test]
     fn jobs_without_a_step_load_as_convert() {

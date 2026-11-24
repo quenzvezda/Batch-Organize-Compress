@@ -2,16 +2,29 @@ use crate::model::*;
 use anyhow::{Context, Result, ensure};
 use std::{
     collections::VecDeque,
+    fs::File,
     io::{Read, Write},
-    process::{Child, Command, ExitStatus, Stdio},
-    sync::{Arc, Mutex},
+    process::{Child, Command, Stdio},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
     thread,
+    time::Instant,
 };
 
 const PILLOW: &str = include_str!("../workers/pillow_worker.py");
 
-/// The engine owns this handle. Drop also stops/reaps the process on error paths.
-pub struct Conversion {
+/// The engine owns this handle: a converter or helper process, or a copy running on a
+/// worker thread. Drop also stops it (and reaps a process) on error paths.
+pub struct Conversion(Task);
+
+enum Task {
+    Process(Process),
+    Copy(Copy),
+}
+
+struct Process {
     child: Child,
     #[cfg(windows)]
     job: Option<std::os::windows::io::OwnedHandle>,
@@ -40,11 +53,16 @@ fn drain(
 }
 
 impl Conversion {
-    pub fn id(&self) -> u32 {
-        self.child.id()
+    /// The process ID; `None` for a copy, which runs inside the app.
+    pub fn id(&self) -> Option<u32> {
+        match &self.0 {
+            Task::Process(p) => Some(p.child.id()),
+            Task::Copy(_) => None,
+        }
     }
     pub fn spawn(job: &Job, config: &Config) -> Result<Self> {
         let mut command = match job.kind {
+            Kind::Copy => return Copy::start(job).map(|copy| Self(Task::Copy(copy))),
             Kind::Image => {
                 let mut c = Command::new(&config.python);
                 c.args(["-u", "-c", PILLOW]).stdin(Stdio::piped());
@@ -70,7 +88,7 @@ impl Conversion {
             }
         };
         let mut active =
-            Self::start(&mut command).context("Cannot launch conversion executable")?;
+            Process::start(&mut command).context("Cannot launch conversion executable")?;
         if job.kind == Kind::Image {
             let mut input = active
                 .child
@@ -86,11 +104,77 @@ impl Conversion {
             )?;
             input.flush()?;
         }
-        Ok(active)
+        Ok(Self(Task::Process(active)))
     }
     /// Run any helper tool (e.g. the ffmpeg metadata remux) with the same handling as a
     /// converter: Windows job object, drained output, stop and reap. Stdin must be set.
     pub fn start(command: &mut Command) -> Result<Self> {
+        Process::start(command).map(|p| Self(Task::Process(p)))
+    }
+    /// True once the process exited or the copy ended; `finish` then collects the result.
+    pub fn done(&mut self) -> Result<bool> {
+        match &mut self.0 {
+            Task::Process(p) => Ok(p.child.try_wait()?.is_some()),
+            Task::Copy(c) => Ok(c.worker.as_ref().is_none_or(|w| w.is_finished())),
+        }
+    }
+    /// Latest HandBrake progress line in the captured output, or the copied share.
+    pub fn progress(&self) -> Option<VideoProgress> {
+        match &self.0 {
+            Task::Process(_) => parse_progress(&self.output()),
+            Task::Copy(c) => c.progress(),
+        }
+    }
+    pub fn output(&self) -> String {
+        let Task::Process(p) = &self.0 else {
+            return String::new();
+        };
+        p.tail
+            .lock()
+            .map(|v| String::from_utf8_lossy(&v.iter().copied().collect::<Vec<_>>()).into_owned())
+            .unwrap_or_default()
+    }
+    pub fn finish(&mut self, kind: Kind, id: uuid::Uuid) -> Result<()> {
+        let process = match &mut self.0 {
+            Task::Process(p) => p,
+            Task::Copy(c) => return c.finish(),
+        };
+        let status = process.child.wait()?;
+        for reader in process.readers.drain(..) {
+            let _ = reader.join();
+        }
+        ensure!(
+            status.success(),
+            "Conversion exited with {status}: {}",
+            self.output()
+        );
+        if kind == Kind::Image {
+            let response: serde_json::Value =
+                serde_json::from_str(self.output().trim()).context("Invalid Pillow response")?;
+            ensure!(
+                response["ok"] == true
+                    && response["version"] == 1
+                    && response["job_id"] == id.to_string(),
+                "Pillow response did not match job"
+            );
+        }
+        Ok(())
+    }
+    /// Stop now: reap the process, or end the copy and close its file, so the caller can
+    /// remove the partial staging file.
+    pub fn stop(&mut self) -> Result<()> {
+        match &mut self.0 {
+            Task::Process(p) => p.stop(),
+            Task::Copy(c) => {
+                c.stop();
+                Ok(())
+            }
+        }
+    }
+}
+
+impl Process {
+    fn start(command: &mut Command) -> Result<Self> {
         command.stdout(Stdio::piped()).stderr(Stdio::piped());
         #[cfg(windows)]
         {
@@ -118,43 +202,7 @@ impl Conversion {
         }
         Ok(active)
     }
-
-    pub fn poll(&mut self) -> Result<Option<ExitStatus>> {
-        Ok(self.child.try_wait()?)
-    }
-    /// Latest HandBrake progress line in the captured output, if any.
-    pub fn progress(&self) -> Option<VideoProgress> {
-        parse_progress(&self.output())
-    }
-    pub fn output(&self) -> String {
-        self.tail
-            .lock()
-            .map(|v| String::from_utf8_lossy(&v.iter().copied().collect::<Vec<_>>()).into_owned())
-            .unwrap_or_default()
-    }
-    pub fn finish(&mut self, kind: Kind, id: uuid::Uuid) -> Result<()> {
-        let status = self.child.wait()?;
-        for reader in self.readers.drain(..) {
-            let _ = reader.join();
-        }
-        ensure!(
-            status.success(),
-            "Conversion exited with {status}: {}",
-            self.output()
-        );
-        if kind == Kind::Image {
-            let response: serde_json::Value =
-                serde_json::from_str(self.output().trim()).context("Invalid Pillow response")?;
-            ensure!(
-                response["ok"] == true
-                    && response["version"] == 1
-                    && response["job_id"] == id.to_string(),
-                "Pillow response did not match job"
-            );
-        }
-        Ok(())
-    }
-    pub fn stop(&mut self) -> Result<()> {
+    fn stop(&mut self) -> Result<()> {
         // Close the process group first, including any descendants holding pipes.
         #[cfg(windows)]
         {
@@ -168,6 +216,112 @@ impl Conversion {
             let _ = reader.join();
         }
         Ok(())
+    }
+}
+
+/// Bytes per read. Force stop waits for at most one buffer to be written.
+const COPY_BUFFER: usize = 1 << 20;
+
+/// Copies a source into its staging file on a worker thread, so a large file neither
+/// blocks the engine's command handling nor delays Force stop beyond one buffer.
+struct Copy {
+    worker: Option<thread::JoinHandle<Result<()>>>,
+    stop: Arc<AtomicBool>,
+    copied: Arc<AtomicU64>,
+    total: u64,
+    started: Instant,
+}
+
+impl Copy {
+    /// Copy `job.input` byte for byte. The staging file gets the source's modified time,
+    /// as legacy `copy2` gave it, and is flushed to disk before the copy counts as done.
+    fn start(job: &Job) -> Result<Self> {
+        let source = File::open(&job.input).context("Cannot open the source file")?;
+        let target = File::options()
+            .write(true)
+            .create_new(true)
+            .open(&job.staging)
+            .context("Cannot create the staging file")?;
+        let (input, size, modified) = (job.input.clone(), job.source_size, job.source_modified);
+        let time = job.source_time()?;
+        Ok(Self::spawn(source, target, size, move |target| {
+            ensure!(
+                target.metadata()?.len() == size
+                    && crate::planner::fingerprint(&input)? == (size, modified),
+                "The source changed while it was copied: {}",
+                input.display()
+            );
+            target
+                .set_modified(time)
+                .context("Cannot keep the source's modified time")
+        }))
+    }
+    fn spawn(
+        mut source: impl Read + Send + 'static,
+        mut target: File,
+        total: u64,
+        check: impl FnOnce(&File) -> Result<()> + Send + 'static,
+    ) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let copied = Arc::new(AtomicU64::new(0));
+        let (stopped, count) = (stop.clone(), copied.clone());
+        let worker = thread::spawn(move || {
+            let mut buffer = vec![0; COPY_BUFFER];
+            loop {
+                ensure!(!stopped.load(Ordering::Relaxed), "The copy was stopped");
+                let n = match source.read(&mut buffer) {
+                    Ok(0) => break,
+                    Ok(n) => n,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(e).context("Cannot read the source file"),
+                };
+                target
+                    .write_all(&buffer[..n])
+                    .context("Cannot write the staging file")?;
+                count.fetch_add(n as u64, Ordering::Relaxed);
+            }
+            check(&target)?;
+            target.sync_all().context("Cannot flush the staging file")
+        });
+        Self {
+            worker: Some(worker),
+            stop,
+            copied,
+            total,
+            started: Instant::now(),
+        }
+    }
+    /// Share copied so far, with an estimate once a second of copying has passed.
+    fn progress(&self) -> Option<VideoProgress> {
+        let copied = self.copied.load(Ordering::Relaxed).min(self.total);
+        if copied == 0 {
+            return None;
+        }
+        let elapsed = self.started.elapsed().as_secs_f64();
+        let left = (self.total - copied) as f64;
+        Some(VideoProgress {
+            task: 1,
+            tasks: 1,
+            // Tenths of a percent, so the engine does not send an update for every buffer.
+            percent: (copied as f64 * 1000.0 / self.total as f64).floor() as f32 / 10.0,
+            fps: None,
+            avg_fps: None,
+            eta_seconds: (elapsed >= 1.0).then(|| (elapsed * left / copied as f64).ceil() as u64),
+        })
+    }
+    fn finish(&mut self) -> Result<()> {
+        self.worker
+            .take()
+            .context("The copy was already collected")?
+            .join()
+            .map_err(|_| anyhow::anyhow!("The copy thread panicked"))?
+    }
+    /// Returns once the worker has closed the staging file.
+    fn stop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
     }
 }
 
@@ -302,13 +456,31 @@ impl Conversion {
         let child = command.spawn().unwrap();
         #[cfg(windows)]
         let job = Some(windows_job(&child).unwrap());
-        Self {
+        Self(Task::Process(Process {
             child,
             tail: Arc::new(Mutex::new(VecDeque::new())),
             readers: Vec::new(),
             #[cfg(windows)]
             job,
+        }))
+    }
+    /// A copy into `staging` of `total` bytes that arrive slowly (about 6 MB/s), so a test
+    /// can stop it halfway.
+    pub(crate) fn slow_copy_fixture(staging: &std::path::Path, total: u64) -> Self {
+        struct Slow(u64);
+        impl Read for Slow {
+            fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+                thread::sleep(std::time::Duration::from_millis(10));
+                let n = buffer.len().min(65536).min(self.0 as usize);
+                buffer[..n].fill(7);
+                self.0 -= n as u64;
+                Ok(n)
+            }
         }
+        let target = File::create_new(staging).unwrap();
+        Self(Task::Copy(Copy::spawn(Slow(total), target, total, |_| {
+            Ok(())
+        })))
     }
 }
 
@@ -370,18 +542,115 @@ mod tests {
     #[test]
     fn stop_reaps_a_live_converter() {
         let mut conversion = Conversion::sleeping_fixture();
-        assert!(conversion.poll().unwrap().is_none());
+        assert!(!conversion.done().unwrap());
         conversion.stop().unwrap();
-        assert!(conversion.poll().unwrap().is_some());
+        assert!(conversion.done().unwrap());
         conversion.stop().unwrap(); // Cleanup is idempotent.
     }
     #[test]
     #[cfg(windows)]
     fn closing_the_job_handle_terminates_the_converter() {
         let mut conversion = Conversion::sleeping_fixture();
+        let Task::Process(process) = &mut conversion.0 else {
+            unreachable!()
+        };
         let started = std::time::Instant::now();
-        drop(conversion.job.take());
-        conversion.child.wait().unwrap();
+        drop(process.job.take());
+        process.child.wait().unwrap();
         assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    }
+    /// A copy job in a fresh folder: `size` bytes of source, modified in 2001.
+    fn copy_job(root: &std::path::Path, size: usize) -> Job {
+        let input = root.join("source.bin");
+        std::fs::write(&input, vec![42u8; size]).unwrap();
+        let old = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+        File::options()
+            .write(true)
+            .open(&input)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        let (source_size, source_modified) = crate::planner::fingerprint(&input).unwrap();
+        Job {
+            id: uuid::Uuid::new_v4(),
+            input,
+            output: root.join("out.bin"),
+            staging: root.join("staging.copy"),
+            kind: Kind::Copy,
+            state: JobState::Pending,
+            source_size,
+            source_modified,
+            step: Step::Convert,
+            creation_time: None,
+        }
+    }
+    /// Tool paths that cannot run: a copy must not need any of them.
+    fn no_tools(root: &std::path::Path) -> Config {
+        serde_json::from_value(serde_json::json!({
+            "input":root,"output":root,"python":"","handbrake":"","ffprobe":"","ffmpeg":"",
+            "preset":"","quality":0,"resolution":[0,0],"reorganize":false,"rename":false,
+            "convert":false}))
+        .unwrap()
+    }
+    fn wait(conversion: &mut Conversion) {
+        let deadline = Instant::now() + std::time::Duration::from_secs(20);
+        while !conversion.done().unwrap() {
+            assert!(Instant::now() < deadline, "copy did not end");
+            thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+    #[test]
+    fn copy_keeps_bytes_and_modified_time_without_a_process() {
+        let root = tempfile::tempdir().unwrap();
+        // Bigger than one buffer, and not a multiple of it.
+        let job = copy_job(root.path(), COPY_BUFFER * 2 + 123);
+        let mut copy = Conversion::spawn(&job, &no_tools(root.path())).unwrap();
+        assert_eq!(copy.id(), None);
+        wait(&mut copy);
+        copy.finish(Kind::Copy, job.id).unwrap();
+        assert_eq!(
+            std::fs::read(&job.staging).unwrap(),
+            std::fs::read(&job.input).unwrap()
+        );
+        assert_eq!(
+            std::fs::metadata(&job.staging).unwrap().modified().unwrap(),
+            job.source_time().unwrap()
+        );
+        assert_eq!(copy.output(), "");
+        // An empty source is a valid copy too, without progress.
+        let empty = tempfile::tempdir().unwrap();
+        let job = copy_job(empty.path(), 0);
+        let mut copy = Conversion::spawn(&job, &no_tools(empty.path())).unwrap();
+        wait(&mut copy);
+        copy.finish(Kind::Copy, job.id).unwrap();
+        assert_eq!(std::fs::metadata(&job.staging).unwrap().len(), 0);
+        assert_eq!(copy.progress(), None);
+    }
+    #[test]
+    fn copy_fails_when_the_source_changes_meanwhile() {
+        let root = tempfile::tempdir().unwrap();
+        let mut job = copy_job(root.path(), 10);
+        job.source_size = 11; // As if the file had changed since planning.
+        let mut copy = Conversion::spawn(&job, &no_tools(root.path())).unwrap();
+        wait(&mut copy);
+        let error = copy.finish(Kind::Copy, job.id).unwrap_err().to_string();
+        assert!(error.contains("changed while it was copied"), "{error}");
+    }
+    #[test]
+    fn stopping_a_copy_closes_the_partial_file_promptly_and_reports_progress() {
+        let root = tempfile::tempdir().unwrap();
+        let staging = root.path().join("partial.copy");
+        let mut copy = Conversion::slow_copy_fixture(&staging, 1 << 30);
+        thread::sleep(std::time::Duration::from_millis(1200));
+        assert!(!copy.done().unwrap());
+        let progress = copy.progress().unwrap();
+        assert_eq!((progress.task, progress.tasks, progress.fps), (1, 1, None));
+        assert!(progress.percent > 0.0 && progress.percent < 100.0);
+        assert!(progress.eta_seconds.is_some());
+        let started = Instant::now();
+        copy.stop().unwrap();
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        assert!(copy.done().unwrap());
+        std::fs::remove_file(&staging).unwrap(); // Closed, so Windows allows removing it.
     }
 }

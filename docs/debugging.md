@@ -15,6 +15,8 @@ With output `E:\Batch Rename - Mover\output`, a new batch writes first to:
 E:\Batch Rename - Mover\.batch-mover-temp\<batch UUID>\converted\<job UUID>.jpg
 ```
 
+A copy job (Convert off) stages as `<job UUID>.copy` in the same folder.
+
 `extracted` is a separate area in the same owned workspace, reserved for archive
 extraction. All conversion attempts finish before Finalizing publishes successful
 jobs to their final destinations. Publication is per file, not an atomic whole-batch
@@ -85,6 +87,22 @@ carries `error`, the last 2000 characters of ffmpeg's output as `stderr_tail`, a
 the job encodes again. A confirmed **Force stop** in the GUI is the `stop_requeue`
 command; `partial_removed_requeued` names the removed `partial` file and
 the job `step`. Filter with `-Event 'metadata_*' -Json`.
+
+Convert off (copy-only): each copy logs `job_started` with `kind` `Copy`, `bytes` (the
+source size) and null `converter_pid` and `executable`, because no process runs; the copy
+is a thread inside the app. Then `conversion_staged`, or `conversion_failed` with the
+`state` holding the error (for example "The source changed while it was copied"), or
+`job_start_failed` when the source changed before the copy started. A Force stop during a
+copy logs `converter_stop_requested` and `converter_reaped` with a null PID, then
+`partial_removed_requeued`. Copy progress is not logged; it reaches the GUI only.
+`output_published` has `kind` and `keep_modified_time: true` for every copy. After the
+files, Finalizing logs one `folder_published` per empty folder (`folder`, `existed`,
+and `left`, the folders still to create); a failure to create one is an `engine_error`
+from the tick and pauses the batch. A scan with Convert off logs no
+`metadata_tool_checked`. When it left system files out (`desktop.ini`, `Thumbs.db`,
+`ehthumbs.db`, `.DS_Store`, any case), it logs `system_files_skipped` with the new batch
+ID, `count`, the first 50 `paths` relative to the source, `truncated` and the matched
+`names`. Filter with `-Event 'folder_*' -Json` or `-Event 'system_files_*' -Json`.
 
 With **Keep original modified time** on, `output_published` has
 `keep_modified_time: true`. `modified_time_failed` (WARN) means that output was still

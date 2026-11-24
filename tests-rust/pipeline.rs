@@ -6,6 +6,7 @@ use batch_mover::{
     session,
 };
 use std::{
+    collections::BTreeMap,
     fs,
     process::Command as Process,
     sync::{Arc, Mutex},
@@ -47,6 +48,7 @@ fn real_pillow_pipeline_publishes_and_restores_completed_job() {
         ffprobe: "ffprobe".into(),
         ffmpeg: "ffmpeg".into(),
         preset: "".into(),
+        convert: true,
         quality: 85,
         resolution: [20, 20],
         reorganize: false,
@@ -239,6 +241,7 @@ fn encode_clip(
         ffprobe: "ffprobe".into(),
         ffmpeg: "ffmpeg".into(),
         preset,
+        convert: true,
         quality: 85,
         resolution: [2000, 2000],
         reorganize: false,
@@ -429,6 +432,7 @@ fn real_handbrake_pipeline_reports_encode_progress() {
         ffmpeg: "ffmpeg".into(),
         preset: std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("config/NVENC 1080p30 35Q.json"),
+        convert: true,
         quality: 85,
         resolution: [2000, 2000],
         reorganize: false,
@@ -524,6 +528,7 @@ if sys.argv[5]=='true': rename_files(str(target))
                 ffprobe: "ffprobe".into(),
                 ffmpeg: "ffmpeg".into(),
                 preset,
+                convert: true,
                 quality: 85,
                 resolution: [2000, 2000],
                 reorganize,
@@ -552,5 +557,367 @@ if sys.argv[5]=='true': rename_files(str(target))
                 s.jobs.len()
             );
         }
+    }
+}
+
+/// Files of the Convert × Re-organize × Rename matrix. Each holds its own relative path.
+/// Root files, two parents and children in natural order (2 < 10), deep children, CJK
+/// names, mixed images and videos, non-media files including the Windows special files
+/// `desktop.ini` and `Thumbs.db`, a name without extension, a dot file and a double extension.
+/// System files sit beside other files, alone in a child folder (`Only thumbs`) and alone
+/// in a first-level folder (`System only`), in different letter cases.
+const MATRIX: &[&str] = &[
+    "root.png",
+    "root notes.txt",
+    "Album 2/direct.png",
+    "Album 2/clip 2.mp4",
+    "Album 2/README",
+    "Album 2/notes.txt",
+    "Album 2/notes 10.txt",
+    "Album 2/notes 2.txt",
+    "Album 2/desktop.ini",
+    "Album 2/Thumbs.db",
+    "Album 2/Chapter 2/pic 10.png",
+    "Album 2/Chapter 2/pic 2.png",
+    "Album 2/Chapter 2/info.txt",
+    "Album 2/Chapter 10/nested/one.png",
+    "Album 2/Chapter 10/nested/deep/two.JPG",
+    "Album 10/子/another.png",
+    "Album 10/女巫 1.mov",
+    "Album 10/女巫 10.gif",
+    "Album 10/女巫 2.bmp",
+    "Album 10/.hidden",
+    "Album 10/archive.tar.gz",
+    "Only text/notes.txt",
+    "Album 2/Only thumbs/Thumbs.db",
+    "Album 10/.DS_Store",
+    "Album 10/EHTHUMBS.DB",
+    "System only/desktop.ini",
+];
+/// Empty folders: a first-level one, children at several depths, and one below a folder
+/// that holds only non-media files.
+const MATRIX_EMPTY: &[&str] = &[
+    "Empty album",
+    "Album 2/Empty child",
+    "Album 10/子/空",
+    "Only text/sub/empty",
+];
+
+/// Write the fixture tree. Each file gets its own old modified time, so a copy that loses
+/// it shows up.
+fn matrix_input(root: &std::path::Path, files: &[&str], empty: &[&str]) -> std::path::PathBuf {
+    let input = root.join("input");
+    for (index, relative) in files.iter().enumerate() {
+        let path = input.join(relative);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, relative).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(
+                SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000 + 86_400 * index as u64),
+            )
+            .unwrap();
+    }
+    for relative in empty {
+        fs::create_dir_all(input.join(relative)).unwrap();
+    }
+    input
+}
+
+/// Run the legacy pipeline on a copy of `input`: copy or (stubbed) convert into `reference`,
+/// then the actual `reorganize_files` and `rename_files`. The conversion stub is the legacy
+/// collection and naming (`collect_files`, `prepare_output_path`) with the bytes copied.
+/// Legacy copied system files; Rust leaves them out on purpose, so the legacy side first
+/// gets a copy of the input without them (`copytree` keeps the modified times).
+fn legacy(
+    input: &std::path::Path,
+    reference: &std::path::Path,
+    convert: bool,
+    reorganize: bool,
+    rename: bool,
+) -> std::process::Output {
+    let script = r#"
+import sys,shutil
+sys.path.insert(0,sys.argv[1])
+from move import reorganize_files
+from rename import rename_files
+from file_utils import collect_files, prepare_output_path
+from convert import IMAGE_EXTENSIONS
+from convert_video import VIDEO_EXTENSIONS
+source,target=sys.argv[2],sys.argv[3]
+convert,reorganize,rename=(a=='true' for a in sys.argv[4:7])
+system=sys.argv[7].split('|')
+stripped=target+'-input'
+shutil.copytree(source,stripped,ignore=lambda d,names:[n for n in names if n.lower() in system])
+source=stripped
+if convert:
+    for extensions,ext in ((IMAGE_EXTENSIONS,'.jpg'),(VIDEO_EXTENSIONS,'.mp4')):
+        for path in collect_files(source,extensions):
+            shutil.copy2(path,prepare_output_path(path,source,target,ext))
+else:
+    shutil.copytree(source,target)
+if reorganize: reorganize_files(target)
+if rename: rename_files(target)
+"#;
+    Process::new("python")
+        .args(["-c", script])
+        .arg(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"))
+        .arg(input)
+        .arg(reference)
+        .args([convert, reorganize, rename].map(|v| v.to_string()))
+        .arg(SYSTEM_FILES.join("|"))
+        .env("PYTHONIOENCODING", "utf-8")
+        .output()
+        .expect("Python with natsort, Pillow and rich is required for the legacy comparison")
+}
+
+/// Every folder and file below `root` by relative path with `/`; files map to their text.
+fn tree(root: &std::path::Path) -> BTreeMap<String, Option<String>> {
+    walkdir::WalkDir::new(root)
+        .min_depth(1)
+        .into_iter()
+        .map(Result::unwrap)
+        .map(|e| {
+            let relative = e.path().strip_prefix(root).unwrap();
+            let content = e
+                .file_type()
+                .is_file()
+                .then(|| String::from_utf8(fs::read(e.path()).unwrap()).unwrap());
+            (relative.to_string_lossy().replace('\\', "/"), content)
+        })
+        .collect()
+}
+
+fn matrix_config(
+    input: std::path::PathBuf,
+    output: std::path::PathBuf,
+    preset: std::path::PathBuf,
+    convert: bool,
+    reorganize: bool,
+    rename: bool,
+) -> Config {
+    Config {
+        input,
+        output,
+        // Copies must not need any of these; conversion plans never run them here.
+        python: "missing-python.exe".into(),
+        handbrake: "missing-handbrake.exe".into(),
+        ffprobe: "missing-ffprobe.exe".into(),
+        ffmpeg: "missing-ffmpeg.exe".into(),
+        preset,
+        convert,
+        quality: 85,
+        resolution: [2000, 2000],
+        reorganize,
+        rename,
+        keep_modified_time: false,
+        sound: SoundSettings::silent(),
+        shutdown: ShutdownSettings::default(),
+    }
+}
+
+/// Snapshots until `done` accepts one; errors fail the test.
+fn wait_for(engine: &Engine, done: impl Fn(&Session) -> bool) -> Session {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        assert!(Instant::now() < deadline, "Batch timed out");
+        match engine.events.recv_timeout(Duration::from_secs(20)).unwrap() {
+            Event::Snapshot(s) if done(&s) => return *s,
+            Event::Error(e) => panic!("{e}"),
+            _ => {}
+        }
+    }
+}
+
+/// All eight Convert × Re-organize × Rename combinations against the legacy modules.
+/// Convert On compares the plan with stubbed legacy conversion. Convert Off runs the whole
+/// copy batch through the engine and compares the complete output tree, empty folders and
+/// modified times included, first with a failed copy and again after Retry failed.
+#[test]
+fn convert_reorganize_rename_matrix_matches_the_legacy_modules() {
+    for convert in [true, false] {
+        for reorganize in [false, true] {
+            for rename in [false, true] {
+                let label = format!("convert={convert} reorganize={reorganize} rename={rename}");
+                let root = tempfile::tempdir().unwrap();
+                let input = matrix_input(root.path(), MATRIX, MATRIX_EMPTY);
+                let reference = root.path().join("reference");
+                let result = legacy(&input, &reference, convert, reorganize, rename);
+                assert!(
+                    result.status.success(),
+                    "{label}: {}",
+                    String::from_utf8_lossy(&result.stderr)
+                );
+                let expected = tree(&reference);
+                let preset = root.path().join("preset.json");
+                fs::write(&preset, br#"{"PresetList":[{"PresetName":"Fixture"}]}"#).unwrap();
+                let output = root.path().join("output");
+                fs::create_dir(&output).unwrap();
+                let config =
+                    matrix_config(input, output.clone(), preset, convert, reorganize, rename);
+                if convert {
+                    let planned = planner::plan(config).unwrap();
+                    assert!(planned.skipped.is_empty(), "{label}");
+                    // Planned outputs and the folders they need, with the source bytes.
+                    let mut planned_tree = BTreeMap::new();
+                    for job in &planned.jobs {
+                        let relative = job.output.strip_prefix(&planned.config.output).unwrap();
+                        for folder in relative.ancestors().skip(1) {
+                            if !folder.as_os_str().is_empty() {
+                                let folder = folder.to_string_lossy().replace('\\', "/");
+                                planned_tree.insert(folder, None);
+                            }
+                        }
+                        let content = String::from_utf8(fs::read(&job.input).unwrap()).unwrap();
+                        planned_tree
+                            .insert(relative.to_string_lossy().replace('\\', "/"), Some(content));
+                    }
+                    assert!(planned.folders.is_empty(), "{label}");
+                    assert!(planned.jobs.iter().all(|j| j.kind != Kind::Copy), "{label}");
+                    assert_eq!(planned_tree, expected, "{label}");
+                    continue;
+                }
+                // Scan through the engine, which logs the skipped system files.
+                let engine = Engine::with_power(
+                    root.path().join("session.json"),
+                    Box::new(RecordedPower::default()),
+                );
+                engine.commands.send(Command::Plan(config)).unwrap();
+                let planned = wait_for(&engine, |s| s.state == BatchState::Ready);
+                let system: Vec<_> = MATRIX
+                    .iter()
+                    .filter(|f| is_system_file(std::path::Path::new(f)))
+                    .collect();
+                let copied = MATRIX.len() - system.len();
+                assert_eq!(planned.skipped.len(), system.len(), "{label}");
+                assert!(planned.jobs.iter().all(|j| j.kind == Kind::Copy), "{label}");
+                assert_eq!(planned.jobs.len(), copied, "{label}");
+                // A source changed after the scan fails its copy; the other files finish.
+                let broken = planned
+                    .jobs
+                    .iter()
+                    .find(|j| j.input.ends_with("Album 2/notes 2.txt"))
+                    .unwrap();
+                let (source, source_time) = (broken.input.clone(), broken.source_time().unwrap());
+                let original = fs::read(&source).unwrap();
+                fs::write(&source, b"changed after the scan").unwrap();
+                engine.commands.send(Command::Resume).unwrap();
+                let s = wait_for(&engine, |s| s.state == BatchState::Finished);
+                assert_eq!((s.completed(), s.failed()), (copied - 1, 1), "{label}");
+                // Legacy renumbered the files that remained after a failure; Rust keeps the
+                // numbers it planned, so the failed file only leaves a gap.
+                let mut partial = expected.clone();
+                let missing = expected
+                    .iter()
+                    .find(|(_, content)| content.as_deref() == Some("Album 2/notes 2.txt"))
+                    .map(|(path, _)| path.clone())
+                    .unwrap();
+                partial.remove(&missing);
+                assert_eq!(tree(&output), partial, "{label}");
+                fs::write(&source, original).unwrap();
+                fs::File::options()
+                    .write(true)
+                    .open(&source)
+                    .unwrap()
+                    .set_modified(source_time)
+                    .unwrap();
+                engine.commands.send(Command::RetryFailed).unwrap();
+                engine.commands.send(Command::Resume).unwrap();
+                let s = wait_for(&engine, |s| {
+                    s.state == BatchState::Finished && s.failed() == 0
+                });
+                assert_eq!(s.completed(), copied, "{label}");
+                drop(engine);
+                let logged: Vec<serde_json::Value> = fs::read_dir(root.path().join("logs"))
+                    .unwrap()
+                    .flat_map(|file| {
+                        fs::read_to_string(file.unwrap().path())
+                            .unwrap()
+                            .lines()
+                            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+                            .collect::<Vec<_>>()
+                    })
+                    .filter(|r| r["event"] == "system_files_skipped")
+                    .collect();
+                assert_eq!(logged.len(), 1, "{label}");
+                assert_eq!(logged[0]["data"]["count"], system.len(), "{label}");
+                assert_eq!(logged[0]["batch_id"], s.id.to_string(), "{label}");
+                assert_eq!(tree(&output), expected, "{label}");
+                for (path, content) in &expected {
+                    if content.is_some() {
+                        let time = |root: &std::path::Path| {
+                            fs::metadata(root.join(path)).unwrap().modified().unwrap()
+                        };
+                        assert_eq!(time(&output), time(&reference), "{label}: {path}");
+                    }
+                }
+                assert!(!batch_mover::workspace::root(&s.config.output, s.id, s.version).exists());
+            }
+        }
+    }
+}
+
+/// Collisions the legacy pipeline resolved by losing a file or by crashing midway. Rust
+/// refuses the scan before anything is created.
+#[test]
+fn matrix_name_collisions_are_rejected_before_any_work() {
+    for (files, convert, reorganize, rename, error, legacy_outcome) in [
+        // Conversion maps both to `same.jpg`; legacy kept the last one written.
+        (
+            &["Album/same.png", "Album/same.jpg"][..],
+            true,
+            false,
+            false,
+            "collision",
+            "lost",
+        ),
+        // Re-organize maps both to `Album/a_b_1.txt`; legacy `shutil.move` overwrote one.
+        (
+            &["Album/a_b/x.txt", "Album/a/b/y.txt"][..],
+            false,
+            true,
+            false,
+            "collision",
+            "lost",
+        ),
+        // Rename turns `notes` into `Album 1`, the folder holding `x.txt`; legacy crashed.
+        (
+            &["Album/notes", "Album/Album 1/x.txt"][..],
+            false,
+            false,
+            true,
+            "both a file and a folder",
+            "crash",
+        ),
+    ] {
+        let label = format!("{files:?}");
+        let root = tempfile::tempdir().unwrap();
+        let input = matrix_input(root.path(), files, &[]);
+        let reference = root.path().join("reference");
+        let result = legacy(&input, &reference, convert, reorganize, rename);
+        match legacy_outcome {
+            "lost" => {
+                assert!(result.status.success(), "{label}");
+                let kept = tree(&reference).values().filter(|c| c.is_some()).count();
+                assert_eq!(kept, files.len() - 1, "{label}");
+            }
+            _ => assert!(!result.status.success(), "{label}"),
+        }
+        let output = root.path().join("output");
+        fs::create_dir(&output).unwrap();
+        let config = matrix_config(
+            input,
+            output.clone(),
+            "".into(),
+            convert,
+            reorganize,
+            rename,
+        );
+        let message = planner::plan(config).unwrap_err().to_string();
+        assert!(message.contains(error), "{label}: {message}");
+        assert_eq!(fs::read_dir(&output).unwrap().count(), 0, "{label}");
+        assert!(!root.path().join(".batch-mover-temp").exists(), "{label}");
     }
 }

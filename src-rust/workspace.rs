@@ -24,9 +24,14 @@ pub fn job_path(output: &Path, session: Uuid, job: Uuid, kind: Kind, version: u3
     } else {
         root.join("converted")
     };
+    // A copy keeps its bytes and gets its real name only when published.
     folder.join(format!(
         "{job}.{}",
-        if kind == Kind::Image { "jpg" } else { "mp4" }
+        match kind {
+            Kind::Image => "jpg",
+            Kind::Video => "mp4",
+            Kind::Copy => "copy",
+        }
     ))
 }
 pub fn create(s: &Session) -> Result<()> {
@@ -101,6 +106,7 @@ mod tests {
             ffprobe: "ffprobe".into(),
             ffmpeg: "ffmpeg".into(),
             preset: "".into(),
+            convert: true,
             quality: 85,
             resolution: [10, 10],
             reorganize: false,

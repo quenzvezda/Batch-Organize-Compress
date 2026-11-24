@@ -122,6 +122,8 @@ pub struct App {
     preset: String,
     /// Preset path and the `PresetName` read from it, cached so the file is parsed once per change.
     preset_name: (String, Option<String>),
+    /// Off copies every source file unchanged.
+    convert: bool,
     quality: u8,
     width: u32,
     height: u32,
@@ -163,6 +165,7 @@ impl App {
             ffmpeg: locations.ffmpeg.display().to_string(),
             preset: locations.preset.display().to_string(),
             preset_name: (String::new(), None),
+            convert: true,
             quality: 85,
             width: 2000,
             height: 2000,
@@ -199,6 +202,7 @@ impl App {
             ffprobe: self.ffprobe.clone().into(),
             ffmpeg: self.ffmpeg.clone().into(),
             preset: self.preset.clone().into(),
+            convert: self.convert,
             quality: self.quality,
             resolution: [self.width, self.height],
             reorganize: self.flatten,
@@ -309,6 +313,7 @@ impl App {
                         self.handbrake = batch.config.handbrake.display().to_string();
                         self.ffprobe = batch.config.ffprobe.display().to_string();
                         self.ffmpeg = batch.config.ffmpeg.display().to_string();
+                        self.convert = batch.config.convert;
                         self.quality = batch.config.quality;
                         [self.width, self.height] = batch.config.resolution;
                         self.flatten = batch.config.reorganize;
@@ -513,60 +518,76 @@ impl App {
                             ui.add_space(4.0);
                             full_card(ui, |ui| {
                                 section(ui, "Conversion", "Image and video output settings.");
-                                ui.horizontal(|ui| {
-                                    ui.label("JPEG quality");
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
-                                        |ui| {
-                                            ui.label(
-                                                RichText::new(format!("{}%", self.quality))
-                                                    .color(BLUE)
-                                                    .strong(),
-                                            );
-                                        },
-                                    );
-                                });
-                                ui.spacing_mut().slider_width = ui.available_width();
-                                ui.add(
-                                    egui::Slider::new(&mut self.quality, 1..=100)
-                                        .show_value(false)
-                                        .trailing_fill(true),
-                                );
-                                ui.label(
-                                    RichText::new("Maximum image dimensions")
-                                        .size(13.0)
-                                        .color(MUTED),
-                                );
-                                ui.horizontal(|ui| {
-                                    ui.add(
-                                        egui::DragValue::new(&mut self.width)
-                                            .range(1..=20000)
-                                            .suffix(" px")
-                                            .speed(10.0),
-                                    );
-                                    ui.label(RichText::new("×").color(MUTED));
-                                    ui.add(
-                                        egui::DragValue::new(&mut self.height)
-                                            .range(1..=20000)
-                                            .suffix(" px")
-                                            .speed(10.0),
-                                    );
-                                });
-                                if self.preset_name.0 != self.preset {
-                                    self.preset_name =
-                                        (self.preset.clone(), preset_name(Path::new(&self.preset)));
-                                }
-                                path_field_named(
+                                check(ui, &mut self.convert, "Convert")
+                                    .on_hover_text("Convert images to JPEG and videos to MP4; other files are skipped. Off copies every source file unchanged, including non-media files, without Python, HandBrake or ffmpeg.");
+                                check_hint(
                                     ui,
-                                    "Video preset",
-                                    &mut self.preset,
-                                    PathPicker::Preset,
-                                    self.preset_name.1.clone(),
+                                    if self.convert {
+                                        "Images become JPEG, videos MP4."
+                                    } else {
+                                        "Files are copied unchanged"
+                                    },
                                 );
+                                ui.add_enabled_ui(self.convert, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.label("JPEG quality");
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                ui.label(
+                                                    RichText::new(format!("{}%", self.quality))
+                                                        .color(BLUE)
+                                                        .strong(),
+                                                );
+                                            },
+                                        );
+                                    });
+                                    ui.spacing_mut().slider_width = ui.available_width();
+                                    ui.add(
+                                        egui::Slider::new(&mut self.quality, 1..=100)
+                                            .show_value(false)
+                                            .trailing_fill(true),
+                                    );
+                                    ui.label(
+                                        RichText::new("Maximum image dimensions")
+                                            .size(13.0)
+                                            .color(MUTED),
+                                    );
+                                    ui.horizontal(|ui| {
+                                        ui.add(
+                                            egui::DragValue::new(&mut self.width)
+                                                .range(1..=20000)
+                                                .suffix(" px")
+                                                .speed(10.0),
+                                        );
+                                        ui.label(RichText::new("×").color(MUTED));
+                                        ui.add(
+                                            egui::DragValue::new(&mut self.height)
+                                                .range(1..=20000)
+                                                .suffix(" px")
+                                                .speed(10.0),
+                                        );
+                                    });
+                                    if self.preset_name.0 != self.preset {
+                                        self.preset_name =
+                                            (self.preset.clone(), preset_name(Path::new(&self.preset)));
+                                    }
+                                    path_field_named(
+                                        ui,
+                                        "Video preset",
+                                        &mut self.preset,
+                                        PathPicker::Preset,
+                                        self.preset_name.1.clone(),
+                                    );
+                                });
                                 ui.label(
-                                    RichText::new("Images: JPG    |    Videos: MP4")
-                                        .size(12.0)
-                                        .color(MUTED),
+                                    RichText::new(if self.convert {
+                                        "Images: JPG    |    Videos: MP4"
+                                    } else {
+                                        "Every file is copied, also non-media files, with its name and modified time."
+                                    })
+                                    .size(12.0)
+                                    .color(MUTED),
                                 );
                             });
                             ui.add_space(4.0);
@@ -598,11 +619,23 @@ impl App {
                                         "Original filenames are kept."
                                     },
                                 );
-                                check(ui, &mut self.keep_modified_time, "Keep original modified time")
-                                    .on_hover_text("Give each published file the modified time of its source file. Videos keep their recording date either way.");
+                                // Copies always keep it, so the setting only applies to conversions.
+                                let mut always = true;
+                                let keep = if self.convert {
+                                    &mut self.keep_modified_time
+                                } else {
+                                    &mut always
+                                };
+                                ui.add_enabled_ui(self.convert, |ui| {
+                                    check(ui, keep, "Keep original modified time")
+                                        .on_hover_text("Give each published file the modified time of its source file. Videos keep their recording date either way.")
+                                        .on_disabled_hover_text("Copied files always keep their source's modified time.");
+                                });
                                 check_hint(
                                     ui,
-                                    if self.keep_modified_time {
+                                    if !self.convert {
+                                        "Copies always keep their source's modified time."
+                                    } else if self.keep_modified_time {
                                         "Files show their source's modified time."
                                     } else {
                                         "Files show when they were converted."
@@ -912,6 +945,11 @@ impl App {
         let question = running.map(|job| {
             force_stop_question(&filename(&job.input), job.step, self.file_progress(job))
         });
+        let keep = if running.is_some_and(|job| job.kind == Kind::Copy) {
+            "Keep copying"
+        } else {
+            "Keep converting"
+        };
         let mut choice = None;
         if let Some((question, detail)) = &question {
             let modal = egui::Modal::new(egui::Id::new("force_stop_confirm"))
@@ -922,7 +960,7 @@ impl App {
                     ui.label(RichText::new(*detail).size(13.0).color(MUTED));
                     ui.add_space(10.0);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.add(primary("Keep converting")).clicked() {
+                        if ui.add(primary(keep)).clicked() {
                             choice = Some(false);
                         }
                         let stop =
@@ -1011,17 +1049,37 @@ impl App {
                             .fill(BLUE)
                             .desired_height(6.0),
                     );
+                    let folders = self.batch.as_ref().map_or(0, |s| s.folders.len());
                     ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(format!(
-                                "{} of {total} processed · {staged} awaiting finalization",
-                                completed + failed + staged
-                            ))
-                            .size(12.0)
-                            .color(MUTED),
+                        let mut text = format!(
+                            "{} of {total} processed · {staged} awaiting finalization",
+                            completed + failed + staged
                         );
+                        if folders > 0 {
+                            text.push_str(&format!(" · {folders} empty folder(s) to create"));
+                        }
+                        let skipped = self.batch.as_ref().map_or(&[][..], |s| &s.skipped[..]);
+                        ui.label(RichText::new(text).size(12.0).color(MUTED));
+                        if let Some(note) = skipped_note(skipped) {
+                            let paths: Vec<_> = skipped
+                                .iter()
+                                .take(20)
+                                .map(|p| p.display().to_string())
+                                .collect();
+                            ui.label(RichText::new(format!("· {note}")).size(12.0).color(MUTED))
+                                .on_hover_text(format!(
+                                    "Not copied:\n{}{}",
+                                    paths.join("\n"),
+                                    if skipped.len() > paths.len() {
+                                        "\n…"
+                                    } else {
+                                        ""
+                                    }
+                                ));
+                        }
                         if let Some(job) = running {
                             let doing = match job.step {
+                                Step::Convert if job.kind == Kind::Copy => "Now copying",
                                 Step::Convert => "Now converting",
                                 Step::Metadata => "Restoring recording date",
                             };
@@ -1039,9 +1097,9 @@ impl App {
                     ui.add_space(8.0);
                 }
                 let count = |kind: Kind| {
-                    self.batch
-                        .as_ref()
-                        .map_or(0, |s| s.jobs.iter().filter(|j| j.kind == kind).count())
+                    self.batch.as_ref().map_or(0, |s| {
+                        s.jobs.iter().filter(|j| media(j) == Some(kind)).count()
+                    })
                 };
                 let tabs = [
                     (Filter::All, "All files", total),
@@ -1181,8 +1239,8 @@ impl App {
             .iter()
             .filter(|job| match self.filter {
                 Filter::All => true,
-                Filter::Images => job.kind == Kind::Image,
-                Filter::Videos => job.kind == Kind::Video,
+                Filter::Images => media(job) == Some(Kind::Image),
+                Filter::Videos => media(job) == Some(Kind::Video),
                 Filter::Failed => matches!(job.state, JobState::Failed(_)),
             })
             .collect();
@@ -1213,15 +1271,8 @@ impl App {
                         .show(ui, |ui| {
                             ui.set_width((ui.available_width() - 2.0).max(0.0));
                             ui.horizontal(|ui| {
-                                badge(
-                                    ui,
-                                    if job.kind == Kind::Image {
-                                        "IMG"
-                                    } else {
-                                        "VID"
-                                    },
-                                    if job.kind == Kind::Image { BLUE } else { AMBER },
-                                );
+                                let (kind, color) = kind_badge(job.kind);
+                                badge(ui, kind, color);
                                 let name_width = (ui.available_width() - 120.0).max(120.0);
                                 ui.allocate_ui_with_layout(
                                     Vec2::new(name_width, 40.0),
@@ -1713,12 +1764,48 @@ fn batch_label(state: BatchState) -> (&'static str, Color32) {
         BatchState::Stopped => ("Ready to set up", MUTED),
     }
 }
+/// The media type a job counts under in the Images and Videos tabs. A copy counts by its
+/// extension; copied non-media files appear under All files only.
+fn media(job: &Job) -> Option<Kind> {
+    match job.kind {
+        Kind::Copy => media_kind(&job.input),
+        kind => Some(kind),
+    }
+}
+/// `3 system files skipped (desktop.ini, Thumbs.db)`: the count and the distinct names.
+fn skipped_note(skipped: &[PathBuf]) -> Option<String> {
+    let mut names: Vec<String> = Vec::new();
+    for path in skipped {
+        let name = filename(path);
+        if !names.iter().any(|n| n.eq_ignore_ascii_case(&name)) {
+            names.push(name);
+        }
+    }
+    let plural = if skipped.len() == 1 { "" } else { "s" };
+    (!skipped.is_empty()).then(|| {
+        format!(
+            "{} system file{plural} skipped ({})",
+            skipped.len(),
+            names.join(", ")
+        )
+    })
+}
+fn kind_badge(kind: Kind) -> (&'static str, Color32) {
+    match kind {
+        Kind::Image => ("IMG", BLUE),
+        Kind::Video => ("VID", AMBER),
+        Kind::Copy => ("COPY", GREEN),
+    }
+}
 fn job_label(job: &Job) -> (&'static str, Color32) {
+    let copy = job.kind == Kind::Copy;
     match (&job.state, job.step) {
         (JobState::Pending, Step::Metadata) => ("Encoded", BLUE),
         (JobState::Running, Step::Metadata) => ("Restoring date", BLUE),
         (JobState::Pending, _) => ("Pending", MUTED),
+        (JobState::Running, _) if copy => ("Copying", BLUE),
         (JobState::Running, _) => ("Converting", BLUE),
+        (JobState::Staged, _) if copy => ("Copied", BLUE),
         (JobState::Staged, _) => ("Converted", BLUE),
         (JobState::Completed, _) => ("Completed", GREEN),
         (JobState::Failed(_), _) => ("Failed", RED),
@@ -1728,6 +1815,38 @@ fn job_label(job: &Job) -> (&'static str, Color32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn copies_show_a_copy_badge_and_filter_by_media_type() {
+        let job = |name: &str, kind| Job {
+            id: uuid::Uuid::new_v4(),
+            input: PathBuf::from("C:/in").join(name),
+            output: PathBuf::from("C:/out").join(name),
+            staging: PathBuf::from("C:/temp/x"),
+            kind,
+            state: JobState::Running,
+            source_size: 1,
+            source_modified: 1,
+            step: Step::Convert,
+            creation_time: None,
+        };
+        assert_eq!(kind_badge(Kind::Copy).0, "COPY");
+        let skipped = ["a/desktop.ini", "b/Thumbs.db", "c/Desktop.ini"].map(PathBuf::from);
+        assert_eq!(
+            skipped_note(&skipped).unwrap(),
+            "3 system files skipped (desktop.ini, Thumbs.db)"
+        );
+        assert_eq!(skipped_note(&[]), None);
+        assert_eq!(media(&job("a.PNG", Kind::Copy)), Some(Kind::Image));
+        assert_eq!(media(&job("b.mkv", Kind::Copy)), Some(Kind::Video));
+        assert_eq!(media(&job("notes.txt", Kind::Copy)), None); // All files only.
+        assert_eq!(media(&job("c.png", Kind::Image)), Some(Kind::Image));
+        assert_eq!(job_label(&job("a.png", Kind::Copy)).0, "Copying");
+        assert_eq!(job_label(&job("a.png", Kind::Image)).0, "Converting");
+        let mut staged = job("a.txt", Kind::Copy);
+        staged.state = JobState::Staged;
+        assert_eq!(job_label(&staged).0, "Copied");
+    }
 
     #[test]
     fn primary_button_per_state() {

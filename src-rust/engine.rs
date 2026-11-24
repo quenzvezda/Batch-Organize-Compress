@@ -75,8 +75,8 @@ pub enum Event {
     Notice(String),
     /// Boxed: a session is much larger than every other event.
     Snapshot(Box<Session>),
-    /// Live encode progress for a running video job. Sent only when it changes and
-    /// never written to the checkpoint.
+    /// Live encode progress for a running video job, or the copied share of a copy job.
+    /// Sent only when it changes and never written to the checkpoint.
     Progress {
         job: uuid::Uuid,
         progress: VideoProgress,
@@ -461,7 +461,18 @@ impl Actor {
         }
         self.session = Some(planned);
         self.save()?;
-        Ok(())
+        self.record_skipped()
+    }
+    /// Log the system files a copy-only scan left out: the count and the first paths.
+    fn record_skipped(&self) -> Result<()> {
+        let Some(s) = self.session.as_ref().filter(|s| !s.skipped.is_empty()) else {
+            return Ok(());
+        };
+        const SHOWN: usize = 50;
+        let paths: Vec<_> = s.skipped.iter().take(SHOWN).collect();
+        let data = json!({"count":s.skipped.len(),"paths":paths,"truncated":s.skipped.len()>SHOWN,
+            "names":SYSTEM_FILES});
+        self.record("INFO", "system_files_skipped", None, data)
     }
     /// Every video needs ffprobe, and ffmpeg when its source has a `creation_time`. Checked
     /// at scan time so a missing tool surfaces before hours of encoding, not after.
@@ -596,10 +607,17 @@ impl Actor {
         let job = &mut s.jobs[index];
         let converter_pid = process.id();
         let result = process.finish(job.kind, job.id).and_then(|_| {
-            ensure!(
-                fs::metadata(&job.staging)?.len() > 0,
-                "Converter produced an empty file"
-            );
+            let size = fs::metadata(&job.staging)?.len();
+            if job.kind == Kind::Copy {
+                // An empty source is a valid copy; a short one is not.
+                ensure!(
+                    size == job.source_size,
+                    "The copy has {size} bytes instead of {}",
+                    job.source_size
+                );
+            } else {
+                ensure!(size > 0, "Converter produced an empty file");
+            }
             fs::OpenOptions::new()
                 .write(true)
                 .open(&job.staging)?
@@ -975,9 +993,9 @@ impl Actor {
             self.progress = None;
         }
         if let Some((index, process)) = self.active.as_mut() {
-            if process.poll()?.is_none() {
+            if !process.done()? {
                 if let Some(job) = self.session.as_ref().map(|s| &s.jobs[*index])
-                    && job.kind == Kind::Video
+                    && matches!(job.kind, Kind::Video | Kind::Copy)
                     && let Some(progress) = process.progress()
                     && self.progress != Some(progress)
                 {
@@ -1018,7 +1036,9 @@ impl Actor {
                     )?;
                 }
                 // Before the hard link, so the output gets the time without being touched.
-                if s.config.keep_modified_time
+                // Copies always keep it, as legacy `copy2` did; the copy already set it once.
+                let keep = s.config.keep_modified_time || job.kind == Kind::Copy;
+                if keep
                     && !job.output.exists()
                     && let Err(error) = keep_modified_time(job)
                 {
@@ -1045,7 +1065,7 @@ impl Actor {
                 }
                 job.state = JobState::Completed;
                 let data = json!({"staging":job.staging,"output":job.output,
-                    "keep_modified_time":s.config.keep_modified_time});
+                    "keep_modified_time":keep,"kind":job.kind});
                 let job_id = job.id;
                 self.record("INFO", "output_published", Some(job_id), data)?;
                 self.save()?;
@@ -1053,6 +1073,22 @@ impl Actor {
                 if job.staging.exists() {
                     fs::remove_file(&job.staging)?;
                 }
+                self.publish();
+                return Ok(());
+            }
+            // Empty folders of a copy-only batch, after the files, one per tick like them.
+            if let Some(folder) = s.folders.first().cloned() {
+                let existed = folder.is_dir();
+                if let Err(error) = publish_folder(&folder, &s.config.output) {
+                    s.state = BatchState::Paused;
+                    self.save()?;
+                    self.publish();
+                    return Err(error);
+                }
+                s.folders.remove(0);
+                let data = json!({"folder":folder,"existed":existed,"left":s.folders.len()});
+                self.record("INFO", "folder_published", None, data)?;
+                self.save()?;
                 self.publish();
                 return Ok(());
             }
@@ -1099,7 +1135,8 @@ impl Actor {
                     && job.step == Step::Convert
                 {
                     log.event("INFO","job_started",Some(s.id),Some(job.id),json!({"converter_pid":process.id(),"input":job.input,"staging":job.staging,"output":job.output,"kind":job.kind,
-                    "executable":if job.kind==Kind::Image { &s.config.python } else { &s.config.handbrake }}))?;
+                    "executable":match job.kind { Kind::Image => Some(&s.config.python), Kind::Video => Some(&s.config.handbrake), Kind::Copy => None },
+                    "bytes":job.source_size}))?;
                 }
                 job.state = JobState::Running;
                 self.active = Some((index, process));
@@ -1283,13 +1320,27 @@ fn prepare_job(job: &Job) -> Result<bool> {
 /// Give the staged file the source's modified time. Publishing hard-links the same file,
 /// so the output carries that time from its first appearance.
 fn keep_modified_time(job: &Job) -> Result<()> {
-    let nanos =
-        u64::try_from(job.source_modified).context("The source modified time is out of range")?;
+    let time = job.source_time()?;
     fs::OpenOptions::new()
         .write(true)
         .open(&job.staging)
-        .and_then(|file| file.set_modified(SystemTime::UNIX_EPOCH + Duration::from_nanos(nanos)))
+        .and_then(|file| file.set_modified(time))
         .context("Cannot set the modified time")
+}
+
+/// Create one empty folder of a copy-only batch. A folder that exists is kept as it is.
+fn publish_folder(folder: &std::path::Path, root: &std::path::Path) -> Result<()> {
+    ensure!(
+        root.is_dir() && root.canonicalize()? == root,
+        "Output folder was removed or redirected. Restore the reviewed folder before resuming."
+    );
+    paths::check_folder(root, folder)?;
+    fs::create_dir_all(folder).context("Cannot create an empty output folder")?;
+    ensure!(
+        folder.canonicalize()?.starts_with(root),
+        "Output subfolder was redirected outside the reviewed output folder"
+    );
+    Ok(())
 }
 
 fn publish_output(job: &Job, root: &std::path::Path) -> Result<()> {
@@ -1307,7 +1358,7 @@ fn publish_output(job: &Job, root: &std::path::Path) -> Result<()> {
     }
     paths::check_destination(root, &job.output)?;
     ensure!(
-        fs::metadata(&job.staging)?.len() > 0,
+        job.kind == Kind::Copy || fs::metadata(&job.staging)?.len() > 0,
         "Converter produced an empty file"
     );
     fs::OpenOptions::new()
@@ -1467,6 +1518,7 @@ mod tests {
             ffprobe: "does-not-exist".into(),
             ffmpeg: "does-not-exist".into(),
             preset: "".into(),
+            convert: true,
             quality: 85,
             resolution: [2000, 2000],
             reorganize: false,
@@ -2564,5 +2616,210 @@ mod tests {
         assert!(events.try_iter().any(
             |e| matches!(&e, Event::Notice(m) if m.contains("without its original modified time"))
         ));
+    }
+    const OLD: Duration = Duration::from_secs(1_000_000_000);
+    /// A copy-only batch with tools that cannot run: files modified in 2001, one of them
+    /// not media and one empty, plus an empty folder.
+    fn planned_copy(root: &std::path::Path) -> Session {
+        let input = root.join("in");
+        for (name, bytes) in [
+            ("a.txt", &b"text"[..]),
+            ("Album/photo.png", b"not really a png"),
+            ("Album/empty.bin", b""),
+        ] {
+            let path = input.join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, bytes).unwrap();
+            fs::File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(SystemTime::UNIX_EPOCH + OLD)
+                .unwrap();
+        }
+        fs::create_dir_all(input.join("Album/Empty")).unwrap();
+        fs::create_dir_all(root.join("out")).unwrap();
+        planner::plan(Config {
+            convert: false,
+            ..config(root)
+        })
+        .unwrap()
+    }
+    fn modified(path: &std::path::Path) -> SystemTime {
+        fs::metadata(path).unwrap().modified().unwrap()
+    }
+    #[test]
+    fn copy_only_batch_needs_no_tool_and_keeps_bytes_times_and_empty_folders() {
+        let root = tempfile::tempdir().unwrap();
+        // Any tool check would fail the scan.
+        let media = FakeMedia {
+            fail_check: true,
+            ..FakeMedia::default()
+        };
+        let (mut a, _events) = media_actor(root.path(), &media);
+        let config = planned_copy(root.path()).config;
+        assert!(!config.keep_modified_time);
+        a.command(Command::Plan(config)).unwrap();
+        assert!(media.calls().is_empty());
+        a.command(Command::Resume).unwrap();
+        settle(&mut a);
+        let s = a.session.as_ref().unwrap();
+        assert_eq!(
+            (s.state, s.completed(), s.failed()),
+            (BatchState::Finished, 3, 0)
+        );
+        for job in &s.jobs {
+            assert_eq!(job.kind, Kind::Copy);
+            assert_eq!(
+                fs::read(&job.output).unwrap(),
+                fs::read(&job.input).unwrap()
+            );
+            assert_eq!(modified(&job.output), SystemTime::UNIX_EPOCH + OLD);
+        }
+        assert!(s.config.output.join("Album/Empty").is_dir());
+        assert!(s.folders.is_empty());
+        assert!(!workspace::root(&s.config.output, s.id, s.version).exists());
+        let started = records(root.path(), "job_started");
+        assert_eq!(started.len(), 3);
+        assert!(started.iter().all(|r| r["data"]["converter_pid"].is_null()
+            && r["data"]["executable"].is_null()
+            && r["data"]["kind"] == "Copy"));
+        let published = records(root.path(), "output_published");
+        assert!(
+            published
+                .iter()
+                .all(|r| r["data"]["keep_modified_time"] == true)
+        );
+        let folders = records(root.path(), "folder_published");
+        assert_eq!(folders.len(), 1);
+        assert_eq!(folders[0]["data"]["existed"], false);
+    }
+    #[test]
+    fn pause_waits_for_a_copy_and_force_stop_requeues_it() {
+        let root = tempfile::tempdir().unwrap();
+        let (mut a, _events) = media_actor(root.path(), &FakeMedia::default());
+        let mut s = planned_copy(root.path());
+        workspace::create(&s).unwrap();
+        prepare_job(&s.jobs[0]).unwrap();
+        s.state = BatchState::Running;
+        s.jobs[0].state = JobState::Running;
+        let (staging, size) = (s.jobs[0].staging.clone(), s.jobs[0].source_size);
+        a.session = Some(s);
+        a.active = Some((0, Conversion::slow_copy_fixture(&staging, size)));
+        a.command(Command::Pause).unwrap();
+        assert_eq!(a.session.as_ref().unwrap().state, BatchState::Pausing);
+        settle(&mut a);
+        // The copy finished as the current file; nothing is published before Finalizing.
+        assert_eq!(a.session.as_ref().unwrap().state, BatchState::Paused);
+        assert_eq!(job(&a).state, JobState::Staged);
+        assert_eq!(fs::metadata(&staging).unwrap().len(), size);
+        assert!(!job(&a).output.exists());
+
+        let root = tempfile::tempdir().unwrap();
+        let (mut a, events) = media_actor(root.path(), &FakeMedia::default());
+        let mut s = planned_copy(root.path());
+        workspace::create(&s).unwrap();
+        prepare_job(&s.jobs[0]).unwrap();
+        s.state = BatchState::Running;
+        s.jobs[0].state = JobState::Running;
+        let (staging, id) = (s.jobs[0].staging.clone(), s.jobs[0].id);
+        a.session = Some(s);
+        a.active = Some((0, Conversion::slow_copy_fixture(&staging, 1 << 30)));
+        for _ in 0..30 {
+            a.tick().unwrap();
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            events
+                .try_iter()
+                .any(|e| matches!(e, Event::Progress { job, .. } if job == id))
+        );
+        assert!(staging.is_file());
+        let started = std::time::Instant::now();
+        a.command(Command::StopAndRequeue).unwrap();
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(a.active.is_none());
+        let restored = session::load(&a.checkpoint).unwrap();
+        assert_eq!(restored.state, BatchState::Paused);
+        assert_eq!(restored.jobs[0].state, JobState::Pending);
+        assert!(!staging.exists());
+        let stopped = records(root.path(), "converter_stop_requested");
+        assert!(stopped[0]["data"]["converter_pid"].is_null());
+        assert_eq!(records(root.path(), "partial_removed_requeued").len(), 1);
+        // Resume copies the file again from its beginning.
+        a.session = Some(restored);
+        a.command(Command::Resume).unwrap();
+        settle(&mut a);
+        let s = a.session.as_ref().unwrap();
+        assert_eq!((s.state, s.completed()), (BatchState::Finished, 3));
+        assert_eq!(
+            fs::read(&job(&a).output).unwrap(),
+            fs::read(&job(&a).input).unwrap()
+        );
+    }
+    #[test]
+    fn failed_copy_is_retried_once_the_source_is_restored() {
+        let root = tempfile::tempdir().unwrap();
+        let (mut a, _events) = media_actor(root.path(), &FakeMedia::default());
+        let s = planned_copy(root.path());
+        let index = s
+            .jobs
+            .iter()
+            .position(|j| j.input.ends_with("a.txt"))
+            .unwrap();
+        let (input, output) = (s.jobs[index].input.clone(), s.jobs[index].output.clone());
+        fs::write(&input, b"changed since the scan").unwrap();
+        a.session = Some(s);
+        a.command(Command::Resume).unwrap();
+        settle(&mut a);
+        let s = a.session.as_ref().unwrap();
+        assert_eq!(
+            (s.state, s.completed(), s.failed()),
+            (BatchState::Finished, 2, 1)
+        );
+        let JobState::Failed(error) = &s.jobs[index].state else {
+            panic!("expected a failed copy");
+        };
+        assert!(error.contains("Source changed"), "{error}");
+        assert!(!output.exists());
+        assert!(workspace::root(&s.config.output, s.id, s.version).exists());
+        fs::write(&input, b"text").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&input)
+            .unwrap()
+            .set_modified(SystemTime::UNIX_EPOCH + OLD)
+            .unwrap();
+        a.command(Command::RetryFailed).unwrap();
+        a.command(Command::Resume).unwrap();
+        settle(&mut a);
+        let s = a.session.as_ref().unwrap();
+        assert_eq!((s.state, s.completed()), (BatchState::Finished, 3));
+        assert_eq!(fs::read(&output).unwrap(), b"text");
+        assert_eq!(modified(&output), SystemTime::UNIX_EPOCH + OLD);
+    }
+    #[test]
+    fn a_file_in_place_of_an_empty_folder_pauses_finalization() {
+        let root = tempfile::tempdir().unwrap();
+        let (mut a, _events) = media_actor(root.path(), &FakeMedia::default());
+        let s = planned_copy(root.path());
+        let folder = s.folders[0].clone();
+        a.session = Some(s);
+        fs::create_dir_all(folder.parent().unwrap()).unwrap();
+        fs::write(&folder, b"appeared after the scan").unwrap();
+        a.command(Command::Resume).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        let error = loop {
+            assert!(std::time::Instant::now() < deadline, "no error");
+            match a.tick() {
+                Err(error) => break error.to_string(),
+                Ok(()) => thread::sleep(Duration::from_millis(10)),
+            }
+        };
+        assert!(error.contains("blocked by an existing file"), "{error}");
+        let s = a.session.as_ref().unwrap();
+        assert_eq!((s.state, s.completed()), (BatchState::Paused, 3));
+        assert_eq!(s.folders, std::slice::from_ref(&folder));
+        assert_eq!(fs::read(&folder).unwrap(), b"appeared after the scan");
     }
 }

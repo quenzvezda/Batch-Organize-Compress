@@ -67,6 +67,15 @@ pub fn load(path: &Path) -> Result<Session> {
             );
         }
     }
+    for folder in &session.folders {
+        ensure!(
+            folder.starts_with(&session.config.output)
+                && !folder
+                    .components()
+                    .any(|c| matches!(c, std::path::Component::ParentDir)),
+            "Empty folder outside the output folder in session"
+        );
+    }
     for job in &mut session.jobs {
         if job.state == JobState::Running {
             job.state = JobState::Pending;

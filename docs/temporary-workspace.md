@@ -18,7 +18,7 @@ Each new session has a UUID workspace beside the output folder, on the same volu
 ```text
 .batch-mover-temp/<session UUID>/
   owner.json
-  converted/<job UUID>.jpg or .mp4
+  converted/<job UUID>.jpg, .mp4, or .copy for a copy-only batch
   extracted/                         # reserved; Auto-Extract is not ported yet
 ```
 

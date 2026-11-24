@@ -6,16 +6,16 @@ This file orders the remaining port work. Behavior rules that already exist live
 never overwrite or auto-delete existing output, and keep Python only as the Pillow
 worker.
 
-Order is by value per effort. Milestones 5 and 6 are split into sub-milestones that
+Order is by value per effort. Milestone 6 is split into sub-milestones that
 can each land as their own commit with tests.
 
 | # | Milestone | Size | Status |
 | --- | --- | --- | --- |
 | 1 | Open source/destination folders | Small | Done (`5e19835`) |
 | 2 | Live video progress and ETA | Small–medium | Done (`d378e5d`) |
-| 3 | Restore video `creation_time` metadata | Medium | Done |
+| 3 | Restore video `creation_time` metadata | Medium | Done (`6078ca8`) |
 | 4 | Shut down when the batch finishes | Medium | Done (`6c58d46`) |
-| 5 | Convert Off (copy-only) | Large | Not started |
+| 5 | Convert Off (copy-only) | Large | Done |
 | 6 | Auto-extract archives and password vault | Largest | Not started |
 
 Features deliberately not ported:
@@ -242,40 +242,184 @@ in tests, not observed on a real machine, because running `shutdown /a` has side
 effects. Changing the system clock while a record exists can make the deadline and
 boot checks wrong.
 
-## 5. Convert Off (copy-only)
+## 5. Convert Off (copy-only) — done (uncommitted)
 
-Legacy: with Convert off, the whole input tree, **including non-media files**, is
-copied before Re-organize/Rename. It must not require Pillow or HandBrake.
+### Setting
 
-### 5a. Model and planner
+`Config.convert` is on by default; sessions without the field load with it on. The
+**Convert** checkbox heads the Conversion card and is locked with the rest of the setup
+while a queue exists. When it is off, JPEG quality, the dimensions and the video preset
+are disabled, the card says "Files are copied unchanged", and **Keep original modified
+time** shows as checked and disabled, because copies always keep it. Quality and
+dimensions are not validated while Convert is off.
 
-- Add `convert: bool` to `Config` (serde default `true` so old sessions load) and a
-  copy job kind, e.g. `Kind::Copy`, for files published unchanged.
-- With convert off, the planner collects every file and keeps original extensions.
-  Re-organize and Rename apply as in the parity table. Collision and no-overwrite
-  checks run on the full plan before any work.
+### Planning
 
-### 5b. Copy execution
+- The planner takes every regular file below the source, whatever its extension, as a
+  `Kind::Copy` job that keeps its name and extension, except the system files below.
+  Links are skipped, as for conversions. A source without any file to copy is refused
+  ("No files found in the source folder"); see the decisions below.
+- Re-organize and Rename follow the parity table unchanged, and non-media files take
+  part like media: they share the per-directory Re-organize counter and the per-parent
+  Rename counter, so a text file can become `Album 3.txt`. The extension is split as
+  Python `os.path.splitext` splits it: `README` and `.hidden` have none (`Album 1`,
+  `Sub_2`), `a.tar.gz` keeps `.gz`.
+- Natural order now follows natsort's default key, which the legacy modules use: digit
+  runs compare as numbers, other text by code point, case-sensitively, and spaces count.
+  The `natord` crate used before skipped whitespace, so `notes.txt` sorted before
+  `notes 2.txt`, unlike legacy. This also corrects the numbering of conversions. Not
+  mirrored: natsort's NFD normalization (an accented name such as `é…` can number
+  differently next to unaccented ones) and non-ASCII digits. Names with equal keys
+  (`a01`, `a1`) fall back to plain order, where natsort keeps the listing order.
+- Checks on the full plan, before any folder is created: two outputs with one name
+  (case-insensitive), a file output named like a folder that another output or an empty
+  folder needs (new, and applied to conversions too), any existing output path (no
+  overwrite), and a file where an empty folder goes.
+- No tool is needed. The scan runs no tool check, because a copy batch has no video job,
+  and no job starts Python, HandBrake, ffprobe or ffmpeg. Their paths may be empty or
+  invalid.
+- Copies stage as `converted/<job UUID>.copy`.
 
-- Copy jobs run in the engine without a subprocess: copy into staging, `sync_all`,
-  then the normal publish path. That keeps pause/resume, checkpoints and requeue
-  identical to conversion jobs.
-- Preserve the source modified time on copies. Preserve other attributes only where
-  the legacy app did (`shutil.copytree` keeps metadata via `copy2`).
+### Empty folders
 
-### 5c. Fixture matrix
+Legacy `copytree` copied empty folders, and legacy Re-organize then removed empty
+child folders. Rust matches that; nothing in it conflicts with planning first or with
+no-overwrite, because creating a folder never replaces anything.
 
-- Build fixtures for all eight Convert × Re-organize × Rename combinations listed in
-  legacy-parity.md. Cover root-only media, multiple parents, deep children, Unicode,
-  natural ordering, mixed media, non-media files, failures and name collisions.
-  Compare the complete output trees against the Python modules, as the existing
-  parent/child test does.
+| Re-organize | Empty folders in the output |
+| --- | --- |
+| Off | Every input folder without a copied file, at any depth, including a first-level one. Only the deepest are listed; creating them creates their parents. |
+| On | First-level folders without any copied file below them. `remove_empty_subfolders` kept the parent albums and deleted every child folder once its files had moved up. |
+| Convert On | None. Legacy conversion wrote media files only, so no folder stayed empty. |
 
-### 5d. UI
+The folders are planned into `Session.folders` (older sessions load with none). In
+Finalizing, after every file, the engine creates them one per tick, like file
+publications, and removes each entry once it exists, with a checkpoint. An existing
+folder is reused, as existing output folders already were. A file in its place refuses
+the scan, or pauses finalization if it appeared after the scan, the same way a
+conflicting file output does. Folder modified times are not copied.
 
-- Add a **Convert** toggle to the Conversion card. When it is off, disable JPEG
-  quality, dimensions and preset, and show "Files are copied unchanged". The queue
-  shows a COPY badge, and the Images/Videos tabs still filter by media type.
+A folder whose only content is skipped system files counts as empty, so it is still
+created and the folder structure is kept. The result equals what legacy would produce
+from the same source without those files, which is what the fixture matrix compares.
+
+### Execution
+
+- A copy job runs in the engine's process slot without a subprocess:
+  `worker::Conversion` now holds either a process or a copy on a worker thread, with
+  the same `done`, `progress`, `finish` and `stop` calls. The engine loop keeps handling
+  commands while a large file copies. The worker reads in 1 MiB buffers and checks a
+  stop flag between them.
+- When the last byte is written, the worker checks that the staging file has the
+  planned size and that the source still has the size and modified time recorded at the
+  scan, gives the staging file the source's modified time, and runs `sync_all`. The job
+  is then Staged and goes through the normal publication: dispatch check, Finalizing,
+  no-overwrite hard link, checkpoint, staging removal.
+- The modified time is kept always, independent of **Keep original modified time**,
+  because legacy `copy2` kept it. It is set when the copy ends (a failure fails the job)
+  and set again just before the hard link by the code path of that option (a failure
+  there is a warning, as for the option).
+- No `creation_time` step: the bytes are unchanged, so the tag is too.
+- Progress uses the existing `Event::Progress`: one task, the copied share in tenths of
+  a percent, and an estimate after the first second, without fps. The queue shows
+  "Copying 42%", the progress line "Now copying …", and **Pausing… 42%** works as for
+  videos. A small file finishes before the first update.
+- **Pause** waits for the current copy. **Force stop** sets the stop flag and waits for
+  the worker to close the staging file (at most one buffer), then the engine removes the
+  partial file, the job becomes Pending and the batch Paused. Closing the app does the
+  same. After a crash the job is Running in the checkpoint, loads as Pending and copies
+  again from the beginning.
+- A copy fails when the source changed since the scan or during the copy, cannot be
+  read, or the staging file cannot be written. **Retry failed** copies it again. An empty
+  source is a valid copy; conversions still reject an empty result.
+
+### UI
+
+The queue shows a green COPY badge and the labels Copying and Copied. The Images and
+Videos tabs filter copies by extension, with the converter lists (`png jpg jpeg bmp
+gif`, `mp4 avi mov mkv`); other copied files appear under All files only. The progress
+line adds "N empty folder(s) to create" while folders are pending, and, after a scan
+that left system files out, "3 system files skipped (desktop.ini, Thumbs.db)", whose
+tooltip lists the first 20 paths. The Force stop window offers **Keep copying**.
+
+### Intentional divergence from legacy
+
+- Legacy finalization deleted output entries with the same names before moving the
+  results in. Rust refuses the scan instead, as for conversions.
+- Two files that Re-organize maps to one name (`a_b/x.txt` and `a/b/y.txt` both become
+  `a_b_1.txt`): legacy `shutil.move` fell back to an overwriting copy and lost one file.
+  A file that Rename gives the name of an existing folder: legacy `os.rename` raised
+  midway and left the batch half renamed. Rust refuses both at scan time.
+- A copy that failed in legacy `copytree` raised after the remaining files were copied
+  and aborted the run before Re-organize, Rename and the move, so nothing reached the
+  output. Rust publishes the other files. Numbers are fixed at planning, so the failed
+  file leaves a gap that **Retry failed** fills; legacy conversion failures renumbered
+  the remaining files instead.
+- Legacy `copytree` followed links to files and folders and copied their targets. Rust
+  skips links, as its conversions always did.
+
+### Decisions
+
+- **System files are skipped.** `desktop.ini`, `Thumbs.db`, `ehthumbs.db` and
+  `.DS_Store`, matched by name in any letter case (`model::SYSTEM_FILES`, the only
+  list), are not planned, not copied and take no Re-organize or Rename number. Legacy
+  copied them like any file, so with Rename they became for example `Album 2 4.ini` and
+  `Album 2 2.db` (with Re-organize `._4.ini`): a renamed `desktop.ini` customizes no
+  folder, `Thumbs.db` is only a thumbnail cache, and both shifted the numbers of the
+  media in that album. The skipped paths are stored in `Session.skipped` (older
+  sessions load with none), logged as `system_files_skipped` and shown in the queue.
+  Converting is unchanged: these files are not media, so they were never planned.
+- **File attributes are not copied.** Legacy `copy2` (Python 3.12 on Windows) also kept
+  the read-only, hidden and system attributes. Rust keeps the bytes and the modified time
+  only. A read-only staging file would block removing its link after publication and the
+  workspace cleanup, and outputs are meant to be edited.
+- **A source with only empty folders is refused.** Legacy produced an output of empty
+  folders; Rust refuses the scan, because there is no file to copy. Empty folders are
+  only created alongside copied files.
+
+### Tests
+
+- Planner: every file planned with its extension and `Kind::Copy`, no tool paths
+  needed, non-media files sharing the Rename counter, system files skipped in any case
+  without using a number (a folder holding only them kept as empty, converting
+  unchanged), a source without files refused,
+  empty folders with Re-organize off and on (none when converting), file/folder
+  collisions, an existing file blocking an empty folder and an existing folder reused,
+  `splitext` extensions in Re-organize names, and the natsort order of a reference list.
+- Worker: byte-for-byte copy larger than one buffer, an empty file, the modified time,
+  a source changing during the copy, and Stop ending a slow copy within two seconds
+  with progress reported and the partial file closed.
+- Engine: a copy batch planned and run with ffprobe/ffmpeg checks that would fail and
+  tools that do not exist (bytes, modified times, empty folder, workspace cleanup,
+  `job_started` without PID or executable); Pause waiting for a copy; Force stop
+  during a copy with progress events, partial removal and resume; a failed copy retried
+  after the source is restored; a file that appears in place of an empty folder pausing
+  finalization. Model: sessions without `convert`, `folders` or `skipped`, and the
+  case-insensitive system-file match.
+- UI: COPY badge, media-type filtering, labels and the skipped-files note.
+- `tests-rust/pipeline.rs`, `convert_reorganize_rename_matrix_matches_the_legacy_modules`:
+  all eight Convert × Re-organize × Rename combinations on one fixture with root files,
+  parents `Album 2` and `Album 10`, deep children, CJK names (`女巫`, `子`, `空`), natural
+  ordering (2 < 10, `notes 2` < `notes 10` < `notes.txt`), images and videos, non-media
+  files including `README`, `.hidden` and `a.tar.gz`, system files (`desktop.ini`,
+  `Thumbs.db`, `.DS_Store`, `EHTHUMBS.DB`) beside other files and alone in a child and a
+  first-level folder, and empty folders. The reference is the legacy pipeline run by
+  Python on a copy of the fixture without the system files: `copytree` or the legacy
+  collection and naming with the bytes copied in place of conversion, then the real
+  `reorganize_files` and `rename_files`. Rust runs on the full fixture. Convert On
+  compares the planned tree. Convert Off scans through the engine (checking the
+  `system_files_skipped` record), runs the copy batch and compares the complete output
+  tree (files, contents and empty folders) and every file's modified time, first with
+  one copy failed and then after **Retry failed**.
+- `matrix_name_collisions_are_rejected_before_any_work`: the conversion, Re-organize and
+  Rename collisions above, with the legacy outcome (a lost file or a crash) checked.
+
+Known limitations:
+
+- Folder modified times are not copied.
+- A copy stalled on a slow or disconnected drive delays Force stop until the current
+  read or write returns.
+- The queue lists files only; empty folders appear as a count.
 
 ## 6. Auto-extract archives and password vault
 

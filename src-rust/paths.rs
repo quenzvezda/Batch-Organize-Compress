@@ -187,6 +187,30 @@ pub fn check_destination(output: &Path, destination: &Path) -> Result<()> {
         "Output destination already exists (file or folder): {}. Nothing will be overwritten.",
         destination.display()
     );
+    check_parents(output, destination)
+}
+
+/// An empty folder a copy-only batch creates. An existing folder inside the output is
+/// reused as it is; a file in its place, or a link out of the output, is rejected.
+pub fn check_folder(output: &Path, folder: &Path) -> Result<()> {
+    if fs::symlink_metadata(folder).is_err() {
+        return check_parents(output, folder);
+    }
+    ensure!(
+        folder.is_dir(),
+        "An output folder is blocked by an existing file: {}",
+        folder.display()
+    );
+    ensure!(
+        folder.canonicalize()?.starts_with(output),
+        "An output subfolder link points outside the output folder: {}",
+        folder.display()
+    );
+    Ok(())
+}
+
+/// The nearest existing parent below `output` must be a real folder inside it.
+fn check_parents(output: &Path, destination: &Path) -> Result<()> {
     let mut parent = destination.parent();
     while let Some(path) = parent {
         if path == output {
@@ -225,6 +249,7 @@ mod tests {
             ffprobe: "ffprobe".into(),
             ffmpeg: "ffmpeg".into(),
             preset: "".into(),
+            convert: true,
             quality: 85,
             resolution: [10, 10],
             reorganize: false,

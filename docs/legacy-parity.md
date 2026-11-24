@@ -8,9 +8,14 @@ the old flow: `src/main.py` (extract, convert or copy, reorganize, rename, final
 
 Implemented for new Rust sessions: Re-organize preserves first-level parents and
 flattens children within each parent; Rename uses a per-parent counter. The earlier
-global flatten/`Media 000001` implementation has been replaced. Four combinations
-are checked against the original Python modules, including mixed images/videos,
-Unicode folders and root-level files. Convert-Off/copy-only remains unported.
+global flatten/`Media 000001` implementation has been replaced. Convert Off
+(copy-only) is ported as well (milestone 5). All eight Convert × Re-organize × Rename
+combinations are checked against the original Python modules
+(`convert_reorganize_rename_matrix_matches_the_legacy_modules` in
+`tests-rust/pipeline.rs`), including mixed images/videos, non-media files, empty
+folders, Unicode names, root-level files and a failed job. The behavior and the
+deliberate divergences are in
+[porting-milestones.md](porting-milestones.md#5-convert-off-copy-only--done-uncommitted).
 
 For an input root containing `Album A/Chapter 1/photo.png` and
 `Album B/Chapter 2/photo.png`, the old app behaves as follows after conversion:
@@ -30,13 +35,20 @@ Additional legacy details to lock down with fixtures:
 - Re-organize uses each file's relative containing directory, replacing separators
   with underscores, and a counter that restarts for each source directory.
   Direct files inside an Album get an intermediate `._1.ext` style name.
-- Rename numbers direct files per first-level parent in natural filename order.
+- Rename numbers direct files per first-level parent in natural filename order
+  (natsort's default key: numbers by value, whitespace and case significant).
   Image and video extensions share that parent's counter.
 - Convert Off copies all input files before organization/renaming, including
-  non-media files. It is not a no-op and must not require Pillow/HandBrake.
-- Build fixtures for all eight Convert/Re-organize/Rename combinations, including
-  root-only media, multiple parents, deep children, Unicode names, natural number
-  ordering, mixed media, non-media files, failed jobs and name collisions.
+  non-media files, which then share the Re-organize and Rename counters. Empty
+  folders are copied too; Re-organize keeps only empty first-level folders. It is not
+  a no-op and does not require Pillow, HandBrake, ffprobe or ffmpeg. Done, with a
+  deliberate divergence: the system files `desktop.ini`, `Thumbs.db`, `ehthumbs.db` and
+  `.DS_Store` are skipped and take no counter number; a folder left with only them is
+  created empty. File attributes are not copied, and a source with only empty folders
+  is refused.
+- Fixtures for all eight Convert/Re-organize/Rename combinations cover root-only
+  media, multiple parents, deep children, Unicode names, natural number ordering,
+  mixed media, non-media files, empty folders, failed jobs and name collisions. Done.
 - Preserve output planning before work begins. Rust's no-overwrite behavior is an
   intentional protection: do not port the old finalization that deletes existing
   output files/directories automatically.

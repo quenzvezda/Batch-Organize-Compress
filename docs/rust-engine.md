@@ -32,7 +32,8 @@ Select separate source/destination folders in the setup sidebar, adjust settings
 then Scan folders. Review the queue and press Start. Queue filters select
 images, videos or failed jobs; selecting a row shows paths and error details.
 Executable paths can be changed under Advanced. Video jobs use the first named preset in the chosen
-HandBrake JSON. Images become JPEG and videos become MP4.
+HandBrake JSON. Images become JPEG and videos become MP4. With **Convert** off, every
+source file is copied unchanged instead (see Convert Off below).
 
 Before scanning, input must be an existing accessible folder and both paths must
 be absolute, valid, non-overlapping folders. A missing output displays an English
@@ -56,8 +57,9 @@ is a compiled application, not yet an installer bundling all external media tool
   collisions, and preserves first-level parent albums when Re-organize is enabled.
   Child folders are flattened inside each album. Rename numbers direct album files
   from 1 per parent; root files and nested files without Re-organize keep their names.
-  Sources are preserved. These four option combinations are compared against the
-  actual legacy Python Re-organize/Rename functions using disposable fixtures.
+  Sources are preserved. Natural order follows natsort's default key, as the legacy
+  modules sort. All eight Convert/Re-organize/Rename combinations are compared against
+  the actual legacy Python Re-organize/Rename functions using disposable fixtures.
 - Pillow receives one versioned JSON request on stdin, writes only the supplied
   staging file, returns a job-identified result, and exits. Its script is embedded
   in the Rust binary. Python owns no queue, GUI or pause controller.
@@ -78,7 +80,7 @@ is a compiled application, not yet an installer bundling all external media tool
   legacy Python sessions. An existing checkout `sessions/rust-session.json` is
   retained for compatibility. Each update flushes a temporary file and replaces the checkpoint.
   Interrupted jobs restart from their beginning. Completed jobs remain completed.
-- New sessions (schema 2) stage conversions in a sibling workspace:
+- New sessions (schema 2) stage conversions and copies in a sibling workspace:
   `<output parent>/.batch-mover-temp/<session UUID>/converted`. A separate `extracted`
   directory is reserved for the upcoming extraction implementation; it does not
   mean Auto-Extract is available yet. A session/output ownership marker is checked
@@ -186,12 +188,28 @@ before the hard-link publication; a failure is a warning, not a job failure. Det
 retry semantics and the divergence from legacy are in
 [porting-milestones.md](porting-milestones.md#3-restore-video-creation_time-metadata--done).
 
+## Convert Off (copy-only)
+
+With **Convert** off (Conversion card, on by default, locked with the setup while a
+queue exists), the scan plans every file below the source, media or not, as a copy that
+keeps its name and extension. System files (`desktop.ini`, `Thumbs.db`, `ehthumbs.db`,
+`.DS_Store`) are skipped and the queue says how many. Re-organize and Rename apply as with conversion, and
+non-media files share their counters, as in the legacy app. Empty folders are created
+too; with Re-organize only empty first-level folders remain. No Python, HandBrake,
+ffprobe or ffmpeg is needed or checked. A copy runs on a worker thread in the engine's
+converter slot, stages as `<job UUID>.copy`, keeps the source's modified time whatever
+**Keep original modified time** says, and is published by the same hard link after
+Finalizing. Pause waits for the current copy; Force stop ends it within one 1 MiB
+buffer and removes the partial file. The queue shows a COPY badge and copy progress;
+the Images and Videos tabs list copies by extension, other files under All files only.
+Behavior, the empty-folder rules and the divergences from legacy are in
+[porting-milestones.md](porting-milestones.md#5-convert-off-copy-only--done-uncommitted).
+
 ## Current scope and remaining migration
 
-Working slice: image/video conversion, preview, natural ordering, legacy parent/child
-Re-organize and per-parent Rename, queue status, graceful pause/resume, Force stop,
-retry failed jobs and restore checkpoint. Convert-Off/copy-only behavior is still
-a later milestone; this version always converts supported media files.
+Working slice: image/video conversion, Convert Off (copy-only), preview, natural
+ordering, legacy parent/child Re-organize and per-parent Rename, queue status, graceful
+pause/resume, Force stop, retry failed jobs and restore checkpoint.
 
 Native HandBrake `p`/`r` control via Windows console/ConPTY remains a separate
 integration milestone; the GUI deliberately offers only finish-current-file pause.
