@@ -115,6 +115,8 @@ pub struct App {
     output: String,
     python: String,
     handbrake: String,
+    ffprobe: String,
+    ffmpeg: String,
     preset: String,
     /// Preset path and the `PresetName` read from it, cached so the file is parsed once per change.
     preset_name: (String, Option<String>),
@@ -123,6 +125,7 @@ pub struct App {
     height: u32,
     flatten: bool,
     rename: bool,
+    keep_modified_time: bool,
     sound: SoundSettings,
     shutdown: ShutdownSettings,
     pending_shutdown: Option<ShutdownBanner>,
@@ -145,6 +148,8 @@ impl App {
             output: locations.root.join("output").display().to_string(),
             python: locations.python.display().to_string(),
             handbrake: locations.handbrake.display().to_string(),
+            ffprobe: locations.ffprobe.display().to_string(),
+            ffmpeg: locations.ffmpeg.display().to_string(),
             preset: locations.preset.display().to_string(),
             preset_name: (String::new(), None),
             quality: 85,
@@ -152,6 +157,7 @@ impl App {
             height: 2000,
             flatten: false,
             rename: false,
+            keep_modified_time: false,
             sound: SoundSettings::default(),
             shutdown: ShutdownSettings::default(),
             pending_shutdown: None,
@@ -178,11 +184,14 @@ impl App {
             output: self.output.clone().into(),
             python: self.python.clone().into(),
             handbrake: self.handbrake.clone().into(),
+            ffprobe: self.ffprobe.clone().into(),
+            ffmpeg: self.ffmpeg.clone().into(),
             preset: self.preset.clone().into(),
             quality: self.quality,
             resolution: [self.width, self.height],
             reorganize: self.flatten,
             rename: self.rename,
+            keep_modified_time: self.keep_modified_time,
             sound: self.sound,
             shutdown: self.shutdown,
         }
@@ -272,16 +281,19 @@ impl App {
                         self.preset = batch.config.preset.display().to_string();
                         self.python = batch.config.python.display().to_string();
                         self.handbrake = batch.config.handbrake.display().to_string();
+                        self.ffprobe = batch.config.ffprobe.display().to_string();
+                        self.ffmpeg = batch.config.ffmpeg.display().to_string();
                         self.quality = batch.config.quality;
                         [self.width, self.height] = batch.config.resolution;
                         self.flatten = batch.config.reorganize;
                         self.rename = batch.config.rename;
+                        self.keep_modified_time = batch.config.keep_modified_time;
                         self.sound = batch.config.sound;
                         self.shutdown = batch.config.shutdown;
                         self.selected = None;
                         self.filter = Filter::All;
                     }
-                    self.batch = Some(batch);
+                    self.batch = Some(*batch);
                 }
                 Event::Error(error) => self.notice = Some((error, true)),
                 Event::Closed => {
@@ -540,6 +552,16 @@ impl App {
                                         "Original filenames are kept."
                                     },
                                 );
+                                check(ui, &mut self.keep_modified_time, "Keep original modified time")
+                                    .on_hover_text("Give each published file the modified time of its source file. Videos keep their recording date either way.");
+                                check_hint(
+                                    ui,
+                                    if self.keep_modified_time {
+                                        "Files show their source's modified time."
+                                    } else {
+                                        "Files show when they were converted."
+                                    },
+                                );
                             });
                             ui.add_space(6.0);
                             // Rarely changed, so it stays collapsed with its state in the title.
@@ -576,6 +598,19 @@ impl App {
                                         ui,
                                         "HandBrakeCLI executable",
                                         &mut self.handbrake,
+                                        PathPicker::Executable,
+                                    );
+                                    // Videos need both to keep their recording date.
+                                    path_field(
+                                        ui,
+                                        "ffprobe executable",
+                                        &mut self.ffprobe,
+                                        PathPicker::Executable,
+                                    );
+                                    path_field(
+                                        ui,
+                                        "ffmpeg executable",
+                                        &mut self.ffmpeg,
                                         PathPicker::Executable,
                                     );
                                 },
@@ -798,7 +833,11 @@ impl App {
                             .color(MUTED),
                         );
                         if let Some(job) = running {
-                            let mut text = format!("Now converting: {}", filename(&job.input));
+                            let doing = match job.step {
+                                Step::Convert => "Now converting",
+                                Step::Metadata => "Restoring recording date",
+                            };
+                            let mut text = format!("{doing}: {}", filename(&job.input));
                             if let Some(p) = live {
                                 text.push_str(&format!(" · {}", progress_text(&p)));
                             }
@@ -1021,7 +1060,7 @@ impl App {
                                         .on_hover_text(job.output.display().to_string());
                                     },
                                 );
-                                let (label, color) = job_label(&job.state);
+                                let (label, color) = job_label(job);
                                 match live.filter(|(id, _)| {
                                     *id == job.id && job.state == JobState::Running
                                 }) {
@@ -1059,6 +1098,13 @@ impl App {
                 .on_hover_text(job.input.display().to_string());
             ui.add(egui::Label::new(format!("To       {}", job.output.display())).truncate())
                 .on_hover_text(job.output.display().to_string());
+            if job.state == JobState::Pending && job.step == Step::Metadata {
+                ui.label(
+                    RichText::new("Encoded. Only its recording date is still to be restored.")
+                        .size(12.0)
+                        .color(MUTED),
+                );
+            }
             if let JobState::Failed(error) = &job.state {
                 egui::ScrollArea::vertical()
                     .id_salt("job_error")
@@ -1360,12 +1406,14 @@ fn batch_label(state: BatchState) -> (&'static str, Color32) {
         BatchState::Stopped => ("Ready to set up", MUTED),
     }
 }
-fn job_label(state: &JobState) -> (&'static str, Color32) {
-    match state {
-        JobState::Pending => ("Pending", MUTED),
-        JobState::Running => ("Converting", BLUE),
-        JobState::Staged => ("Converted", BLUE),
-        JobState::Completed => ("Completed", GREEN),
-        JobState::Failed(_) => ("Failed", RED),
+fn job_label(job: &Job) -> (&'static str, Color32) {
+    match (&job.state, job.step) {
+        (JobState::Pending, Step::Metadata) => ("Encoded", BLUE),
+        (JobState::Running, Step::Metadata) => ("Restoring date", BLUE),
+        (JobState::Pending, _) => ("Pending", MUTED),
+        (JobState::Running, _) => ("Converting", BLUE),
+        (JobState::Staged, _) => ("Converted", BLUE),
+        (JobState::Completed, _) => ("Completed", GREEN),
+        (JobState::Failed(_), _) => ("Failed", RED),
     }
 }

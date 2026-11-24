@@ -1,5 +1,6 @@
 pub mod diagnostics;
 pub mod engine;
+pub mod metadata;
 pub mod model;
 pub mod paths;
 pub mod planner;

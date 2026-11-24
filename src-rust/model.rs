@@ -8,12 +8,22 @@ pub struct Config {
     pub output: PathBuf,
     pub python: PathBuf,
     pub handbrake: PathBuf,
+    /// Reads the source `creation_time`. Sessions written before metadata restoration load
+    /// with the tool found on PATH.
+    #[serde(default = "crate::runtime::ffprobe")]
+    pub ffprobe: PathBuf,
+    /// Writes `creation_time` into the encoded video.
+    #[serde(default = "crate::runtime::ffmpeg")]
+    pub ffmpeg: PathBuf,
     pub preset: PathBuf,
     pub quality: u8,
     pub resolution: [u32; 2],
     #[serde(alias = "flatten")]
     pub reorganize: bool,
     pub rename: bool,
+    /// Give each published output its source's modified time. Off unless the user opts in.
+    #[serde(default)]
+    pub keep_modified_time: bool,
     #[serde(default)]
     pub sound: SoundSettings,
     /// Absent from sessions written before shutdown support; those load with it off.
@@ -97,6 +107,17 @@ pub enum Kind {
     Video,
 }
 
+/// Which step a job runs when it is dispatched next. Persisted so an interrupted or failed
+/// metadata remux runs again on its own instead of repeating an encode that can take hours.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Step {
+    /// Convert the source into the staging file.
+    #[default]
+    Convert,
+    /// The staging file holds the finished encode; only `creation_time` is still missing.
+    Metadata,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum JobState {
     Pending,
@@ -116,6 +137,13 @@ pub struct Job {
     pub state: JobState,
     pub source_size: u64,
     pub source_modified: u128,
+    /// Absent from sessions written before metadata restoration; those load as `Convert`.
+    #[serde(default)]
+    pub step: Step,
+    /// The source `creation_time` exactly as ffprobe returned it, read before encoding.
+    /// `None` when the source has no tag or has not been read yet.
+    #[serde(default)]
+    pub creation_time: Option<String>,
 }
 
 /// Live HandBrake encode progress for the running video. Transient: never checkpointed.
@@ -188,6 +216,18 @@ mod tests {
         .unwrap();
         assert_eq!(config.shutdown, ShutdownSettings::default());
         assert!(!config.shutdown.enabled);
+        assert!(!config.keep_modified_time);
+        assert!(config.ffprobe.to_string_lossy().contains("ffprobe"));
+        assert!(config.ffmpeg.to_string_lossy().contains("ffmpeg"));
+    }
+    #[test]
+    fn jobs_without_a_step_load_as_convert() {
+        let job: Job = serde_json::from_value(serde_json::json!({
+            "id":uuid::Uuid::nil(),"input":"C:/in/a.mp4","output":"C:/out/a.mp4",
+            "staging":"C:/temp/a.mp4","kind":"Video","state":"Pending",
+            "source_size":1,"source_modified":2}))
+        .unwrap();
+        assert_eq!((job.step, job.creation_time), (Step::Convert, None));
     }
     #[test]
     fn shutdown_delay_is_one_minute_to_one_day() {

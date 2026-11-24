@@ -13,6 +13,8 @@ pub struct Locations {
     pub preset: PathBuf,
     pub python: PathBuf,
     pub handbrake: PathBuf,
+    pub ffprobe: PathBuf,
+    pub ffmpeg: PathBuf,
 }
 
 fn root_for(executable: &Path) -> PathBuf {
@@ -61,7 +63,19 @@ pub fn discover() -> Result<Locations> {
         preset,
         python: find_tool("python", &paths),
         handbrake: find_tool("HandBrakeCLI", &paths),
+        ffprobe: find_tool("ffprobe", &paths),
+        ffmpeg: find_tool("ffmpeg", &paths),
     })
+}
+
+/// `ffprobe` on the search path, or the bare name. Also the serde default for sessions
+/// written before metadata restoration.
+pub fn ffprobe() -> PathBuf {
+    find_tool("ffprobe", &search_paths())
+}
+/// `ffmpeg` on the search path, or the bare name.
+pub fn ffmpeg() -> PathBuf {
+    find_tool("ffmpeg", &search_paths())
 }
 
 fn search_paths() -> Vec<PathBuf> {

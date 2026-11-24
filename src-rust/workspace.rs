@@ -58,8 +58,10 @@ pub fn cleanup(s: &Session) -> Result<()> {
         // Old layouts have no ownership marker. Remove only known files, then
         // the empty session directory; never recursively delete an unmarked tree.
         for job in &s.jobs {
-            if job.staging.is_file() {
-                fs::remove_file(&job.staging)?;
+            for file in [&job.staging, &crate::metadata::remux_path(&job.staging)] {
+                if file.is_file() {
+                    fs::remove_file(file)?;
+                }
             }
         }
         fs::remove_dir(&root).context("Legacy workspace contains unexpected files")?;
@@ -96,11 +98,14 @@ mod tests {
             output: dir.path().join("out"),
             python: "python".into(),
             handbrake: "HandBrakeCLI".into(),
+            ffprobe: "ffprobe".into(),
+            ffmpeg: "ffmpeg".into(),
             preset: "".into(),
             quality: 85,
             resolution: [10, 10],
             reorganize: false,
             rename: false,
+            keep_modified_time: false,
             sound: SoundSettings::silent(),
             shutdown: ShutdownSettings::default(),
         })

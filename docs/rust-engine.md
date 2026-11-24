@@ -11,8 +11,8 @@ documented in [debugging.md](debugging.md). Use Open logs in the GUI and
 ## Run the compiled application
 
 Open `Batch Mover.exe` beside the README. Normal launches require no Cargo, Rust
-compiler, terminal or batch file. Python with Pillow and HandBrakeCLI are still
-external conversion dependencies. Executable discovery checks the inherited PATH
+compiler, terminal or batch file. Python with Pillow, HandBrakeCLI, ffprobe and ffmpeg
+are still external conversion dependencies. Executable discovery checks the inherited PATH
 and Windows user/machine PATH registry entries without changing the environment.
 
 To rebuild the executable after source changes, use `start-rust.bat --build`
@@ -47,8 +47,8 @@ subfolder ancestors and linked output subfolders escaping the destination are re
 Defaults are relative to the running executable. Cargo development builds detect
 their checkout at runtime. If no adjacent preset exists, an embedded default is
 written to `%LOCALAPPDATA%\BatchMover`. The Pillow worker is embedded as well;
-Python with Pillow and HandBrakeCLI must be installed separately. This is a
-compiled application, not yet an installer bundling all external media tools.
+Python with Pillow, HandBrakeCLI, ffprobe and ffmpeg must be installed separately. This
+is a compiled application, not yet an installer bundling all external media tools.
 
 ## Ownership and recovery
 
@@ -130,6 +130,24 @@ apps when the delay ends. The behavior, the restart rules and the divergence fro
 legacy are described in
 [porting-milestones.md](porting-milestones.md#4-shut-down-when-the-batch-finishes--done).
 
+## Video recording date and modified time
+
+HandBrakeCLI 1.8.1 replaces `creation_time` with the encode time. Before each encode the
+engine reads the source's tag with ffprobe (format first, then the first video stream)
+and stores it in the job. After a tagged video is encoded, ffmpeg remuxes the staged
+encode into a second staging file with the tag (`-map 0 -map -0:d? -c copy -metadata
+creation_time=…`, plus `-movflags +faststart` when the preset has `Optimize: true`), the
+engine checks the result and replaces the staged encode with it, all before Finalizing. A source without a tag is published as encoded. A failed remux
+fails the job but keeps the encode, and **Retry failed** runs only the remux; the
+persisted job step makes this survive Stop & requeue, pause and restart. A scan that
+contains videos checks that ffprobe and ffmpeg run. Their paths are under **Advanced**.
+
+**Keep original modified time** (Output organization, off by default) gives each
+published image or video the source's modified time. It is set on the staged file just
+before the hard-link publication; a failure is a warning, not a job failure. Details,
+retry semantics and the divergence from legacy are in
+[porting-milestones.md](porting-milestones.md#3-restore-video-creation_time-metadata--done).
+
 ## Current scope and remaining migration
 
 Working slice: image/video conversion, preview, natural ordering, legacy parent/child
@@ -139,9 +157,8 @@ a later milestone; this version always converts supported media files.
 
 Native HandBrake `p`/`r` control via Windows console/ConPTY remains a separate
 integration milestone; the GUI deliberately offers only finish-current-file pause.
-See `handbrake-native-pause-research.md`. Mid-encode progress, FFmpeg creation-time
-metadata restoration, archive extraction/password vault,
-and complete legacy-flow parity are not implemented in this first slice.
+See `handbrake-native-pause-research.md`. Archive extraction/password vault and
+complete legacy-flow parity are not implemented yet.
 
 ## Checks
 
@@ -154,4 +171,9 @@ python tests-rust/test_pillow_worker.py
 
 Rust integration and process-lifecycle tests require `python` on PATH and Pillow.
 All conversion fixtures use temporary folders; no real input/output collection is
-used. HandBrake runtime tests are separate from these checks.
+used. HandBrake runtime tests are separate from these checks. They need HandBrakeCLI,
+ffprobe and ffmpeg on PATH and cover encode progress and `creation_time` restoration:
+
+```powershell
+cargo test -- --ignored real_handbrake
+```

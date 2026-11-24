@@ -69,15 +69,35 @@ impl Conversion {
                 c
             }
         };
+        let mut active =
+            Self::start(&mut command).context("Cannot launch conversion executable")?;
+        if job.kind == Kind::Image {
+            let mut input = active
+                .child
+                .stdin
+                .take()
+                .context("Missing Pillow input pipe")?;
+            serde_json::to_writer(
+                &mut input,
+                &serde_json::json!({
+                    "version": 1, "job_id": job.id, "input": job.input, "output": job.staging,
+                    "quality": config.quality, "resolution": config.resolution
+                }),
+            )?;
+            input.flush()?;
+        }
+        Ok(active)
+    }
+    /// Run any helper tool (e.g. the ffmpeg metadata remux) with the same handling as a
+    /// converter: Windows job object, drained output, stop and reap. Stdin must be set.
+    pub fn start(command: &mut Command) -> Result<Self> {
         command.stdout(Stdio::piped()).stderr(Stdio::piped());
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
             command.creation_flags(0x08000000); // No extra console window.
         }
-        let child = command
-            .spawn()
-            .context("Cannot launch conversion executable")?;
+        let child = command.spawn()?;
         let tail = Arc::new(Mutex::new(VecDeque::new()));
         let mut active = Self {
             child,
@@ -95,21 +115,6 @@ impl Conversion {
         }
         if let Some(stderr) = active.child.stderr.take() {
             active.readers.push(drain(stderr, active.tail.clone()));
-        }
-        if job.kind == Kind::Image {
-            let mut input = active
-                .child
-                .stdin
-                .take()
-                .context("Missing Pillow input pipe")?;
-            serde_json::to_writer(
-                &mut input,
-                &serde_json::json!({
-                    "version": 1, "job_id": job.id, "input": job.input, "output": job.staging,
-                    "quality": config.quality, "resolution": config.resolution
-                }),
-            )?;
-            input.flush()?;
         }
         Ok(active)
     }
@@ -269,6 +274,20 @@ fn parse_eta(text: &str) -> Option<u64> {
 
 #[cfg(test)]
 impl Conversion {
+    /// A process that prints `stderr` and exits with `code`, standing in for a helper tool.
+    pub(crate) fn exit_fixture(code: i32, stderr: &str) -> Self {
+        Self::start(
+            Command::new("python")
+                .args([
+                    "-c",
+                    "import sys; sys.stderr.write(sys.argv[1]); sys.exit(int(sys.argv[2]))",
+                ])
+                .arg(stderr)
+                .arg(code.to_string())
+                .stdin(Stdio::null()),
+        )
+        .unwrap()
+    }
     pub(crate) fn sleeping_fixture() -> Self {
         let mut command = Command::new("python");
         command

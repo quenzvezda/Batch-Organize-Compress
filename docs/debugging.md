@@ -70,6 +70,25 @@ not be written or removed; `boot_time_unavailable` means the reboot check was sk
 Filter with `-Event 'shutdown_*' -Json`. The record holds only the batch ID and two
 timestamps; it can be inspected directly when a countdown seems wrong.
 
+Video metadata: a scan with videos emits `metadata_tool_checked` for ffprobe and
+ffmpeg (ERROR with `error` when a tool cannot run; the scan is refused). Before each
+encode, `metadata_read` records the source `creation_time` (null when the source has
+none) and `tag` (`format` or `video_stream`). `metadata_read_failed` means ffprobe
+failed and the video was not encoded. A tagged video then logs `conversion_encoded`,
+`metadata_remux_started` (ffmpeg PID, `encoded`, `target`, `creation_time`, and
+`faststart`, true when the preset is web-optimized) and
+`metadata_remux_finished`, followed by `conversion_staged`. `metadata_remux_failed`
+carries `error`, the last 2000 characters of ffmpeg's output as `stderr_tail`, and
+`encode_kept`. A retry, resume or restart that reuses the kept encode logs
+`metadata_retry_remux_only` and no `job_started`, because HandBrake does not run again.
+`metadata_encode_missing` (WARN, with `reason`) means the kept encode was unusable and
+the job encodes again. `partial_removed_requeued` names the removed `partial` file and
+the job `step`. Filter with `-Event 'metadata_*' -Json`.
+
+With **Keep original modified time** on, `output_published` has
+`keep_modified_time: true`. `modified_time_failed` (WARN) means that output was still
+published, with its conversion time instead of the source's.
+
 ## Filter instead of dumping entire files
 
 ```powershell

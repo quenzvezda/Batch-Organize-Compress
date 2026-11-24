@@ -13,8 +13,8 @@ can each land as their own commit with tests.
 | --- | --- | --- | --- |
 | 1 | Open source/destination folders | Small | Done (`5e19835`) |
 | 2 | Live video progress and ETA | Small–medium | Done (`d378e5d`) |
-| 3 | Restore video `creation_time` metadata | Medium | Not started |
-| 4 | Shut down when the batch finishes | Medium | Done |
+| 3 | Restore video `creation_time` metadata | Medium | Done |
+| 4 | Shut down when the batch finishes | Medium | Done (`6c58d46`) |
 | 5 | Convert Off (copy-only) | Large | Not started |
 | 6 | Auto-extract archives and password vault | Largest | Not started |
 
@@ -23,6 +23,17 @@ Features deliberately not ported:
 - `_update_preset_default` rewrote the preset JSON to mark presets default. Rust passes
   `--preset <PresetName>` to HandBrakeCLI, so the preset file stays untouched.
 - "Force Stop" maps to the existing **Stop & requeue**.
+
+Known issues to fix separately (not part of a milestone):
+
+- The UI shows Windows extended-length paths with their `\\?\` prefix, e.g. the
+  **Video preset** field and the queue's **File details** (`\\?\E:\...\input\...`).
+  The session config stores `input`, `output` and `preset` in that form. Display
+  paths without the prefix; decide whether the stored form should change too.
+- HandBrakeCLI and Python are not validated at scan time. Only ffprobe and ffmpeg are,
+  and only when the batch has videos (milestone 3). Validate them the same way, by
+  running the tool before any folder is created, so a wrong path does not surface
+  only when the first job starts.
 
 ---
 
@@ -44,24 +55,120 @@ pass, fps and ETA. An opt-in test runs a real encode:
 Not covered: an overall batch ETA. HandBrake only estimates the current task, and
 image and video durations are not comparable.
 
-## 3. Restore video `creation_time` metadata
+## 3. Restore video `creation_time` metadata — done
 
-Legacy: `convert_video.py` reads `stream_tags=creation_time` with `ffprobe` before
-encoding. After encoding it remuxes with `ffmpeg -c copy -metadata creation_time=…`.
-Without this, converted videos lose their recording date. Images are already covered
-because the Pillow worker keeps EXIF.
+### Why a remux is needed
 
-- Add `ffprobe`/`ffmpeg` paths to `Config` (serde default from PATH discovery, like
-  HandBrakeCLI) and to **Advanced · conversion tools**.
-- Read `creation_time` from the **source**, then remux the **staged** file into a
-  second staging file inside the workspace. Replace the staged file atomically, still
-  before publish. Never touch the source or a published output.
-- A missing tag is not an error. A failed remux is a job failure that keeps the
-  converted file for retry; do not silently publish an output without metadata.
-- Also consider setting the output file's modified time from the source. The legacy
-  app did not do this, so treat it as a separate, explicit option.
-- Tests: an ffmpeg-generated clip with a known `creation_time` survives an end-to-end
-  run (opt-in, like the HandBrake test). Add a unit test for the "no tag" path.
+HandBrakeCLI 1.8.1 has no metadata passthrough option. A source tagged
+`creation_time=2021-06-15T08:30:00.000000Z` at format and stream level, encoded with
+the app's exact command and a bundled preset, came out with the encode time at format
+level and on the video and audio streams. All bundled presets write `av_mp4` with the
+first audio track only, no subtitles and no web optimization (`Optimize: false`, or
+`Mp4HttpOptimize: false` in the two older exports). Images are already covered because
+the Pillow worker keeps EXIF.
+
+### Settings
+
+`Config.ffprobe` and `Config.ffmpeg` are discovered like HandBrakeCLI (inherited PATH
+plus the Windows user/machine PATH entries) and editable under **Advanced · conversion
+tools**. Sessions without the fields load with the discovered tools. When a scan finds
+at least one video, the engine runs `<tool> -version` for both and refuses the scan if
+either fails, before any folder is created. A missing tool therefore shows up before
+hours of encoding, not after. HandBrakeCLI and Python are still not checked at scan time.
+
+### Behavior
+
+1. Before HandBrake starts, the engine reads the **source** with
+   `ffprobe -select_streams v:0 -show_entries format_tags=creation_time:stream_tags=creation_time -of json`.
+   The format tag wins; the first video stream's tag is the fallback. The value is
+   stored in the job (`Job.creation_time`, checkpointed) exactly as ffprobe printed it,
+   without reformatting or time zone conversion. Nothing is written next to the source.
+2. No tag: not an error. The encode is staged and published as HandBrake wrote it.
+3. ffprobe fails on the source: the job fails before encoding, because the app cannot
+   tell whether the output would lose a tag.
+4. With a tag: when HandBrake exits, the job moves to `Step::Metadata` and ffmpeg starts
+   at once on the staged encode, writing a second staging file in the same `converted`
+   folder:
+   `ffmpeg -n -i <job>.mp4 -map 0 -map -0:d? -c copy -metadata creation_time=<value> <job>.remux.mp4`.
+   Other metadata is copied (`-map_metadata 0` is the default) and the MP4 muxer writes
+   the value at format level and on every stream. `-map 0` keeps every audio and video
+   track if a future preset has more. Data tracks are excluded: HandBrake stores
+   chapters as a text track that ffmpeg reads as `bin_data`, and with `-map 0` alone the
+   muxer both copied it and rebuilt it from the chapter list, giving two chapter tracks.
+   With the exclusion the chapters appear once (checked with a two-chapter source).
+   When `PresetList[0]` of the preset has `Optimize: true` (or the older key
+   `Mp4HttpOptimize: true`), the remux also gets `-movflags +faststart`. Without it the
+   MP4 muxer writes `moov` after `mdat` and would undo a web-optimized encode. The
+   preset is read when the remux starts, so a retry follows the preset as it is then.
+5. After ffmpeg exits, the engine checks that the remuxed file carries the value. MP4
+   stores whole seconds, so RFC 3339 values are compared to the second; any other value
+   only has to be present. It then replaces the staged encode with a same-folder rename
+   (an atomic replace on NTFS). Only then is the job Staged; publication is unchanged.
+6. The remux belongs to the current file: **Pause after file** waits for it.
+
+The job step (`Job.step`: `Convert` or `Metadata`) is persisted in the checkpoint, so
+it survives pause, Stop & requeue and an app restart. Older sessions load as `Convert`.
+
+### Failure and retry
+
+| Situation | Result |
+| --- | --- |
+| The preset cannot be read, ffmpeg cannot start, exits non-zero or writes an empty file, or the tag check or replace fails | Job Failed. The encode stays in staging, the partial `.remux.mp4` is removed, `step` stays `Metadata`. The output is never published. |
+| **Retry failed** or resume of a `Metadata` job | The kept encode is checked (exists, not empty, ffprobe reads it). If it is usable, only the remux runs; HandBrake is not started. |
+| Kept encode missing, empty or unreadable at that point | Logged with the reason, then a full re-encode that reads the source tag again. |
+| ffprobe itself cannot run at that point | The encode is not judged: the job fails again and the encode stays. |
+| **Stop & requeue** during the remux | ffmpeg is reaped, the partial `.remux.mp4` removed and the encode kept. The job is Pending with the `Metadata` step, so Resume runs only the remux. Closing the app does the same. |
+| Crash or restart during the remux | The checkpoint says Running/`Metadata`; on load it becomes Pending/`Metadata` and only the remux runs. A crash between HandBrake exiting and that checkpoint re-encodes. |
+| **Edit setup** | The workspace is discarded, so every job goes back to `Convert`. |
+
+Stop & requeue during the encode itself behaves as before: the partial encode is
+removed and the job encodes again.
+
+### Keep original modified time
+
+**Keep original modified time** (`Config.keep_modified_time`, off by default; older
+sessions load with it off) is in the **Output organization** card and locked with the
+rest of the setup. It applies to images and videos. Right before publication the staged
+file gets the source's modified time recorded at planning, which dispatch already
+verified unchanged. Publication hard-links that same file, so the output has the time
+from the moment it appears. A unit test confirms this for the file and for its
+directory entry, which is what Explorer lists. A failure to set the time is a warning,
+not a job failure: the output is published with its conversion time and a notice is
+shown. The legacy app had no such option.
+
+### Intentional divergence from legacy
+
+- Legacy read only the `v:0` stream tag. Rust reads the format tag first.
+- Legacy wrote `<source name>.txt` next to the source and deleted it afterwards, which
+  could overwrite or delete a user's file of that name. Rust keeps the value in memory
+  and in the checkpoint.
+- Legacy treated a failed metadata apply as a non-fatal warning and kept the output
+  without the tag. Rust fails the job, keeps the encode and never publishes without it.
+- Legacy used ffmpeg's default stream selection. Rust maps all streams except data.
+
+### Tests
+
+Unit tests use a fake `metadata::Media` (the ffprobe/ffmpeg seam): tag found and
+remuxed in staging before publish, Pause waiting for the remux, no tag (no remux, no
+failure), format versus stream fallback, ffprobe failure before encoding, remux failure
+with the encode kept, retry running only the remux (HandBrake is never started), a
+missing kept encode falling back to a full encode, a broken ffprobe at retry keeping
+the encode, Stop & requeue during the remux, the step surviving a checkpoint round
+trip, the scan-time tool check, the modified time option on and off, and a failure to
+set it, and `-movflags +faststart` present only for a web-optimized preset. Opt-in tests
+run the real tools on an ffmpeg-generated clip: with a tag, without a tag, and with a
+temporary copy of the bundled preset set to `Optimize: true`, where `moov` must precede
+`mdat` in the output (and follow it with the bundled preset). Run them with
+`cargo test -- --ignored real_handbrake`.
+
+Known limitations (documented, not fixed):
+
+- Videos that a build from before this milestone already staged are published
+  without a remux. Their source was never read, so the app cannot know whether a tag
+  was lost. Videos that were still pending or converting are read and remuxed normally.
+- ffprobe and ffmpeg paths, like the other tool paths, can only be changed through
+  **Edit setup**. That discards the workspace, so kept encodes are encoded again.
+- The remux shows no progress. For a large file on a slow disk it can take a while.
 
 ## 4. Shut down when the batch finishes — done
 

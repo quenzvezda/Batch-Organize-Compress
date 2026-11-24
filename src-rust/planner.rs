@@ -158,6 +158,8 @@ pub fn plan(mut config: Config) -> Result<Session> {
             state: JobState::Pending,
             source_size,
             source_modified,
+            step: Step::Convert,
+            creation_time: None,
         });
     }
     Ok(Session {
@@ -179,11 +181,14 @@ mod tests {
             output: root.join("out"),
             python: "python".into(),
             handbrake: "HandBrakeCLI".into(),
+            ffprobe: "ffprobe".into(),
+            ffmpeg: "ffmpeg".into(),
             preset: "missing".into(),
             quality: 85,
             resolution: [2000, 2000],
             reorganize: false,
             rename: false,
+            keep_modified_time: false,
             sound: SoundSettings::silent(),
             shutdown: ShutdownSettings::default(),
         }
