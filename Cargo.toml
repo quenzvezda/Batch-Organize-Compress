@@ -12,6 +12,7 @@ name = "batch-mover"
 path = "src-rust/main.rs"
 
 [dependencies]
+ab_glyph = "0.2"
 anyhow = "1"
 eframe = { version = "0.33.3", default-features = false, features = ["default_fonts", "glow", "x11", "wayland"] }
 rfd = "0.15"

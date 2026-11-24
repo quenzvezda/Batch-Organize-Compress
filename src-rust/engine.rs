@@ -38,6 +38,13 @@ pub enum Command {
     CancelShutdown,
     /// Stop the engine thread (application close). Never shuts down the computer.
     Shutdown,
+    /// Write one GUI-side record, such as the fonts loaded at startup, to the diagnostic log.
+    /// Changes no state and is not itself logged as a command.
+    Log {
+        level: &'static str,
+        event: &'static str,
+        data: serde_json::Value,
+    },
 }
 impl Command {
     fn name(&self) -> &'static str {
@@ -54,6 +61,7 @@ impl Command {
             Self::SetShutdown(_) => "set_shutdown",
             Self::CancelShutdown => "cancel_shutdown",
             Self::Shutdown => "shutdown",
+            Self::Log { .. } => "log",
         }
     }
 }
@@ -798,6 +806,10 @@ impl Actor {
         Ok(())
     }
     fn command(&mut self, command: Command) -> Result<bool> {
+        if let Command::Log { level, event, data } = command {
+            self.record(level, event, None, data)?;
+            return Ok(false);
+        }
         let command_name = command.name();
         let details = match &command {
             Command::Plan(config) => json!({"command":command_name,"config":config}),
@@ -842,6 +854,7 @@ impl Actor {
                     let _ = self.send.send(Event::PlanCancelled);
                 }
             }
+            Command::Log { .. } => {}
             Command::Shutdown => {
                 self.stop()?;
                 self.audio.take();
@@ -1151,6 +1164,9 @@ impl Actor {
                 while let Ok(command) = self.receive.recv() {
                     if matches!(command, Command::Shutdown) {
                         break;
+                    }
+                    if matches!(command, Command::Log { .. }) {
+                        continue;
                     }
                     let _ = self.send.send(Event::Error(message.clone()));
                 }
@@ -1814,6 +1830,24 @@ mod tests {
         run_until_settled(&mut a);
         assert_eq!(a.session.as_ref().unwrap().state, BatchState::Finished);
         assert!(power.calls().is_empty());
+    }
+    #[test]
+    fn gui_log_records_are_written_without_a_command_record() {
+        let root = tempfile::tempdir().unwrap();
+        let mut a = actor(root.path());
+        a.log = Some(Log::open(&root.path().join("logs")).unwrap());
+        a.command(Command::Log {
+            level: "WARN",
+            event: "fonts_loaded",
+            data: json!({"skipped":[{"file":"msyh.ttc"}]}),
+        })
+        .unwrap();
+        let logged = records(root.path(), "fonts_loaded");
+        assert_eq!(logged.len(), 1);
+        assert_eq!(logged[0]["level"], "WARN");
+        assert_eq!(logged[0]["data"]["skipped"][0]["file"], "msyh.ttc");
+        assert!(records(root.path(), "command_received").is_empty());
+        assert!(a.session.is_none());
     }
     #[test]
     fn batch_with_failed_jobs_still_shuts_down_and_records_the_failures() {

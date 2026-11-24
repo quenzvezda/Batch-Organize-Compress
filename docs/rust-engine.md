@@ -29,7 +29,7 @@ Explorer inheriting an older PATH than a newly opened PowerShell. Run
 `start-rust.bat --check` to verify Cargo discovery without building or opening the GUI.
 
 Select separate source/destination folders in the setup sidebar, adjust settings,
-then Scan folders. Review the queue and press Start batch. Queue filters select
+then Scan folders. Review the queue and press Start. Queue filters select
 images, videos or failed jobs; selecting a row shows paths and error details.
 Executable paths can be changed under Advanced. Video jobs use the first named preset in the chosen
 HandBrake JSON. Images become JPEG and videos become MP4.
@@ -64,10 +64,13 @@ is a compiled application, not yet an installer bundling all external media tool
 - Rust invokes HandBrakeCLI directly with the supplied input, staging path and
   named preset. Separate threads continuously drain its stdout and stderr into a
   bounded diagnostic buffer so a full pipe does not block encoding.
-- Pause after current file enters Pausing, finishes the active conversion, writes
-  its checkpoint, then enters Paused. No new job is scheduled in that state.
-- Stop current file terminates/reaps the process, removes its partial staging
-  file and requeues it. Normal window close performs the same cleanup and saves.
+- **Pause** enters Pausing, finishes the active conversion (including the date
+  remux), writes its checkpoint, then enters Paused. No new job is scheduled in that
+  state. Nothing is lost.
+- **Force stop** (engine command `StopAndRequeue`, logged as `stop_requeue`) asks for
+  confirmation, then terminates/reaps the process, removes its partial staging file and
+  requeues the job; the batch becomes Paused. Normal window close performs the same
+  cleanup and saves.
 - Windows converters are assigned to a kill-on-close Job Object. This closes the
   process group if the owning host exits. There is still a short spawn-to-assignment
   window; this first version does not claim atomic process creation/assignment.
@@ -95,6 +98,41 @@ is a compiled application, not yet an installer bundling all external media tool
   their recorded destination paths and use conservative known-file cleanup.
 - Source size/modification time is checked before dispatch. This is a lightweight
   change check, not a content hash or a lock against external modification.
+
+## Chinese, Japanese and Korean names
+
+egui's bundled fonts have no CJK glyphs. At startup the GUI appends Windows fonts from
+`%SystemRoot%\Fonts` as fallbacks after them: Microsoft YaHei UI (`msyh.ttc`) for Han and
+kana, or Yu Gothic UI / MS PGothic when it is missing, then Malgun Gothic (`malgun.ttf`)
+for Hangul. Latin text keeps its look. YaHei covers kana and all common Han characters, so
+a Chinese or Japanese name renders in one font, with Chinese glyph variants for some
+kanji. The two files (about 33 MB) are read once and kept in memory. A missing font is
+skipped and recorded in the `fonts_loaded` log event; those characters then show as boxes.
+No font is bundled.
+
+## Batch controls
+
+The action bar shows only the buttons that apply to the current state. Each has a
+tooltip, also while it is disabled.
+
+| State | Buttons (left to right) |
+| --- | --- |
+| No queue | Restore queue (when a checkpoint exists), **Scan folders** |
+| Ready | ✏ Edit setup, **▶ Start** |
+| Running | ⏹ Force stop, **⏸ Pause** |
+| Finalizing | **⏸ Pause** |
+| Pausing | ⏹ Force stop, disabled **⏸ Pausing… 42%** (the current video's progress; images show no percent) |
+| Paused | 🗁 (Open output folder), ↻ Retry failed (when jobs failed), ✏ Edit setup, **▶ Resume** |
+| Finished | Restore queue, 🗁, ↻ Retry failed (when jobs failed), **Scan folders** |
+
+**Pause** finishes the current file, including the recording-date remux, then pauses;
+nothing is lost. **Force stop** discards the current file now. It first asks in an
+in-app window that names the file and its progress, e.g. *Force stop ORGE_女巫 (4).mp4
+at 42%?*, with **Force stop** and **Keep converting**. Escape or a click outside keeps
+converting. During the remux the window says the encode is kept and only the date
+restore runs again. If the file finishes before the answer, nothing is stopped and a
+notice says so. The icons come from egui's bundled emoji/icon fonts, so no extra
+system font is needed.
 
 ## Completion sound
 
@@ -139,7 +177,7 @@ encode into a second staging file with the tag (`-map 0 -map -0:d? -c copy -meta
 creation_time=…`, plus `-movflags +faststart` when the preset has `Optimize: true`), the
 engine checks the result and replaces the staged encode with it, all before Finalizing. A source without a tag is published as encoded. A failed remux
 fails the job but keeps the encode, and **Retry failed** runs only the remux; the
-persisted job step makes this survive Stop & requeue, pause and restart. A scan that
+persisted job step makes this survive Force stop, pause and restart. A scan that
 contains videos checks that ffprobe and ffmpeg run. Their paths are under **Advanced**.
 
 **Keep original modified time** (Output organization, off by default) gives each
@@ -151,7 +189,7 @@ retry semantics and the divergence from legacy are in
 ## Current scope and remaining migration
 
 Working slice: image/video conversion, preview, natural ordering, legacy parent/child
-Re-organize and per-parent Rename, queue status, graceful pause/resume, stop/requeue,
+Re-organize and per-parent Rename, queue status, graceful pause/resume, Force stop,
 retry failed jobs and restore checkpoint. Convert-Off/copy-only behavior is still
 a later milestone; this version always converts supported media files.
 

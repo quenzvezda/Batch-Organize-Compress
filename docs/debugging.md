@@ -82,12 +82,18 @@ carries `error`, the last 2000 characters of ffmpeg's output as `stderr_tail`, a
 `encode_kept`. A retry, resume or restart that reuses the kept encode logs
 `metadata_retry_remux_only` and no `job_started`, because HandBrake does not run again.
 `metadata_encode_missing` (WARN, with `reason`) means the kept encode was unusable and
-the job encodes again. `partial_removed_requeued` names the removed `partial` file and
+the job encodes again. A confirmed **Force stop** in the GUI is the `stop_requeue`
+command; `partial_removed_requeued` names the removed `partial` file and
 the job `step`. Filter with `-Event 'metadata_*' -Json`.
 
 With **Keep original modified time** on, `output_published` has
 `keep_modified_time: true`. `modified_time_failed` (WARN) means that output was still
 published, with its conversion time instead of the source's.
+
+Fonts: each launch writes one `fonts_loaded` record with the Windows font `folder`, the
+fallback faces `loaded` (name, file, face index, bytes) and `read_ms`. It is WARN when a
+font was `skipped` (file and error) or no font folder was found. Chinese, Japanese or
+Korean names drawn as boxes point to a skipped font here.
 
 ## Filter instead of dumping entire files
 

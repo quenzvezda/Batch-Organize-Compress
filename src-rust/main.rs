@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod fonts;
 mod ui;
 
 use batch_mover::runtime;
@@ -27,8 +28,8 @@ fn main() -> eframe::Result {
             ..Default::default()
         },
         Box::new(move |cc| {
-            ui::configure(&cc.egui_ctx);
-            Ok(Box::new(ui::App::new(locations)))
+            let fonts = ui::configure(&cc.egui_ctx);
+            Ok(Box::new(ui::App::new(locations, fonts)))
         }),
     )
 }

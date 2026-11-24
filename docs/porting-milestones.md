@@ -22,7 +22,9 @@ Features deliberately not ported:
 
 - `_update_preset_default` rewrote the preset JSON to mark presets default. Rust passes
   `--preset <PresetName>` to HandBrakeCLI, so the preset file stays untouched.
-- "Force Stop" maps to the existing **Stop & requeue**.
+- Legacy "⚡ Force Stop" is **⏹ Force stop** again, with a confirmation naming the file
+  like legacy had. It is the engine's existing Stop & requeue (`Command::StopAndRequeue`,
+  logged as `stop_requeue`); only the label changed.
 
 Known issues to fix separately (not part of a milestone):
 
@@ -104,10 +106,10 @@ hours of encoding, not after. HandBrakeCLI and Python are still not checked at s
    stores whole seconds, so RFC 3339 values are compared to the second; any other value
    only has to be present. It then replaces the staged encode with a same-folder rename
    (an atomic replace on NTFS). Only then is the job Staged; publication is unchanged.
-6. The remux belongs to the current file: **Pause after file** waits for it.
+6. The remux belongs to the current file: **Pause** waits for it.
 
 The job step (`Job.step`: `Convert` or `Metadata`) is persisted in the checkpoint, so
-it survives pause, Stop & requeue and an app restart. Older sessions load as `Convert`.
+it survives pause, Force stop and an app restart. Older sessions load as `Convert`.
 
 ### Failure and retry
 
@@ -117,11 +119,11 @@ it survives pause, Stop & requeue and an app restart. Older sessions load as `Co
 | **Retry failed** or resume of a `Metadata` job | The kept encode is checked (exists, not empty, ffprobe reads it). If it is usable, only the remux runs; HandBrake is not started. |
 | Kept encode missing, empty or unreadable at that point | Logged with the reason, then a full re-encode that reads the source tag again. |
 | ffprobe itself cannot run at that point | The encode is not judged: the job fails again and the encode stays. |
-| **Stop & requeue** during the remux | ffmpeg is reaped, the partial `.remux.mp4` removed and the encode kept. The job is Pending with the `Metadata` step, so Resume runs only the remux. Closing the app does the same. |
+| **Force stop** during the remux | ffmpeg is reaped, the partial `.remux.mp4` removed and the encode kept. The job is Pending with the `Metadata` step, so Resume runs only the remux. Closing the app does the same. |
 | Crash or restart during the remux | The checkpoint says Running/`Metadata`; on load it becomes Pending/`Metadata` and only the remux runs. A crash between HandBrake exiting and that checkpoint re-encodes. |
 | **Edit setup** | The workspace is discarded, so every job goes back to `Convert`. |
 
-Stop & requeue during the encode itself behaves as before: the partial encode is
+Force stop during the encode itself behaves as before: the partial encode is
 removed and the job encodes again.
 
 ### Keep original modified time
@@ -153,7 +155,7 @@ remuxed in staging before publish, Pause waiting for the remux, no tag (no remux
 failure), format versus stream fallback, ffprobe failure before encoding, remux failure
 with the encode kept, retry running only the remux (HandBrake is never started), a
 missing kept encode falling back to a full encode, a broken ffprobe at retry keeping
-the encode, Stop & requeue during the remux, the step surviving a checkpoint round
+the encode, Stop & requeue (Force stop) during the remux, the step surviving a checkpoint round
 trip, the scan-time tool check, the modified time option on and off, and a failure to
 set it, and `-movflags +faststart` present only for a web-optimized preset. Opt-in tests
 run the real tools on an ffmpeg-generated clip: with a tag, without a tag, and with a
@@ -206,7 +208,7 @@ Windows force-closes other apps, so unsaved work in them can be lost.
 
 Intentional divergence from legacy: `src/main.py` called shutdown after its `finally`
 block, so it also fired after a fatal error or a force stop. Rust never shuts down
-after Stop & requeue, an engine error (including a failed finalization or cleanup),
+after Force stop, an engine error (including a failed finalization or cleanup),
 a pause, or closing the app.
 
 ### Countdown, cancel and restart

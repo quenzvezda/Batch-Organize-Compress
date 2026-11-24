@@ -22,7 +22,8 @@ const GREEN: Color32 = Color32::from_rgb(105, 211, 169);
 const AMBER: Color32 = Color32::from_rgb(244, 192, 104);
 const RED: Color32 = Color32::from_rgb(248, 135, 143);
 
-pub fn configure(ctx: &egui::Context) {
+/// Applies the theme and installs the CJK fallback fonts. The font report is for the log.
+pub fn configure(ctx: &egui::Context) -> crate::fonts::Report {
     let mut style = (*ctx.style()).clone();
     style.visuals = egui::Visuals::dark();
     style.visuals.panel_fill = PANEL;
@@ -56,6 +57,7 @@ pub fn configure(ctx: &egui::Context) {
         .text_styles
         .insert(egui::TextStyle::Heading, egui::FontId::proportional(25.0));
     ctx.set_style(style);
+    crate::fonts::install(ctx)
 }
 
 pub fn icon() -> egui::IconData {
@@ -136,12 +138,21 @@ pub struct App {
     selected: Option<uuid::Uuid>,
     /// Latest encode progress, valid only while that job is still running.
     progress: Option<(uuid::Uuid, VideoProgress)>,
+    /// The running job Force stop was clicked for, while its confirmation is open.
+    force_stop: Option<uuid::Uuid>,
 }
 
 impl App {
-    pub fn new(locations: Locations) -> Self {
+    pub fn new(locations: Locations, fonts: crate::fonts::Report) -> Self {
+        let engine = Engine::spawn(locations.checkpoint.clone());
+        // Not through send(): this is no user action, so no spinner and no cleared notice.
+        let _ = engine.commands.send(Command::Log {
+            level: fonts.level(),
+            event: "fonts_loaded",
+            data: fonts.data(),
+        });
         Self {
-            engine: Engine::spawn(locations.checkpoint.clone()),
+            engine,
             checkpoint: locations.checkpoint,
             batch: None,
             input: locations.root.join("input").display().to_string(),
@@ -167,6 +178,7 @@ impl App {
             filter: Filter::All,
             selected: None,
             progress: None,
+            force_stop: None,
         }
     }
     fn send(&mut self, command: Command) {
@@ -212,6 +224,20 @@ impl App {
         self.progress
             .filter(|(id, _)| *id == job.id && job.state == JobState::Running)
             .map(|(_, progress)| progress)
+    }
+    /// The job the engine is converting now, if any.
+    fn running_job(&self) -> Option<&Job> {
+        self.batch
+            .as_ref()
+            .and_then(|s| s.jobs.iter().find(|j| j.state == JobState::Running))
+    }
+    /// Encoded fraction of a running video. `None` for images and during the date remux,
+    /// whose last encode progress would read as a stuck 100%.
+    fn file_progress(&self, job: &Job) -> Option<f32> {
+        (job.step == Step::Convert)
+            .then(|| self.live_progress(job))
+            .flatten()
+            .map(|p| p.fraction())
     }
     fn receive(&mut self, ctx: &egui::Context) {
         while let Ok(event) = self.engine.events.try_recv() {
@@ -432,6 +458,26 @@ impl App {
                 // A solid bar that reserves its own space makes it obvious the
                 // setup column scrolls; floating bars stay hidden until hovered.
                 ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
+                if !enabled {
+                    // Pinned below the scroll area, which gets only the height left over. At
+                    // the end of the scrolled content it appeared below the visible part when
+                    // the setup was scrolled down before the queue locked it.
+                    egui::TopBottomPanel::bottom("setup_locked_note")
+                        .frame(egui::Frame::new().inner_margin(egui::Margin {
+                            top: 10,
+                            ..Default::default()
+                        }))
+                        .show_separator_line(false)
+                        .show_inside(ui, |ui| {
+                            ui.label(
+                                RichText::new(
+                                    "Pause and choose Edit setup to change these settings. Shutdown can be changed at any time.",
+                                )
+                                .size(12.0)
+                                .color(MUTED),
+                            );
+                        });
+                }
                 egui::ScrollArea::vertical()
                     .id_salt("setup_scroll")
                     .auto_shrink([false, false])
@@ -616,15 +662,6 @@ impl App {
                                 },
                             );
                         });
-                        if !enabled {
-                            ui.label(
-                                RichText::new(
-                                    "Pause and choose Edit setup to change these settings. Shutdown can be changed at any time.",
-                                )
-                                .size(12.0)
-                                .color(MUTED),
-                            );
-                        }
                         // Keep the last card clear of the panel edge when scrolled to the end.
                         ui.add_space(16.0);
                     });
@@ -705,24 +742,63 @@ impl App {
         answer == rfd::MessageDialogResult::Yes
     }
     fn actions(&mut self, ctx: &egui::Context) {
-        egui::TopBottomPanel::bottom("actions").frame(egui::Frame::new().fill(PANEL).inner_margin(egui::Margin::symmetric(24,16)))
+        egui::TopBottomPanel::bottom("actions")
+            .frame(
+                egui::Frame::new()
+                    .fill(PANEL)
+                    .inner_margin(egui::Margin::symmetric(24, 16)),
+            )
             .show(ctx, |ui| {
-                if let Some((message,error)) = &self.notice {
-                    egui::Frame::new().fill(if *error { Color32::from_rgb(62,33,43) } else { CARD }).corner_radius(6).inner_margin(10)
-                        .show(ui, |ui| { ui.set_width(ui.available_width()); ui.label(RichText::new(message).color(if *error { RED } else { TEXT })); });
+                if let Some((message, error)) = &self.notice {
+                    egui::Frame::new()
+                        .fill(if *error {
+                            Color32::from_rgb(62, 33, 43)
+                        } else {
+                            CARD
+                        })
+                        .corner_radius(6)
+                        .inner_margin(10)
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.label(RichText::new(message).color(if *error { RED } else { TEXT }));
+                        });
                     ui.add_space(4.0);
                 }
                 let state = self.batch.as_ref().map(|s| s.state);
                 let failed = self.batch.as_ref().map_or(0, Session::failed);
-                let (title,hint) = match state {
-                    Some(BatchState::Finalizing) => ("Finalizing output", "Publishing converted files and cleaning temporary data."),
-                    Some(BatchState::Running) => ("Batch in progress", "Pause finishes the current file before holding the queue."),
-                    Some(BatchState::Pausing) => ("Finishing the current file", "The next file will wait until you resume."),
-                    Some(BatchState::Paused) => ("Your queue is paused", "Resume from the next pending file, or edit the setup."),
-                    Some(BatchState::Ready) => ("Review your queue", "Check the destinations, then start your batch."),
-                    Some(BatchState::Finished) => ("Batch finished", "Review the results below. Failed jobs can be retried."),
-                    _ if self.folders_ready() => ("Ready to scan", "Scan the source to preview the batch before converting."),
-                    _ => ("Ready when you are", "Choose your folders, then scan to preview the batch."),
+                let (title, hint) = match state {
+                    Some(BatchState::Finalizing) => (
+                        "Finalizing output",
+                        "Publishing converted files and cleaning temporary data.",
+                    ),
+                    Some(BatchState::Running) => (
+                        "Batch in progress",
+                        "Pause finishes the current file first; Force stop discards it.",
+                    ),
+                    Some(BatchState::Pausing) => (
+                        "Finishing the current file",
+                        "The queue pauses when this file is done. Force stop discards it instead.",
+                    ),
+                    Some(BatchState::Paused) => (
+                        "Your queue is paused",
+                        "Resume from the next pending file, or edit the setup.",
+                    ),
+                    Some(BatchState::Ready) => (
+                        "Review your queue",
+                        "Check the destinations, then start your batch.",
+                    ),
+                    Some(BatchState::Finished) => (
+                        "Batch finished",
+                        "Review the results below. Failed jobs can be retried.",
+                    ),
+                    _ if self.folders_ready() => (
+                        "Ready to scan",
+                        "Scan the source to preview the batch before converting.",
+                    ),
+                    _ => (
+                        "Ready when you are",
+                        "Choose your folders, then scan to preview the batch.",
+                    ),
                 };
                 let status = match state {
                     Some(state) => batch_label(state).1,
@@ -732,44 +808,159 @@ impl App {
                 ui.horizontal(|ui| {
                     ui.vertical(|ui| {
                         // Not ui.horizontal: that reserves a full button height for one text line.
-                        ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), 18.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                            let (dot, _) = ui.allocate_exact_size(Vec2::splat(10.0), egui::Sense::hover());
-                            ui.painter().circle_filled(dot.center(), 4.5, status);
-                            ui.strong(title);
-                        });
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(ui.available_width(), 18.0),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                let (dot, _) =
+                                    ui.allocate_exact_size(Vec2::splat(10.0), egui::Sense::hover());
+                                ui.painter().circle_filled(dot.center(), 4.5, status);
+                                ui.strong(title);
+                            },
+                        );
                         ui.label(RichText::new(hint).size(12.0).color(MUTED));
                     });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let (label,command,enabled) = if self.can_edit() { ("Scan folders",Command::Plan(self.config()),true) }
-                            else { match state {
-                                Some(BatchState::Ready) => ("Start batch",Command::Resume,true),
-                                Some(BatchState::Paused) => ("Resume batch",Command::Resume,true),
-                                Some(BatchState::Running | BatchState::Finalizing) => ("Pause after file",Command::Pause,true),
-                                _ => (if self.pending { "Please wait…" } else { "Pausing…" },Command::Pause,false),
-                            }};
-                        if ui.add_enabled(enabled && !self.pending, primary(label)).clicked() { self.send(command); }
-                        if matches!(state,Some(BatchState::Running | BatchState::Pausing))
-                            && ui.add_enabled(!self.pending,egui::Button::new(RichText::new("Stop & requeue").color(AMBER))).on_hover_text("Stop the active converter. Its partial file is removed and that job restarts on resume.").clicked() {
-                            self.send(Command::StopAndRequeue);
+                        let action = Primary::of(state, self.can_edit());
+                        let label = action
+                            .label(self.running_job().and_then(|job| self.file_progress(job)));
+                        let clicked = tip(
+                            ui.add_enabled(action.enabled() && !self.pending, primary(&label)),
+                            action.tooltip(),
+                        )
+                        .clicked();
+                        if clicked {
+                            match action {
+                                Primary::Scan => self.send(Command::Plan(self.config())),
+                                Primary::Start | Primary::Resume => self.send(Command::Resume),
+                                Primary::Pause => self.send(Command::Pause),
+                                Primary::Pausing | Primary::Wait => {}
+                            }
                         }
-                        if matches!(state,Some(BatchState::Ready | BatchState::Paused))
-                            && ui.add_enabled(!self.pending,egui::Button::new("Edit setup")).clicked() { self.send(Command::CloseQueue); }
-                        if failed > 0 && matches!(state,Some(BatchState::Finished | BatchState::Paused))
-                            && ui.add_enabled(!self.pending,egui::Button::new("Retry failed")).clicked() { self.send(Command::RetryFailed); }
+                        if matches!(state, Some(BatchState::Running | BatchState::Pausing))
+                            && tip(
+                                ui.add_enabled(
+                                    !self.pending && self.force_stop.is_none(),
+                                    egui::Button::new(RichText::new("⏹ Force stop").color(AMBER)),
+                                ),
+                                FORCE_STOP_TIP,
+                            )
+                            .clicked()
+                            && let Some(job) = self.running_job()
+                        {
+                            self.force_stop = Some(job.id);
+                        }
+                        if matches!(state, Some(BatchState::Ready | BatchState::Paused))
+                            && tip(
+                                ui.add_enabled(!self.pending, egui::Button::new("✏ Edit setup")),
+                                EDIT_SETUP_TIP,
+                            )
+                            .clicked()
+                        {
+                            self.send(Command::CloseQueue);
+                        }
+                        if failed > 0
+                            && matches!(state, Some(BatchState::Finished | BatchState::Paused))
+                            && tip(
+                                ui.add_enabled(!self.pending, egui::Button::new("↻ Retry failed")),
+                                RETRY_FAILED_TIP,
+                            )
+                            .clicked()
+                        {
+                            self.send(Command::RetryFailed);
+                        }
                         // The setup column is locked while a queue exists, so offer the output
                         // folder here once there is something to look at.
                         if matches!(state, Some(BatchState::Finished | BatchState::Paused))
-                            && let Some(output) = self.batch.as_ref().map(|s| s.config.output.clone())
-                            && ui.add_enabled(output.is_dir(), egui::Button::new("Open output")).clicked()
+                            && let Some(output) =
+                                self.batch.as_ref().map(|s| s.config.output.clone())
+                            && ui
+                                .add_enabled(
+                                    output.is_dir(),
+                                    egui::Button::new(RichText::new("🗁").size(17.0))
+                                        .min_size(Vec2::new(42.0, 34.0)),
+                                )
+                                .on_hover_text("Open output folder")
+                                .on_disabled_hover_text("The output folder does not exist.")
+                                .clicked()
                             && let Err(error) = open_folder(&output)
                         {
-                            self.notice = Some((format!("Cannot open {}: {error}", output.display()), true));
+                            self.notice =
+                                Some((format!("Cannot open {}: {error}", output.display()), true));
                         }
-                        if self.can_edit() && self.checkpoint.is_file() && ui.button("Restore queue").clicked() { self.restore(); }
-                        if self.pending { ui.spinner(); }
+                        if self.can_edit()
+                            && self.checkpoint.is_file()
+                            && ui.button("Restore queue").clicked()
+                        {
+                            self.restore();
+                        }
+                        if self.pending {
+                            ui.spinner();
+                        }
                     });
                 });
             });
+    }
+    /// Force stop discards work, so it asks first, naming the file. The window is in-app,
+    /// so conversion and repaints continue while it is open.
+    fn force_stop_prompt(&mut self, ctx: &egui::Context) {
+        let Some(asked) = self.force_stop else {
+            return;
+        };
+        let running = self.running_job();
+        let running_id = running.map(|job| job.id);
+        let question = running.map(|job| {
+            force_stop_question(&filename(&job.input), job.step, self.file_progress(job))
+        });
+        let mut choice = None;
+        if let Some((question, detail)) = &question {
+            let modal = egui::Modal::new(egui::Id::new("force_stop_confirm"))
+                .frame(card().inner_margin(20))
+                .show(ctx, |ui| {
+                    ui.set_width(440.0);
+                    ui.label(RichText::new(question).size(16.0).strong());
+                    ui.label(RichText::new(*detail).size(13.0).color(MUTED));
+                    ui.add_space(10.0);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.add(primary("Keep converting")).clicked() {
+                            choice = Some(false);
+                        }
+                        let stop =
+                            egui::Button::new(RichText::new("⏹ Force stop").strong().color(AMBER))
+                                .min_size(Vec2::new(0.0, 42.0));
+                        if ui.add(stop).clicked() {
+                            choice = Some(true);
+                        }
+                    });
+                });
+            // Escape or a click outside the window keeps converting.
+            if choice.is_none() && modal.should_close() {
+                choice = Some(false);
+            }
+        }
+        match force_stop_outcome(asked, running_id, choice) {
+            Prompt::Open => {}
+            Prompt::Keep => self.force_stop = None,
+            Prompt::Stop => {
+                self.force_stop = None;
+                self.send(Command::StopAndRequeue);
+            }
+            Prompt::Gone => {
+                self.force_stop = None;
+                let name = self
+                    .batch
+                    .as_ref()
+                    .and_then(|s| s.jobs.iter().find(|j| j.id == asked))
+                    .map(|job| filename(&job.input))
+                    .unwrap_or_default();
+                self.notice = Some((
+                    format!(
+                        "{name} finished before Force stop was confirmed. Nothing was stopped."
+                    ),
+                    false,
+                ));
+            }
+        }
     }
     fn workspace(&mut self, ctx: &egui::Context) {
         egui::CentralPanel::default()
@@ -810,10 +1001,7 @@ impl App {
                             .filter(|j| j.state == JobState::Staged)
                             .count()
                     });
-                    let running = self
-                        .batch
-                        .as_ref()
-                        .and_then(|s| s.jobs.iter().find(|j| j.state == JobState::Running));
+                    let running = self.running_job();
                     let live = running.and_then(|job| self.live_progress(job));
                     // Count the running video's encoded fraction so long encodes move the bar.
                     let partial = live.map_or(0.0, |p| p.fraction());
@@ -1067,7 +1255,7 @@ impl App {
                                     Some((_, p)) => {
                                         let response = badge(
                                             ui,
-                                            &format!("{label} {:.0}%", p.fraction() * 100.0),
+                                            &format!("{label} {}", percent(p.fraction())),
                                             color,
                                         );
                                         response.on_hover_text(progress_text(&p));
@@ -1138,6 +1326,7 @@ impl eframe::App for App {
         self.actions(ctx);
         self.settings(ctx);
         self.workspace(ctx);
+        self.force_stop_prompt(ctx);
     }
 }
 
@@ -1224,7 +1413,7 @@ fn badge(ui: &mut egui::Ui, label: &str, color: Color32) -> egui::Response {
 }
 /// `45% · 120 fps · ETA 1m 23s`, plus the pass when the preset encodes in several.
 fn progress_text(p: &VideoProgress) -> String {
-    let mut parts = vec![format!("{:.0}%", p.fraction() * 100.0)];
+    let mut parts = vec![percent(p.fraction())];
     if p.tasks > 1 {
         parts.push(format!("pass {} of {}", p.task, p.tasks));
     }
@@ -1249,6 +1438,124 @@ fn duration_text(seconds: u64) -> String {
         (h, m, _) => format!("{h}h {m:02}m"),
     }
 }
+const FORCE_STOP_TIP: &str =
+    "Stop now. The current file is discarded and restarts from the beginning when you resume.";
+const EDIT_SETUP_TIP: &str =
+    "Change folders or settings. Files converted so far in this queue are discarded.";
+const RETRY_FAILED_TIP: &str = "Queue the failed files again. Resume to convert them.";
+
+/// The same tooltip whether or not the widget is enabled.
+fn tip(response: egui::Response, text: &str) -> egui::Response {
+    response.on_hover_text(text).on_disabled_hover_text(text)
+}
+
+/// The main button at the right end of the action bar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Primary {
+    Scan,
+    Start,
+    Resume,
+    Pause,
+    /// Disabled: a pause was requested and the current file is still finishing.
+    Pausing,
+    /// Disabled: a command is in flight with no batch action to offer yet.
+    Wait,
+}
+impl Primary {
+    fn of(state: Option<BatchState>, can_edit: bool) -> Self {
+        if can_edit {
+            return Self::Scan;
+        }
+        match state {
+            Some(BatchState::Ready) => Self::Start,
+            Some(BatchState::Paused) => Self::Resume,
+            Some(BatchState::Running | BatchState::Finalizing) => Self::Pause,
+            Some(BatchState::Pausing) => Self::Pausing,
+            // Finished, Stopped or no batch with a command in flight.
+            _ => Self::Wait,
+        }
+    }
+    fn enabled(self) -> bool {
+        !matches!(self, Self::Pausing | Self::Wait)
+    }
+    /// `progress` is the current file's encoded fraction; only Pausing shows it.
+    fn label(self, progress: Option<f32>) -> String {
+        match (self, progress) {
+            (Self::Scan, _) => "Scan folders".into(),
+            (Self::Start, _) => "▶ Start".into(),
+            (Self::Resume, _) => "▶ Resume".into(),
+            (Self::Pause, _) => "⏸ Pause".into(),
+            (Self::Pausing, Some(p)) => format!("⏸ Pausing… {}", percent(p)),
+            (Self::Pausing, None) => "⏸ Pausing…".into(),
+            (Self::Wait, _) => "Please wait…".into(),
+        }
+    }
+    fn tooltip(self) -> &'static str {
+        match self {
+            Self::Scan => "Preview the batch from the source folder. Nothing is converted yet.",
+            Self::Start => "Start converting the queue.",
+            Self::Resume => "Continue with the next pending file.",
+            Self::Pause => "Pause after the current file finishes. Nothing is lost.",
+            Self::Pausing => {
+                "Waiting for the current file to finish, then the queue pauses. Force stop discards it instead."
+            }
+            Self::Wait => "Waiting for the current action to finish.",
+        }
+    }
+}
+
+/// Whole percent, the same everywhere a file's progress is shown.
+fn percent(fraction: f32) -> String {
+    format!("{:.0}%", fraction.clamp(0.0, 1.0) * 100.0)
+}
+
+/// The Force stop confirmation for one file: the question and what stopping costs.
+fn force_stop_question(name: &str, step: Step, progress: Option<f32>) -> (String, &'static str) {
+    match (step, progress) {
+        // Stopping the remux keeps the finished encode; only the remux runs again.
+        (Step::Metadata, _) => (
+            format!("Force stop {name} while its recording date is restored?"),
+            "The encoded video is kept. Only the date restore runs again when you resume.",
+        ),
+        (Step::Convert, Some(p)) => (
+            format!("Force stop {name} at {}?", percent(p)),
+            "Its progress is discarded and it restarts from the beginning when you resume.",
+        ),
+        (Step::Convert, None) => (
+            format!("Force stop {name}?"),
+            "It is discarded and restarts from the beginning when you resume.",
+        ),
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Prompt {
+    /// Still waiting for an answer.
+    Open,
+    /// Keep converting: close without stopping.
+    Keep,
+    /// Confirmed while the file is still running: send Stop & requeue.
+    Stop,
+    /// The file finished or the batch stopped first. Nothing is stopped, even when
+    /// confirmed in the same frame, because it would hit a file the user did not name.
+    Gone,
+}
+/// `choice` is this frame's answer: `Some(true)` for Force stop, `Some(false)` to keep.
+fn force_stop_outcome(
+    asked: uuid::Uuid,
+    running: Option<uuid::Uuid>,
+    choice: Option<bool>,
+) -> Prompt {
+    if running != Some(asked) {
+        return Prompt::Gone;
+    }
+    match choice {
+        None => Prompt::Open,
+        Some(false) => Prompt::Keep,
+        Some(true) => Prompt::Stop,
+    }
+}
+
 fn primary(label: &str) -> egui::Button<'_> {
     egui::Button::new(
         RichText::new(label)
@@ -1415,5 +1722,117 @@ fn job_label(job: &Job) -> (&'static str, Color32) {
         (JobState::Staged, _) => ("Converted", BLUE),
         (JobState::Completed, _) => ("Completed", GREEN),
         (JobState::Failed(_), _) => ("Failed", RED),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn primary_button_per_state() {
+        let cases = [
+            (None, true, Primary::Scan, "Scan folders", true),
+            (
+                Some(BatchState::Finished),
+                true,
+                Primary::Scan,
+                "Scan folders",
+                true,
+            ),
+            (
+                Some(BatchState::Ready),
+                false,
+                Primary::Start,
+                "▶ Start",
+                true,
+            ),
+            (
+                Some(BatchState::Paused),
+                false,
+                Primary::Resume,
+                "▶ Resume",
+                true,
+            ),
+            (
+                Some(BatchState::Running),
+                false,
+                Primary::Pause,
+                "⏸ Pause",
+                true,
+            ),
+            (
+                Some(BatchState::Finalizing),
+                false,
+                Primary::Pause,
+                "⏸ Pause",
+                true,
+            ),
+            (
+                Some(BatchState::Pausing),
+                false,
+                Primary::Pausing,
+                "⏸ Pausing…",
+                false,
+            ),
+            // can_edit is false for these only while a command is in flight.
+            (
+                Some(BatchState::Finished),
+                false,
+                Primary::Wait,
+                "Please wait…",
+                false,
+            ),
+            (None, false, Primary::Wait, "Please wait…", false),
+        ];
+        for (state, can_edit, action, label, enabled) in cases {
+            assert_eq!(Primary::of(state, can_edit), action, "{state:?}");
+            assert_eq!(action.label(None), label);
+            assert_eq!(action.enabled(), enabled);
+            assert!(!action.tooltip().is_empty());
+        }
+    }
+
+    #[test]
+    fn only_pausing_shows_the_current_file_progress() {
+        // Rounded like the queue's "Converting 42%" badge, so both show the same number.
+        assert_eq!(Primary::Pausing.label(Some(0.416)), "⏸ Pausing… 42%");
+        assert_eq!(Primary::Pause.label(Some(0.42)), "⏸ Pause");
+    }
+
+    #[test]
+    fn force_stop_question_names_the_file_and_what_is_lost() {
+        let (question, detail) =
+            force_stop_question("ORGE_女巫 (4).mp4", Step::Convert, Some(0.42));
+        assert_eq!(question, "Force stop ORGE_女巫 (4).mp4 at 42%?");
+        assert!(detail.contains("restarts from the beginning"));
+        let (question, _) = force_stop_question("photo.jpg", Step::Convert, None);
+        assert_eq!(question, "Force stop photo.jpg?");
+        // A stopped remux keeps the encode, so the text must not claim a full restart.
+        let (_, detail) = force_stop_question("clip.mp4", Step::Metadata, Some(1.0));
+        assert!(detail.contains("encoded video is kept"));
+        assert!(!detail.contains("beginning"));
+    }
+
+    #[test]
+    fn force_stop_is_sent_only_after_confirming_while_the_named_file_still_runs() {
+        let asked = uuid::Uuid::new_v4();
+        let other = uuid::Uuid::new_v4();
+        assert_eq!(force_stop_outcome(asked, Some(asked), None), Prompt::Open);
+        assert_eq!(
+            force_stop_outcome(asked, Some(asked), Some(false)),
+            Prompt::Keep
+        );
+        assert_eq!(
+            force_stop_outcome(asked, Some(asked), Some(true)),
+            Prompt::Stop
+        );
+        // The file finished (paused, or the next file started) before the answer.
+        assert_eq!(force_stop_outcome(asked, None, Some(true)), Prompt::Gone);
+        assert_eq!(
+            force_stop_outcome(asked, Some(other), Some(true)),
+            Prompt::Gone
+        );
+        assert_eq!(force_stop_outcome(asked, Some(other), None), Prompt::Gone);
     }
 }
