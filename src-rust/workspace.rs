@@ -102,6 +102,7 @@ mod tests {
             reorganize: false,
             rename: false,
             sound: SoundSettings::silent(),
+            shutdown: ShutdownSettings::default(),
         })
         .unwrap();
         create(&s).unwrap();

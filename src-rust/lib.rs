@@ -3,6 +3,7 @@ pub mod engine;
 pub mod model;
 pub mod paths;
 pub mod planner;
+pub mod power;
 pub mod runtime;
 pub mod session;
 pub mod sound;

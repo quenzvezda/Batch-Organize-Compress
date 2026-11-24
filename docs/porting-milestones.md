@@ -14,7 +14,7 @@ can each land as their own commit with tests.
 | 1 | Open source/destination folders | Small | Done (`5e19835`) |
 | 2 | Live video progress and ETA | Small–medium | Done (`d378e5d`) |
 | 3 | Restore video `creation_time` metadata | Medium | Not started |
-| 4 | Shut down when the batch finishes | Medium | Not started |
+| 4 | Shut down when the batch finishes | Medium | Done |
 | 5 | Convert Off (copy-only) | Large | Not started |
 | 6 | Auto-extract archives and password vault | Largest | Not started |
 
@@ -63,23 +63,75 @@ because the Pillow worker keeps EXIF.
 - Tests: an ffmpeg-generated clip with a known `creation_time` survives an end-to-end
   run (opt-in, like the HandBrake test). Add a unit test for the "no tag" path.
 
-## 4. Shut down when the batch finishes
+## 4. Shut down when the batch finishes — done
 
-Legacy: **Shutdown When Finish** plus a delay in minutes ran `shutdown /s /t <delay>`
-after processing and showed **Cancel Shutdown** (`shutdown -a`). Both values were
-saved in the pause session.
+### Setting
 
-- Add `shutdown: { enabled, delay_minutes }` to `Config`, with a serde default of off,
-  so it is stored with the session and survives pause/resume and app restart.
-- Trigger only from the engine's `batch_finished` transition of a running batch, once,
-  guarded like `completion_notified`. Never trigger on restoring an already finished
-  session, on Stop, on an engine error, or on app close. Decide and document whether
-  a batch with failed jobs still shuts down. Recommended: yes, but log it.
-- Run `shutdown /s /t <seconds>` and record a diagnostics event. Show a persistent
-  banner with a countdown and **Cancel shutdown** (`shutdown /a`). Report a failed
-  abort as an error; do not assume it worked.
-- Tests: inject the shutdown command behind a trait so engine tests assert "exactly
-  once on finish, never on restore". Never run the real command in tests.
+`Config.shutdown` (`enabled`, `delay_minutes`; default off, 1 minute) is stored with
+the session, so it survives pause/resume and restart. Sessions without the field load
+with shutdown off. The delay is 1 to 1440 whole minutes (24 hours). The GUI input,
+scan validation and `Command::SetShutdown` enforce that range. A restored session
+holding a value outside it, for example 0 from an earlier build, is not refused:
+`Command::Start` clamps the delay into range, records `shutdown_setting_clamped`
+(WARN) and shows a notice.
+
+Unlike the other setup fields, **Shut down when finished** stays editable while a
+queue exists (running, pausing, paused or finished). Each edit sends
+`Command::SetShutdown`. The engine stores the setting in the session, checkpoints it
+and records `shutdown_setting_changed`. The change applies to the next finish only.
+Once a shutdown is scheduled, the section is locked and says so: editing never
+reschedules, and **Cancel shutdown** is the way out.
+
+### Trigger
+
+The engine schedules shutdown only when a running batch moves from Finalizing to
+Finished. It shares the `completion_notified` claim with the completion sound: the
+claim is checkpointed first, so scheduling is at most once per batch cycle. A restored
+finished checkpoint is already claimed. **Retry failed** starts a new cycle. Production
+runs `%SystemRoot%\System32\shutdown.exe /s /t <seconds>` through the `power::Power`
+trait, which also supplies the clock and the boot time. Tests inject a fake and never
+run the real command.
+
+A finished batch with failed jobs still shuts down. The `shutdown_scheduled` event
+records the completed and failed counts, at WARN level when any job failed.
+`/t` above 0 implies `/f`. The setting, the banner and the close prompt warn that
+Windows force-closes other apps, so unsaved work in them can be lost.
+
+Intentional divergence from legacy: `src/main.py` called shutdown after its `finally`
+block, so it also fired after a fatal error or a force stop. Rust never shuts down
+after Stop & requeue, an engine error (including a failed finalization or cleanup),
+a pause, or closing the app.
+
+### Countdown, cancel and restart
+
+After scheduling, the engine writes `pending-shutdown.json` beside the checkpoint
+(normally `%LOCALAPPDATA%\BatchMover`) with `batch_id`, `scheduled_at` and `deadline`
+as system times. It is written atomically like the checkpoint and is independent of
+the batch checkpoint and workspace, so a new scan, cleanup or finished session does
+not remove it. The GUI shows a banner with the local deadline, a countdown and
+**Cancel shutdown** (`shutdown /a`).
+
+| Cancel result | Banner and record | Event |
+| --- | --- | --- |
+| Exit code 0 | Removed; notice "Shutdown cancelled." | `shutdown_cancelled` |
+| Exit code 1116 (`ERROR_NO_SHUTDOWN_IN_PROGRESS`) | Removed; informational notice that nothing was pending | `shutdown_not_pending` |
+| Any other exit code or spawn error | Both kept; error shown, cancel can be retried | `shutdown_cancel_failed` |
+
+On startup the engine reads the record. A deadline in the future restores the banner,
+worded "Shutdown scheduled by Batch Mover for HH:MM, in …". Windows has no simple
+documented query for a pending shutdown, and `shutdown /a` may have been run outside
+the app, so the restored banner does not claim certainty. The record is removed when
+the deadline has passed (at startup, or while the app keeps running past it), when
+the system booted after `scheduled_at`, or when it is unreadable. Boot time is
+`now − GetTickCount64()`. A full `shutdown /s` (without `/hybrid`) resets that counter.
+Closing the window while a countdown is pending asks for confirmation. The prompt
+says that Windows still shuts down and that the countdown appears again on the next
+start.
+
+The 1116 mapping comes from the documented Win32 error code. It is covered by a fake
+in tests, not observed on a real machine, because running `shutdown /a` has side
+effects. Changing the system clock while a record exists can make the deadline and
+boot checks wrong.
 
 ## 5. Convert Off (copy-only)
 

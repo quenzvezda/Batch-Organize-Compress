@@ -14,6 +14,7 @@ pub fn fingerprint(path: &Path) -> Result<(u64, u128)> {
 
 pub fn plan(mut config: Config) -> Result<Session> {
     config.sound.validate()?;
+    config.shutdown.validate()?;
     ensure!((1..=100).contains(&config.quality), "Quality must be 1–100");
     ensure!(
         config.resolution.iter().all(|v| *v > 0),
@@ -184,6 +185,7 @@ mod tests {
             reorganize: false,
             rename: false,
             sound: SoundSettings::silent(),
+            shutdown: ShutdownSettings::default(),
         }
     }
     #[test]

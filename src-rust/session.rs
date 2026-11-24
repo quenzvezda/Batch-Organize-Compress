@@ -20,6 +20,7 @@ pub fn save(session: &Session, path: &Path) -> Result<()> {
 pub fn load(path: &Path) -> Result<Session> {
     let mut session: Session = serde_json::from_reader(File::open(path)?)?;
     session.config.sound.validate()?;
+    // Shutdown settings are not validated here: Command::Start clamps and reports them.
     if session.state == BatchState::Finished {
         session.completion_notified = true;
     }

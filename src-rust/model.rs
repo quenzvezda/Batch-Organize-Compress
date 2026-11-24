@@ -16,6 +16,9 @@ pub struct Config {
     pub rename: bool,
     #[serde(default)]
     pub sound: SoundSettings,
+    /// Absent from sessions written before shutdown support; those load with it off.
+    #[serde(default)]
+    pub shutdown: ShutdownSettings,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -44,6 +47,47 @@ impl SoundSettings {
             "Sound repeat count must be between 1 and 10"
         );
         Ok(())
+    }
+}
+
+/// Shut Windows down once the batch finishes. Off unless the user opts in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShutdownSettings {
+    pub enabled: bool,
+    pub delay_minutes: u32,
+}
+impl Default for ShutdownSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            delay_minutes: 1,
+        }
+    }
+}
+impl ShutdownSettings {
+    /// At least a minute, so there is always time to cancel.
+    pub const MIN_DELAY_MINUTES: u32 = 1;
+    pub const MAX_DELAY_MINUTES: u32 = 24 * 60;
+    pub fn validate(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            (Self::MIN_DELAY_MINUTES..=Self::MAX_DELAY_MINUTES).contains(&self.delay_minutes),
+            "Shutdown delay must be between {} and {} minutes",
+            Self::MIN_DELAY_MINUTES,
+            Self::MAX_DELAY_MINUTES
+        );
+        Ok(())
+    }
+    /// The delay moved into the allowed range, for sessions written with other limits.
+    pub fn clamped(self) -> Self {
+        Self {
+            delay_minutes: self
+                .delay_minutes
+                .clamp(Self::MIN_DELAY_MINUTES, Self::MAX_DELAY_MINUTES),
+            ..self
+        }
+    }
+    pub fn delay_seconds(&self) -> u32 {
+        self.clamped().delay_minutes * 60
     }
 }
 
@@ -130,5 +174,35 @@ impl Session {
             .iter()
             .filter(|j| matches!(j.state, JobState::Failed(_)))
             .count()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn configs_without_shutdown_load_with_it_off() {
+        let config: Config = serde_json::from_value(serde_json::json!({
+            "input":"C:/in","output":"C:/out","python":"python","handbrake":"HandBrakeCLI",
+            "preset":"","quality":85,"resolution":[2000,2000],"flatten":false,"rename":false}))
+        .unwrap();
+        assert_eq!(config.shutdown, ShutdownSettings::default());
+        assert!(!config.shutdown.enabled);
+    }
+    #[test]
+    fn shutdown_delay_is_one_minute_to_one_day() {
+        let at = |delay_minutes| ShutdownSettings {
+            enabled: true,
+            delay_minutes,
+        };
+        assert!(at(0).validate().is_err());
+        assert!(at(1).validate().is_ok());
+        assert_eq!(at(1).delay_seconds(), 60);
+        assert!(at(1440).validate().is_ok());
+        assert_eq!(at(1440).delay_seconds(), 86_400);
+        assert!(at(1441).validate().is_err());
+        assert_eq!(at(0).clamped(), at(1));
+        assert_eq!(at(100_000).clamped(), at(1440));
+        assert_eq!(at(30).clamped(), at(30));
     }
 }

@@ -1,13 +1,14 @@
 use batch_mover::{
     engine::{Command, Engine, Event},
     model::*,
+    power::PendingShutdown,
     runtime::Locations,
     session,
 };
 use eframe::egui::{self, Color32, RichText, Vec2};
 use std::{
     path::{Path, PathBuf},
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 
 const BG: Color32 = Color32::from_rgb(14, 19, 28);
@@ -78,6 +79,26 @@ pub fn icon() -> egui::IconData {
     }
 }
 
+/// Windows `/t` above 0 implies `/f`, so this warning is shown wherever shutdown is offered.
+const FORCE_CLOSE_WARNING: &str = "Windows force-closes other open apps when the delay ends, so unsaved work in them can be lost.";
+
+/// A shutdown the engine scheduled or restored. Stays visible until cancelled or dismissed.
+struct ShutdownBanner {
+    pending: PendingShutdown,
+    /// Read back from the shutdown record at startup; it may have been cancelled elsewhere.
+    restored: bool,
+    /// The last cancel attempt failed, so the shutdown may still happen.
+    cancel_error: Option<String>,
+}
+impl ShutdownBanner {
+    fn remaining(&self) -> Duration {
+        self.pending
+            .deadline
+            .duration_since(SystemTime::now())
+            .unwrap_or_default()
+    }
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Filter {
     All,
@@ -103,6 +124,8 @@ pub struct App {
     flatten: bool,
     rename: bool,
     sound: SoundSettings,
+    shutdown: ShutdownSettings,
+    pending_shutdown: Option<ShutdownBanner>,
     notice: Option<(String, bool)>,
     pending: bool,
     closing: bool,
@@ -130,6 +153,8 @@ impl App {
             flatten: false,
             rename: false,
             sound: SoundSettings::default(),
+            shutdown: ShutdownSettings::default(),
+            pending_shutdown: None,
             notice: None,
             pending: false,
             closing: false,
@@ -159,6 +184,7 @@ impl App {
             reorganize: self.flatten,
             rename: self.rename,
             sound: self.sound,
+            shutdown: self.shutdown,
         }
     }
     fn can_edit(&self) -> bool {
@@ -186,9 +212,39 @@ impl App {
                 self.progress = Some((job, progress));
                 continue;
             }
+            // Sent when a batch finishes or at startup, not as a command response, so it
+            // keeps `pending` too.
+            if let Event::ShutdownScheduled { pending, restored } = event {
+                self.pending_shutdown = Some(ShutdownBanner {
+                    pending,
+                    restored,
+                    cancel_error: None,
+                });
+                continue;
+            }
             self.pending = false;
             match event {
-                Event::Progress { .. } => unreachable!("handled above"),
+                Event::Progress { .. } | Event::ShutdownScheduled { .. } => {
+                    unreachable!("handled above")
+                }
+                Event::ShutdownCancelled => {
+                    self.pending_shutdown = None;
+                    self.notice = Some(("Shutdown cancelled.".into(), false));
+                }
+                Event::ShutdownNotPending => {
+                    self.pending_shutdown = None;
+                    self.notice = Some((
+                        "No shutdown was pending. It may have been cancelled outside Batch Mover."
+                            .into(),
+                        false,
+                    ));
+                }
+                Event::ShutdownCancelFailed(error) => {
+                    if let Some(pending) = &mut self.pending_shutdown {
+                        pending.cancel_error = Some(error.clone());
+                    }
+                    self.notice = Some((format!("Shutdown was not cancelled: {error}"), true));
+                }
                 Event::ConfirmationRequired {
                     request_id,
                     title,
@@ -221,6 +277,7 @@ impl App {
                         self.flatten = batch.config.reorganize;
                         self.rename = batch.config.rename;
                         self.sound = batch.config.sound;
+                        self.shutdown = batch.config.shutdown;
                         self.selected = None;
                         self.filter = Filter::All;
                     }
@@ -280,6 +337,76 @@ impl App {
                     });
                 });
             });
+    }
+    fn shutdown_banner(&mut self, ctx: &egui::Context) {
+        let Some(pending) = &self.pending_shutdown else {
+            return;
+        };
+        let remaining = pending.remaining();
+        let failed = self.batch.as_ref().map_or(0, Session::failed);
+        let at = clock_time(pending.pending.deadline);
+        let (title, hint) = if let Some(error) = &pending.cancel_error {
+            (
+                "Shutdown may still happen".to_owned(),
+                format!("Cancelling failed: {error}. Try again, or run shutdown /a."),
+            )
+        } else if remaining.is_zero() {
+            (
+                "Shutdown time reached".to_owned(),
+                "If Windows is still running, the shutdown was cancelled or blocked elsewhere."
+                    .to_owned(),
+            )
+        } else {
+            let seconds = remaining.as_secs() + u64::from(remaining.subsec_nanos() > 0);
+            let left = duration_text(seconds);
+            if pending.restored {
+                // Windows cannot be asked whether it is still pending, so do not claim it.
+                (
+                    format!("Shutdown scheduled by Batch Mover for {at}, in {left}"),
+                    format!(
+                        "Shown again after a restart; it may have been cancelled outside Batch Mover. {FORCE_CLOSE_WARNING}"
+                    ),
+                )
+            } else {
+                let mut hint = FORCE_CLOSE_WARNING.to_owned();
+                if failed > 0 {
+                    hint = format!("{failed} file(s) failed. {hint}");
+                }
+                (format!("Windows shuts down at {at}, in {left}"), hint)
+            }
+        };
+        let can_dismiss = pending.cancel_error.is_some() || remaining.is_zero();
+        let mut dismiss = false;
+        egui::TopBottomPanel::top("shutdown_banner")
+            .frame(
+                egui::Frame::new()
+                    .fill(Color32::from_rgb(66, 50, 24))
+                    .inner_margin(egui::Margin::symmetric(24, 10)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new(title).strong().color(AMBER));
+                        ui.label(RichText::new(hint).size(12.0).color(TEXT));
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        // Not gated on `pending`: cancelling must stay possible at all times.
+                        if ui
+                            .button(RichText::new("Cancel shutdown").strong())
+                            .on_hover_text("Run shutdown /a to abort the scheduled shutdown.")
+                            .clicked()
+                        {
+                            self.send(Command::CancelShutdown);
+                        }
+                        if can_dismiss && ui.button("Dismiss").clicked() {
+                            dismiss = true;
+                        }
+                    });
+                });
+            });
+        if dismiss {
+            self.pending_shutdown = None;
+        }
     }
     fn settings(&mut self, ctx: &egui::Context) {
         let enabled = self.can_edit();
@@ -433,6 +560,9 @@ impl App {
                                         }
                                     });
                                 });
+                        });
+                        self.shutdown_section(ui);
+                        ui.add_enabled_ui(enabled, |ui| {
                             egui::CollapsingHeader::new("Advanced · conversion tools").show(
                                 ui,
                                 |ui| {
@@ -454,7 +584,7 @@ impl App {
                         if !enabled {
                             ui.label(
                                 RichText::new(
-                                    "Pause and choose Edit setup to change these settings.",
+                                    "Pause and choose Edit setup to change these settings. Shutdown can be changed at any time.",
                                 )
                                 .size(12.0)
                                 .color(MUTED),
@@ -464,6 +594,80 @@ impl App {
                         ui.add_space(16.0);
                     });
             });
+    }
+    /// Unlike the rest of the setup, editable while a queue exists: the engine stores the
+    /// change for the upcoming finish. Locked once a shutdown is pending.
+    fn shutdown_section(&mut self, ui: &mut egui::Ui) {
+        let scheduled = self.pending_shutdown.is_some();
+        let editable = !scheduled && (self.can_edit() || self.batch.is_some());
+        let queued = !self.can_edit() && self.batch.is_some();
+        let state = match (scheduled, self.shutdown.enabled) {
+            (true, _) => "Scheduled".to_owned(),
+            (false, true) => format!("On · {} min", self.shutdown.delay_minutes),
+            (false, false) => "Off".to_owned(),
+        };
+        egui::CollapsingHeader::new(format!("Shut down when finished · {state}"))
+            .id_salt("shutdown_when_finished")
+            .show(ui, |ui| {
+                let mut changed = false;
+                ui.add_enabled_ui(editable, |ui| {
+                    changed |= check(ui, &mut self.shutdown.enabled, "Shut down Windows when batch finishes")
+                        .on_hover_text(format!("Runs once when the batch finishes, also if some files failed. Never after Stop, an error, or closing the app. {FORCE_CLOSE_WARNING}"))
+                        .changed();
+                    ui.horizontal(|ui| {
+                        ui.label("Delay");
+                        let delay = ui
+                            .add(
+                                egui::DragValue::new(&mut self.shutdown.delay_minutes)
+                                    .range(
+                                        ShutdownSettings::MIN_DELAY_MINUTES
+                                            ..=ShutdownSettings::MAX_DELAY_MINUTES,
+                                    )
+                                    .speed(0.2)
+                                    .suffix(" min"),
+                            )
+                            .on_hover_text("1 to 1440 whole minutes before Windows shuts down. You can cancel during this time.");
+                        // Send once per edit, not on every frame of a drag.
+                        changed |= delay.drag_stopped() || (delay.changed() && !delay.dragged());
+                    });
+                });
+                let note = if scheduled {
+                    "A shutdown is already scheduled. Changes here do not reschedule it; use Cancel shutdown in the banner to stop it."
+                } else {
+                    FORCE_CLOSE_WARNING
+                };
+                ui.label(RichText::new(note).size(12.0).color(AMBER));
+                if queued && !scheduled {
+                    ui.label(
+                        RichText::new("Changes apply when the current batch finishes.")
+                            .size(12.0)
+                            .color(MUTED),
+                    );
+                }
+                // Without a batch the setting travels with the next scan instead.
+                if changed && self.batch.is_some() {
+                    self.send(Command::SetShutdown(self.shutdown));
+                }
+            });
+    }
+    /// Closing does not cancel a scheduled shutdown, so say so before the window goes.
+    fn confirm_close(&self) -> bool {
+        let Some(banner) = &self.pending_shutdown else {
+            return true;
+        };
+        if banner.remaining().is_zero() {
+            return true;
+        }
+        let answer = rfd::MessageDialog::new()
+            .set_title("Shutdown is still scheduled")
+            .set_description(format!(
+                "Windows will still shut down at {} after Batch Mover closes.\n\nIf you start Batch Mover again before then, it shows the countdown and Cancel shutdown again.\n\nClose Batch Mover?",
+                clock_time(banner.pending.deadline)
+            ))
+            .set_level(rfd::MessageLevel::Warning)
+            .set_buttons(rfd::MessageButtons::YesNo)
+            .show();
+        answer == rfd::MessageDialogResult::Yes
     }
     fn actions(&mut self, ctx: &egui::Context) {
         egui::TopBottomPanel::bottom("actions").frame(egui::Frame::new().fill(PANEL).inner_margin(egui::Margin::symmetric(24,16)))
@@ -878,10 +1082,13 @@ impl eframe::App for App {
         self.receive(ctx);
         if ctx.input(|i| i.viewport().close_requested()) && !self.closing {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            self.send(Command::Shutdown);
+            if self.confirm_close() {
+                self.send(Command::Shutdown);
+            }
         }
         ctx.request_repaint_after(Duration::from_millis(100));
         self.header(ctx);
+        self.shutdown_banner(ctx);
         self.actions(ctx);
         self.settings(ctx);
         self.workspace(ctx);
@@ -982,6 +1189,12 @@ fn progress_text(p: &VideoProgress) -> String {
         parts.push(format!("ETA {}", duration_text(eta)));
     }
     parts.join(" · ")
+}
+/// Local wall-clock time, e.g. `21:05`.
+fn clock_time(time: SystemTime) -> String {
+    chrono::DateTime::<chrono::Local>::from(time)
+        .format("%H:%M")
+        .to_string()
 }
 fn duration_text(seconds: u64) -> String {
     match (seconds / 3600, seconds / 60 % 60, seconds % 60) {

@@ -56,6 +56,20 @@ and `sound_finished` / `sound_failed` / `sound_cancelled`. A busy queue produces
 `sound_not_queued`. Filter with `-Event 'sound_*' -Json`; playback records carry
 the batch ID and their own request ID. A manual Test sound request has no batch ID.
 
+Shutdown emits `shutdown_scheduled` (WARN when the batch had failed jobs; data has
+`seconds`, `deadline`, `completed`, `failed` and `record_saved`) or `shutdown_disabled`
+after `batch_finished`. A failed schedule is `shutdown_failed`. **Cancel shutdown**
+emits `shutdown_cancelled`, `shutdown_not_pending` (exit code 1116) or
+`shutdown_cancel_failed`. Setting changes are `shutdown_setting_changed`,
+`shutdown_setting_rejected` and `shutdown_setting_clamped`. At startup the
+`pending-shutdown.json` record beside the checkpoint produces `shutdown_restored`, or
+`shutdown_record_stale` / `shutdown_record_invalid` followed by
+`shutdown_record_cleared` with a `reason` (`deadline_passed`, `rebooted`,
+`unreadable`, or the cancel outcome). `shutdown_record_failed` means the record could
+not be written or removed; `boot_time_unavailable` means the reboot check was skipped.
+Filter with `-Event 'shutdown_*' -Json`. The record holds only the batch ID and two
+timestamps; it can be inspected directly when a countdown seems wrong.
+
 ## Filter instead of dumping entire files
 
 ```powershell

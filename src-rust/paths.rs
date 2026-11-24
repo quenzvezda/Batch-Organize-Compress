@@ -228,6 +228,7 @@ mod tests {
             reorganize: false,
             rename: false,
             sound: crate::model::SoundSettings::silent(),
+            shutdown: crate::model::ShutdownSettings::default(),
         }
     }
     #[test]

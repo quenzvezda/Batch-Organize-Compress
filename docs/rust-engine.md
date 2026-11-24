@@ -117,6 +117,19 @@ building an unbounded audio backlog. Non-Windows playback is not implemented.
 Automated tests use an injected audio backend without making audible sound; use
 Test sound to verify the local output device and volume.
 
+## Shutdown when finished
+
+**Shut down when finished** in the setup sidebar runs `shutdown /s /t <seconds>` once
+after a running batch finishes, including a batch with failed jobs. The delay is
+1–1440 minutes. It never runs after Stop, an engine error, a pause, closing the app or
+restoring a finished checkpoint. The setting stays editable while a queue exists and
+applies to the upcoming finish. A banner shows the countdown and **Cancel shutdown**
+(`shutdown /a`). The pending shutdown is kept in `pending-shutdown.json` beside the
+checkpoint, so the countdown returns after an app restart. Windows force-closes other
+apps when the delay ends. The behavior, the restart rules and the divergence from
+legacy are described in
+[porting-milestones.md](porting-milestones.md#4-shut-down-when-the-batch-finishes--done).
+
 ## Current scope and remaining migration
 
 Working slice: image/video conversion, preview, natural ordering, legacy parent/child
@@ -127,7 +140,7 @@ a later milestone; this version always converts supported media files.
 Native HandBrake `p`/`r` control via Windows console/ConPTY remains a separate
 integration milestone; the GUI deliberately offers only finish-current-file pause.
 See `handbrake-native-pause-research.md`. Mid-encode progress, FFmpeg creation-time
-metadata restoration, archive extraction/password vault, shutdown options,
+metadata restoration, archive extraction/password vault,
 and complete legacy-flow parity are not implemented in this first slice.
 
 ## Checks

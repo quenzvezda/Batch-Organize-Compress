@@ -1,5 +1,11 @@
 use crate::{
-    diagnostics::Log, model::*, paths, planner, session, sound, worker::Conversion, workspace,
+    diagnostics::Log,
+    model::*,
+    paths, planner,
+    power::{self, Abort, PendingShutdown, Power},
+    session, sound,
+    worker::Conversion,
+    workspace,
 };
 use anyhow::{Context, Result, ensure};
 use serde_json::json;
@@ -8,7 +14,7 @@ use std::{
     path::PathBuf,
     sync::mpsc::{self, Receiver, Sender},
     thread,
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 
 pub enum Command {
@@ -24,6 +30,12 @@ pub enum Command {
     StopAndRequeue,
     RetryFailed,
     CloseQueue,
+    /// Change the loaded batch's shutdown setting. Allowed in every state; it only affects
+    /// a finish that has not happened yet and never reschedules a pending shutdown.
+    SetShutdown(ShutdownSettings),
+    /// Abort the system shutdown scheduled after the batch finished.
+    CancelShutdown,
+    /// Stop the engine thread (application close). Never shuts down the computer.
     Shutdown,
 }
 impl Command {
@@ -38,6 +50,8 @@ impl Command {
             Self::StopAndRequeue => "stop_requeue",
             Self::RetryFailed => "retry_failed",
             Self::CloseQueue => "close_queue",
+            Self::SetShutdown(_) => "set_shutdown",
+            Self::CancelShutdown => "cancel_shutdown",
             Self::Shutdown => "shutdown",
         }
     }
@@ -57,6 +71,17 @@ pub enum Event {
         job: uuid::Uuid,
         progress: VideoProgress,
     },
+    /// A shutdown Batch Mover scheduled: once per finished batch cycle, or restored from the
+    /// shutdown record at startup. A restored one may have been cancelled outside the app.
+    ShutdownScheduled {
+        pending: PendingShutdown,
+        restored: bool,
+    },
+    ShutdownCancelled,
+    /// `shutdown /a` reported that nothing was pending (exit code 1116).
+    ShutdownNotPending,
+    /// The abort was not confirmed, so the shutdown may still happen.
+    ShutdownCancelFailed(String),
     Error(String),
     Closed,
 }
@@ -69,6 +94,10 @@ pub struct Engine {
 
 impl Engine {
     pub fn spawn(checkpoint: PathBuf) -> Self {
+        Self::with_power(checkpoint, Box::new(crate::power::System))
+    }
+    /// Spawn with an injected shutdown backend; tests pass a recorder instead of the real command.
+    pub fn with_power(checkpoint: PathBuf, power: Box<dyn Power>) -> Self {
         let (commands, receive) = mpsc::channel();
         let (send, events) = mpsc::channel();
         let thread = thread::spawn(move || {
@@ -83,6 +112,8 @@ impl Engine {
                 pending_plan: None,
                 audio: None,
                 audio_reports: None,
+                power,
+                shutdown: None,
             }
             .run()
         });
@@ -115,6 +146,13 @@ struct Actor {
     pending_plan: Option<(uuid::Uuid, Config, paths::Review)>,
     audio: Option<sound::Player>,
     audio_reports: Option<Receiver<sound::Report>>,
+    power: Box<dyn Power>,
+    /// Shutdown scheduled by this app and not yet cancelled or past its deadline.
+    shutdown: Option<PendingShutdown>,
+}
+
+fn utc(time: SystemTime) -> String {
+    chrono::DateTime::<chrono::Utc>::from(time).to_rfc3339()
 }
 
 impl Actor {
@@ -153,9 +191,195 @@ impl Actor {
         }
         s.completion_notified = true;
         let settings = s.config.sound;
+        let shutdown = s.config.shutdown;
+        let (completed, failed) = (s.completed(), s.failed());
         let id = s.id;
-        self.save()?; // At most once: commit the claim before scheduling playback.
-        self.queue_sound(settings, Some(id))
+        // At most once: commit the claim before scheduling playback or shutdown, so a
+        // crash in between loses the action instead of replaying it after restart.
+        self.save()?;
+        let sound = self.queue_sound(settings, Some(id));
+        self.schedule_shutdown(id, shutdown, completed, failed)?;
+        sound
+    }
+    /// App-level state beside the checkpoint, so a new scan or cleanup never removes it.
+    fn shutdown_record(&self) -> PathBuf {
+        self.checkpoint.with_file_name("pending-shutdown.json")
+    }
+    fn clear_shutdown_record(&mut self, reason: &str) -> Result<()> {
+        self.shutdown = None;
+        match power::clear_pending(&self.shutdown_record()) {
+            Ok(()) => self.record(
+                "INFO",
+                "shutdown_record_cleared",
+                None,
+                json!({"reason":reason,"path":self.shutdown_record()}),
+            ),
+            Err(error) => {
+                let message = format!("{error:#}");
+                let _ = self.send.send(Event::Error(format!(
+                    "The shutdown record could not be removed, so a stale countdown may appear after a restart: {message}"
+                )));
+                self.record(
+                    "ERROR",
+                    "shutdown_record_failed",
+                    None,
+                    json!({"reason":reason,"error":message,"path":self.shutdown_record()}),
+                )
+            }
+        }
+    }
+    /// Show the countdown of a shutdown scheduled before the app was restarted. Windows
+    /// offers no simple query for a pending shutdown, so the record is the only evidence.
+    fn restore_shutdown(&mut self) -> Result<()> {
+        let pending = match power::load_pending(&self.shutdown_record()) {
+            Ok(Some(pending)) => pending,
+            Ok(None) => return Ok(()),
+            Err(error) => {
+                self.record(
+                    "WARN",
+                    "shutdown_record_invalid",
+                    None,
+                    json!({"error":format!("{error:#}")}),
+                )?;
+                return self.clear_shutdown_record("unreadable");
+            }
+        };
+        let now = self.power.now();
+        let boot = self.power.boot_time();
+        if let Err(error) = &boot {
+            self.record(
+                "WARN",
+                "boot_time_unavailable",
+                None,
+                json!({"error":format!("{error:#}")}),
+            )?;
+        }
+        let data = json!({"batch_id":pending.batch_id,"scheduled_at":utc(pending.scheduled_at),
+            "deadline":utc(pending.deadline),"now":utc(now),"boot_time":boot.as_ref().ok().map(|b|utc(*b))});
+        // A boot after scheduling means the shutdown happened or the machine restarted.
+        let stale = if pending.deadline <= now {
+            Some("deadline_passed")
+        } else if boot.is_ok_and(|b| b > pending.scheduled_at) {
+            Some("rebooted")
+        } else {
+            None
+        };
+        if let Some(reason) = stale {
+            self.record("INFO", "shutdown_record_stale", None, data)?;
+            return self.clear_shutdown_record(reason);
+        }
+        self.shutdown = Some(pending);
+        let _ = self.send.send(Event::ShutdownScheduled {
+            pending,
+            restored: true,
+        });
+        self.record("INFO", "shutdown_restored", None, data)
+    }
+    fn cancel_shutdown(&mut self) -> Result<()> {
+        match self.power.abort() {
+            Ok(outcome) => {
+                let (event, name) = match outcome {
+                    Abort::Cancelled => (Event::ShutdownCancelled, "shutdown_cancelled"),
+                    Abort::NothingPending => (Event::ShutdownNotPending, "shutdown_not_pending"),
+                };
+                let _ = self.send.send(event);
+                self.record("INFO", name, None, json!({}))?;
+                self.clear_shutdown_record(name)
+            }
+            Err(error) => {
+                // Never assume the abort worked: the shutdown may still be pending, so the
+                // record and the banner stay.
+                let message = format!("{error:#}");
+                let _ = self.send.send(Event::ShutdownCancelFailed(message.clone()));
+                self.record(
+                    "ERROR",
+                    "shutdown_cancel_failed",
+                    None,
+                    json!({"error":message}),
+                )
+            }
+        }
+    }
+    fn set_shutdown(&mut self, settings: ShutdownSettings) -> Result<()> {
+        if let Err(error) = settings.validate() {
+            // Reported instead of failing the command: a command error pauses a running batch.
+            let message = format!("{error:#}");
+            let _ = self.send.send(Event::Error(message.clone()));
+            return self.record(
+                "WARN",
+                "shutdown_setting_rejected",
+                None,
+                json!({"setting":settings,"error":message}),
+            );
+        }
+        let Some(s) = &mut self.session else {
+            return Ok(()); // Without a batch the setting travels with the next scan.
+        };
+        let previous = s.config.shutdown;
+        s.config.shutdown = settings;
+        let data = json!({"previous":previous,"setting":settings,"state":s.state,
+            "already_finished":s.completion_notified});
+        self.save()?;
+        self.record("INFO", "shutdown_setting_changed", None, data)
+    }
+    /// Only reached through the claimed completion of a running batch. A batch with failed
+    /// jobs still shuts down; the failure count is recorded with the event.
+    fn schedule_shutdown(
+        &mut self,
+        batch: uuid::Uuid,
+        settings: ShutdownSettings,
+        completed: usize,
+        failed: usize,
+    ) -> Result<()> {
+        if !settings.enabled {
+            return self.record("INFO", "shutdown_disabled", None, json!({}));
+        }
+        let seconds = settings.delay_seconds();
+        let mut data = json!({"delay_minutes":settings.delay_minutes,"seconds":seconds,"completed":completed,"failed":failed});
+        match settings
+            .validate()
+            .and_then(|_| self.power.schedule(seconds))
+        {
+            // Tell the GUI before logging, so a log failure cannot hide a pending shutdown.
+            Ok(()) => {
+                let pending = PendingShutdown::new(batch, self.power.now(), seconds);
+                self.shutdown = Some(pending);
+                let _ = self.send.send(Event::ShutdownScheduled {
+                    pending,
+                    restored: false,
+                });
+                let saved = power::save_pending(&self.shutdown_record(), &pending);
+                data["deadline"] = json!(utc(pending.deadline));
+                data["record_saved"] = json!(saved.is_ok());
+                self.record(
+                    if failed > 0 { "WARN" } else { "INFO" },
+                    "shutdown_scheduled",
+                    None,
+                    data,
+                )?;
+                if let Err(error) = saved {
+                    let message = format!("{error:#}");
+                    let _ = self.send.send(Event::Error(format!(
+                        "Shutdown is scheduled, but its countdown will not be shown again after a restart: {message}"
+                    )));
+                    self.record(
+                        "ERROR",
+                        "shutdown_record_failed",
+                        None,
+                        json!({"reason":"save","error":message,"path":self.shutdown_record()}),
+                    )?;
+                }
+                Ok(())
+            }
+            Err(error) => {
+                let message = format!("{error:#}");
+                let _ = self.send.send(Event::Error(format!(
+                    "Shutdown could not be scheduled: {message}"
+                )));
+                data["error"] = json!(message);
+                self.record("ERROR", "shutdown_failed", None, data)
+            }
+        }
     }
     fn poll_audio(&self) -> Result<()> {
         while let Some(report) = self.audio_reports.as_ref().and_then(|r| r.try_recv().ok()) {
@@ -321,7 +545,7 @@ impl Actor {
                 self.record("INFO", "engine_stopped", None, json!({}))?;
                 return Ok(true);
             }
-            Command::Start(s) => {
+            Command::Start(mut s) => {
                 ensure!(
                     self.active.is_none()
                         && self.session.as_ref().is_none_or(|s| matches!(
@@ -330,7 +554,23 @@ impl Actor {
                         )),
                     "A batch is already loaded"
                 );
+                // Older sessions may hold a delay outside today's range: clamp, don't refuse.
+                let original = s.config.shutdown;
+                s.config.shutdown = original.clamped();
+                let clamped = s.config.shutdown;
                 self.session = Some(s);
+                if clamped != original {
+                    self.record(
+                        "WARN",
+                        "shutdown_setting_clamped",
+                        None,
+                        json!({"from":original,"to":clamped}),
+                    )?;
+                    let _ = self.send.send(Event::Notice(format!(
+                        "The restored shutdown delay of {} min was outside 1–1440 min and is now {} min.",
+                        original.delay_minutes, clamped.delay_minutes
+                    )));
+                }
                 self.save()?;
             }
             Command::Pause => {
@@ -360,6 +600,8 @@ impl Actor {
                 self.save()?;
             }
             Command::StopAndRequeue => self.stop()?,
+            Command::SetShutdown(settings) => self.set_shutdown(settings)?,
+            Command::CancelShutdown => self.cancel_shutdown()?,
             Command::RetryFailed => {
                 if let Some(s) = &mut self.session {
                     ensure!(
@@ -404,6 +646,13 @@ impl Actor {
         Ok(false)
     }
     fn tick(&mut self) -> Result<()> {
+        // Still running past the deadline: the shutdown was cancelled or blocked elsewhere.
+        if self
+            .shutdown
+            .is_some_and(|p| p.deadline <= self.power.now())
+        {
+            self.clear_shutdown_record("deadline_passed")?;
+        }
         if self.active.is_none() {
             self.progress = None;
         }
@@ -621,6 +870,11 @@ impl Actor {
             let _ = reports.send(report);
         }));
         self.audio_reports = Some(receive_reports);
+        if let Err(error) = self.restore_shutdown() {
+            let _ = self.send.send(Event::Error(format!(
+                "Cannot restore the scheduled shutdown: {error:#}"
+            )));
+        }
         loop {
             let result = match self.receive.recv_timeout(Duration::from_millis(50)) {
                 Ok(command) => self.command(command),
@@ -755,10 +1009,76 @@ fn publish_output(job: &Job, root: &std::path::Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{Arc, Mutex};
+    /// What the fake `shutdown /a` reports.
+    #[derive(Clone, Copy)]
+    enum AbortFixture {
+        Cancelled,
+        NothingPending,
+        Fails,
+    }
+    /// Records shutdown requests instead of running `shutdown.exe`, with a settable clock.
+    #[derive(Clone)]
+    struct FakePower {
+        calls: Arc<Mutex<Vec<String>>>,
+        fail_schedule: bool,
+        abort: AbortFixture,
+        now: Arc<Mutex<SystemTime>>,
+        boot: SystemTime,
+    }
+    impl Default for FakePower {
+        fn default() -> Self {
+            Self {
+                calls: Arc::default(),
+                fail_schedule: false,
+                abort: AbortFixture::Cancelled,
+                now: Arc::new(Mutex::new(at(1_000_000))),
+                boot: at(500_000),
+            }
+        }
+    }
+    impl FakePower {
+        fn calls(&self) -> Vec<String> {
+            self.calls.lock().unwrap().clone()
+        }
+        fn advance(&self, seconds: u64) {
+            *self.now.lock().unwrap() += Duration::from_secs(seconds);
+        }
+    }
+    impl Power for FakePower {
+        fn schedule(&mut self, seconds: u32) -> Result<()> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("schedule {seconds}"));
+            ensure!(!self.fail_schedule, "fixture schedule failure");
+            Ok(())
+        }
+        fn abort(&mut self) -> Result<Abort> {
+            self.calls.lock().unwrap().push("abort".into());
+            match self.abort {
+                AbortFixture::Cancelled => Ok(Abort::Cancelled),
+                AbortFixture::NothingPending => Ok(Abort::NothingPending),
+                AbortFixture::Fails => anyhow::bail!("fixture abort failure"),
+            }
+        }
+        fn now(&self) -> SystemTime {
+            *self.now.lock().unwrap()
+        }
+        fn boot_time(&self) -> Result<SystemTime> {
+            Ok(self.boot)
+        }
+    }
+    fn at(seconds: u64) -> SystemTime {
+        SystemTime::UNIX_EPOCH + Duration::from_secs(seconds)
+    }
     fn actor(root: &std::path::Path) -> Actor {
+        actor_with(root, FakePower::default()).0
+    }
+    fn actor_with(root: &std::path::Path, power: FakePower) -> (Actor, Receiver<Event>) {
         let (_, receive) = mpsc::channel();
-        let (send, _) = mpsc::channel();
-        Actor {
+        let (send, events) = mpsc::channel();
+        let actor = Actor {
             checkpoint: root.join("session.json"),
             receive,
             send,
@@ -769,7 +1089,42 @@ mod tests {
             pending_plan: None,
             audio: None,
             audio_reports: None,
+            power: Box::new(power),
+            shutdown: None,
+        };
+        (actor, events)
+    }
+    /// A paused batch whose only job is converted and waiting for finalization.
+    fn staged(root: &std::path::Path, shutdown: ShutdownSettings) -> Session {
+        let mut s = planned(root);
+        workspace::create(&s).unwrap();
+        fs::write(&s.jobs[0].staging, b"converted").unwrap();
+        s.jobs[0].state = JobState::Staged;
+        s.state = BatchState::Paused;
+        s.config.shutdown = shutdown;
+        s
+    }
+    const SHUTDOWN: ShutdownSettings = ShutdownSettings {
+        enabled: true,
+        delay_minutes: 2,
+    };
+    fn run_until_settled(a: &mut Actor) {
+        for _ in 0..4 {
+            a.tick().unwrap();
         }
+    }
+    fn records(root: &std::path::Path, event: &str) -> Vec<serde_json::Value> {
+        fs::read_dir(root.join("logs"))
+            .unwrap()
+            .flat_map(|f| {
+                fs::read_to_string(f.unwrap().path())
+                    .unwrap()
+                    .lines()
+                    .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+                    .collect::<Vec<_>>()
+            })
+            .filter(|r| r["event"] == event)
+            .collect()
     }
     fn planned(root: &std::path::Path) -> Session {
         let input = root.join("in");
@@ -787,6 +1142,7 @@ mod tests {
             reorganize: false,
             rename: false,
             sound: SoundSettings::silent(),
+            shutdown: ShutdownSettings::default(),
         })
         .unwrap()
     }
@@ -1051,5 +1407,335 @@ mod tests {
         assert_eq!(s.jobs[0].state, JobState::Pending);
         assert!(!s.jobs[0].staging.exists());
         assert!(s.jobs[0].input.exists());
+    }
+    fn record_path(root: &std::path::Path) -> PathBuf {
+        root.join("pending-shutdown.json")
+    }
+    fn scheduled(events: &Receiver<Event>) -> Vec<(PendingShutdown, bool)> {
+        events
+            .try_iter()
+            .filter_map(|e| match e {
+                Event::ShutdownScheduled { pending, restored } => Some((pending, restored)),
+                _ => None,
+            })
+            .collect()
+    }
+    /// Finish a staged batch with shutdown on; returns the actor and its event receiver.
+    fn finished_with_shutdown(
+        root: &std::path::Path,
+        power: &FakePower,
+    ) -> (Actor, Receiver<Event>) {
+        let (mut a, events) = actor_with(root, power.clone());
+        a.log = Some(Log::open(&root.join("logs")).unwrap());
+        a.session = Some(staged(root, SHUTDOWN));
+        a.command(Command::Resume).unwrap();
+        run_until_settled(&mut a);
+        assert_eq!(a.session.as_ref().unwrap().state, BatchState::Finished);
+        (a, events)
+    }
+    #[test]
+    fn shutdown_is_scheduled_once_on_finish_and_not_after_restore() {
+        let root = tempfile::tempdir().unwrap();
+        let power = FakePower::default();
+        let (mut a, events) = actor_with(root.path(), power.clone());
+        a.session = Some(staged(root.path(), SHUTDOWN));
+        a.tick().unwrap();
+        assert!(power.calls().is_empty()); // Paused: nothing finishes.
+        a.command(Command::Resume).unwrap();
+        run_until_settled(&mut a);
+        assert_eq!(a.session.as_ref().unwrap().state, BatchState::Finished);
+        assert_eq!(power.calls(), ["schedule 120"]);
+        let id = a.session.as_ref().unwrap().id;
+        let expected = PendingShutdown::new(id, power.now(), 120);
+        assert_eq!(scheduled(&events), [(expected, false)]);
+        assert_eq!(
+            power::load_pending(&record_path(root.path())).unwrap(),
+            Some(expected)
+        );
+        run_until_settled(&mut a);
+        // A restored finished checkpoint passes through finalization again, already claimed.
+        a.session = Some(session::load(&a.checkpoint).unwrap());
+        a.command(Command::Resume).unwrap();
+        run_until_settled(&mut a);
+        assert_eq!(a.session.as_ref().unwrap().state, BatchState::Finished);
+        assert_eq!(power.calls(), ["schedule 120"]);
+    }
+    #[test]
+    fn shutdown_is_never_scheduled_on_stop_error_close_or_when_disabled() {
+        let root = tempfile::tempdir().unwrap();
+        let power = FakePower::default();
+        let (mut a, _events) = actor_with(root.path(), power.clone());
+        let mut s = planned(root.path());
+        s.config.shutdown = SHUTDOWN;
+        prepare_job(&s.jobs[0]).unwrap();
+        s.state = BatchState::Running;
+        s.jobs[0].state = JobState::Running;
+        a.session = Some(s);
+        a.active = Some((0, Conversion::sleeping_fixture()));
+        a.command(Command::StopAndRequeue).unwrap();
+        a.tick().unwrap();
+        assert_eq!(a.session.as_ref().unwrap().state, BatchState::Paused);
+
+        // An engine error during finalization pauses the batch instead of finishing it.
+        let other = tempfile::tempdir().unwrap();
+        let mut s = staged(other.path(), SHUTDOWN);
+        fs::write(&s.jobs[0].output, b"unrelated").unwrap();
+        s.state = BatchState::Finalizing;
+        a.session = Some(s);
+        assert!(a.tick().is_err());
+        assert_eq!(a.session.as_ref().unwrap().state, BatchState::Paused);
+
+        assert!(a.command(Command::Shutdown).unwrap()); // Application close.
+        assert!(power.calls().is_empty());
+        assert!(!record_path(root.path()).exists());
+
+        let disabled = tempfile::tempdir().unwrap();
+        let (mut a, _events) = actor_with(disabled.path(), power.clone());
+        let off = ShutdownSettings {
+            enabled: false,
+            ..SHUTDOWN
+        };
+        a.session = Some(staged(disabled.path(), off));
+        a.command(Command::Resume).unwrap();
+        run_until_settled(&mut a);
+        assert_eq!(a.session.as_ref().unwrap().state, BatchState::Finished);
+        assert!(power.calls().is_empty());
+    }
+    #[test]
+    fn batch_with_failed_jobs_still_shuts_down_and_records_the_failures() {
+        let root = tempfile::tempdir().unwrap();
+        let power = FakePower::default();
+        let (mut a, _events) = actor_with(root.path(), power.clone());
+        a.log = Some(Log::open(&root.path().join("logs")).unwrap());
+        let mut s = planned(root.path());
+        s.config.shutdown = ShutdownSettings {
+            enabled: true,
+            delay_minutes: 1,
+        };
+        a.session = Some(s);
+        a.command(Command::Resume).unwrap();
+        run_until_settled(&mut a); // The fixture converter does not exist, so the job fails.
+        let s = a.session.as_ref().unwrap();
+        assert_eq!((s.state, s.failed()), (BatchState::Finished, 1));
+        assert_eq!(power.calls(), ["schedule 60"]);
+        let scheduled = records(root.path(), "shutdown_scheduled");
+        assert_eq!(scheduled.len(), 1);
+        assert_eq!(scheduled[0]["level"], "WARN");
+        assert_eq!(scheduled[0]["data"]["failed"], 1);
+        assert_eq!(scheduled[0]["data"]["seconds"], 60);
+        // Retry failed starts a new completion cycle, which shuts down again.
+        a.command(Command::RetryFailed).unwrap();
+        a.command(Command::Resume).unwrap();
+        run_until_settled(&mut a);
+        assert_eq!(power.calls(), ["schedule 60", "schedule 60"]);
+    }
+    #[test]
+    fn failed_schedule_is_reported_and_leaves_no_record() {
+        let root = tempfile::tempdir().unwrap();
+        let power = FakePower {
+            fail_schedule: true,
+            ..FakePower::default()
+        };
+        let (_a, events) = finished_with_shutdown(root.path(), &power);
+        // The scheduling failure is reported; the finished batch itself is unaffected.
+        assert!(events.try_iter().any(
+            |e| matches!(&e, Event::Error(m) if m.contains("Shutdown could not be scheduled"))
+        ));
+        assert_eq!(records(root.path(), "shutdown_failed").len(), 1);
+        assert!(records(root.path(), "shutdown_scheduled").is_empty());
+        assert!(!record_path(root.path()).exists());
+    }
+    #[test]
+    fn cancel_removes_the_record_but_a_failed_cancel_keeps_it() {
+        let root = tempfile::tempdir().unwrap();
+        let power = FakePower {
+            abort: AbortFixture::Fails,
+            ..FakePower::default()
+        };
+        let (mut a, events) = finished_with_shutdown(root.path(), &power);
+        assert!(record_path(root.path()).exists());
+        a.command(Command::CancelShutdown).unwrap();
+        assert!(
+            events
+                .try_iter()
+                .any(|e| matches!(e, Event::ShutdownCancelFailed(_)))
+        );
+        assert_eq!(records(root.path(), "shutdown_cancel_failed").len(), 1);
+        assert!(record_path(root.path()).exists());
+        assert!(a.shutdown.is_some());
+
+        a.power = Box::new(FakePower::default());
+        a.command(Command::CancelShutdown).unwrap();
+        assert!(
+            events
+                .try_iter()
+                .any(|e| matches!(e, Event::ShutdownCancelled))
+        );
+        assert_eq!(records(root.path(), "shutdown_cancelled").len(), 1);
+        assert!(!record_path(root.path()).exists());
+        assert!(a.shutdown.is_none());
+    }
+    #[test]
+    fn exit_code_1116_on_cancel_means_nothing_was_pending() {
+        let root = tempfile::tempdir().unwrap();
+        let power = FakePower {
+            abort: AbortFixture::NothingPending,
+            ..FakePower::default()
+        };
+        let (mut a, events) = finished_with_shutdown(root.path(), &power);
+        let _ = events.try_iter().count();
+        a.command(Command::CancelShutdown).unwrap();
+        let received: Vec<_> = events.try_iter().collect();
+        assert!(
+            received
+                .iter()
+                .any(|e| matches!(e, Event::ShutdownNotPending))
+        );
+        assert!(!received.iter().any(|e| matches!(e, Event::Error(_))));
+        assert_eq!(records(root.path(), "shutdown_not_pending").len(), 1);
+        assert!(!record_path(root.path()).exists());
+    }
+    #[test]
+    fn restart_restores_a_future_shutdown_and_clears_stale_records() {
+        let power = FakePower::default();
+        let now = power.now();
+        let pending = PendingShutdown {
+            batch_id: uuid::Uuid::new_v4(),
+            scheduled_at: now - Duration::from_secs(30),
+            deadline: now + Duration::from_secs(270),
+        };
+        let root = tempfile::tempdir().unwrap();
+        power::save_pending(&record_path(root.path()), &pending).unwrap();
+        let (mut a, events) = actor_with(root.path(), power.clone());
+        a.restore_shutdown().unwrap();
+        assert_eq!(scheduled(&events), [(pending, true)]);
+        assert_eq!(a.shutdown, Some(pending));
+        assert!(record_path(root.path()).exists());
+        a.tick().unwrap();
+        assert!(record_path(root.path()).exists());
+        // Still running past the deadline: the record goes, while the app keeps running.
+        power.advance(270);
+        a.tick().unwrap();
+        assert!(a.shutdown.is_none());
+        assert!(!record_path(root.path()).exists());
+
+        let stale = |pending: &PendingShutdown, power: &FakePower, reason: &str| {
+            let root = tempfile::tempdir().unwrap();
+            power::save_pending(&record_path(root.path()), pending).unwrap();
+            let (mut a, events) = actor_with(root.path(), power.clone());
+            a.log = Some(Log::open(&root.path().join("logs")).unwrap());
+            a.restore_shutdown().unwrap();
+            assert!(scheduled(&events).is_empty(), "{reason}");
+            assert!(a.shutdown.is_none());
+            assert!(!record_path(root.path()).exists());
+            let cleared = records(root.path(), "shutdown_record_cleared");
+            assert_eq!(cleared[0]["data"]["reason"], reason);
+        };
+        let past = PendingShutdown {
+            deadline: now - Duration::from_secs(1),
+            ..pending
+        };
+        stale(&past, &FakePower::default(), "deadline_passed");
+        let rebooted = FakePower {
+            boot: now - Duration::from_secs(10),
+            ..FakePower::default()
+        };
+        stale(&pending, &rebooted, "rebooted");
+
+        let root = tempfile::tempdir().unwrap();
+        fs::write(record_path(root.path()), b"{truncated").unwrap();
+        let (mut a, events) = actor_with(root.path(), FakePower::default());
+        a.restore_shutdown().unwrap();
+        assert!(scheduled(&events).is_empty());
+        assert!(!record_path(root.path()).exists());
+    }
+    #[test]
+    fn shutdown_setting_changes_mid_batch_and_survives_restore() {
+        let off = ShutdownSettings {
+            enabled: false,
+            ..SHUTDOWN
+        };
+        // Enabled while running, then the app restarts before the batch finishes.
+        let root = tempfile::tempdir().unwrap();
+        let power = FakePower::default();
+        let (mut a, _events) = actor_with(root.path(), power.clone());
+        a.log = Some(Log::open(&root.path().join("logs")).unwrap());
+        a.session = Some(staged(root.path(), off));
+        a.command(Command::Resume).unwrap();
+        a.tick().unwrap();
+        assert_eq!(a.session.as_ref().unwrap().state, BatchState::Finalizing);
+        a.command(Command::SetShutdown(SHUTDOWN)).unwrap();
+        assert_eq!(records(root.path(), "shutdown_setting_changed").len(), 1);
+        let restored = session::load(&a.checkpoint).unwrap();
+        assert_eq!(restored.config.shutdown, SHUTDOWN);
+        a.session = Some(restored);
+        a.command(Command::Resume).unwrap();
+        run_until_settled(&mut a);
+        assert_eq!(a.session.as_ref().unwrap().state, BatchState::Finished);
+        assert_eq!(power.calls(), ["schedule 120"]);
+        // After the finish, a change is stored but never reschedules.
+        a.command(Command::SetShutdown(ShutdownSettings {
+            delay_minutes: 5,
+            ..SHUTDOWN
+        }))
+        .unwrap();
+        run_until_settled(&mut a);
+        assert_eq!(power.calls(), ["schedule 120"]);
+        let changed = records(root.path(), "shutdown_setting_changed");
+        assert_eq!(changed[1]["data"]["already_finished"], true);
+
+        // Disabled while running.
+        let root = tempfile::tempdir().unwrap();
+        let power = FakePower::default();
+        let (mut a, events) = actor_with(root.path(), power.clone());
+        a.session = Some(staged(root.path(), SHUTDOWN));
+        a.command(Command::Resume).unwrap();
+        a.command(Command::SetShutdown(off)).unwrap();
+        // An invalid delay is reported without pausing the running batch.
+        let invalid = ShutdownSettings {
+            delay_minutes: 0,
+            ..SHUTDOWN
+        };
+        a.command(Command::SetShutdown(invalid)).unwrap();
+        assert!(events.try_iter().any(|e| matches!(e, Event::Error(_))));
+        let s = a.session.as_ref().unwrap();
+        assert_eq!((s.state, s.config.shutdown), (BatchState::Running, off));
+        run_until_settled(&mut a);
+        assert_eq!(a.session.as_ref().unwrap().state, BatchState::Finished);
+        assert!(power.calls().is_empty());
+    }
+    #[test]
+    fn out_of_range_delay_in_a_restored_session_is_clamped_with_a_warning() {
+        for (stored, expected) in [(0, 1), (5_000, 1_440)] {
+            let root = tempfile::tempdir().unwrap();
+            let s = staged(
+                root.path(),
+                ShutdownSettings {
+                    enabled: true,
+                    delay_minutes: stored,
+                },
+            );
+            let path = root.path().join("older.json");
+            session::save(&s, &path).unwrap();
+            let loaded = session::load(&path).unwrap(); // Loads instead of refusing.
+            let (mut a, events) = actor_with(root.path(), FakePower::default());
+            a.log = Some(Log::open(&root.path().join("logs")).unwrap());
+            a.command(Command::Start(loaded)).unwrap();
+            assert_eq!(
+                a.session.as_ref().unwrap().config.shutdown.delay_minutes,
+                expected
+            );
+            assert_eq!(
+                session::load(&a.checkpoint)
+                    .unwrap()
+                    .config
+                    .shutdown
+                    .delay_minutes,
+                expected
+            );
+            let clamped = records(root.path(), "shutdown_setting_clamped");
+            assert_eq!(clamped[0]["level"], "WARN");
+            assert!(events.try_iter().any(|e| matches!(e, Event::Notice(_))));
+        }
     }
 }

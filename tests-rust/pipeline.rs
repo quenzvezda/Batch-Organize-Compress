@@ -1,13 +1,36 @@
 use batch_mover::{
     engine::{Command, Engine, Event},
     model::*,
-    planner, session,
+    planner,
+    power::{Abort, Power},
+    session,
 };
 use std::{
     fs,
     process::Command as Process,
-    time::{Duration, Instant},
+    sync::{Arc, Mutex},
+    time::{Duration, Instant, SystemTime},
 };
+
+/// Records shutdown requests; integration tests never run the real `shutdown.exe`.
+#[derive(Clone, Default)]
+struct RecordedPower(Arc<Mutex<Vec<String>>>);
+impl Power for RecordedPower {
+    fn schedule(&mut self, seconds: u32) -> anyhow::Result<()> {
+        self.0.lock().unwrap().push(format!("schedule {seconds}"));
+        Ok(())
+    }
+    fn abort(&mut self) -> anyhow::Result<Abort> {
+        self.0.lock().unwrap().push("abort".into());
+        Ok(Abort::Cancelled)
+    }
+    fn now(&self) -> SystemTime {
+        SystemTime::now()
+    }
+    fn boot_time(&self) -> anyhow::Result<SystemTime> {
+        Ok(SystemTime::UNIX_EPOCH)
+    }
+}
 
 #[test]
 fn real_pillow_pipeline_publishes_and_restores_completed_job() {
@@ -27,18 +50,35 @@ fn real_pillow_pipeline_publishes_and_restores_completed_job() {
         reorganize: false,
         rename: false,
         sound: SoundSettings::silent(),
+        shutdown: ShutdownSettings {
+            enabled: true,
+            delay_minutes: 5,
+        },
     };
     fs::create_dir_all(&config.output).unwrap();
     let planned = planner::plan(config).unwrap();
     let output = planned.jobs[0].output.clone();
     let checkpoint = root.path().join("session.json");
-    let engine = Engine::spawn(checkpoint.clone());
+    let power = RecordedPower::default();
+    let engine = Engine::with_power(checkpoint.clone(), Box::new(power.clone()));
     engine.commands.send(Command::Start(planned)).unwrap();
     engine.commands.send(Command::Resume).unwrap();
     let deadline = Instant::now() + Duration::from_secs(20);
+    let mut scheduled = None;
     loop {
         assert!(Instant::now() < deadline, "Pipeline timed out");
         match engine.events.recv_timeout(Duration::from_secs(5)).unwrap() {
+            Event::ShutdownScheduled { pending, restored } => {
+                assert!(!restored);
+                assert_eq!(
+                    pending
+                        .deadline
+                        .duration_since(pending.scheduled_at)
+                        .unwrap(),
+                    Duration::from_secs(300)
+                );
+                scheduled = Some(pending);
+            }
             Event::Snapshot(s) if s.state == BatchState::Finished => {
                 assert_eq!(s.completed(), 1, "{s:?}");
                 break;
@@ -47,6 +87,35 @@ fn real_pillow_pipeline_publishes_and_restores_completed_job() {
             _ => {}
         }
     }
+    let scheduled = scheduled.expect("Finished batch did not schedule its shutdown");
+    drop(engine); // Application close must not schedule another shutdown.
+    assert_eq!(*power.0.lock().unwrap(), ["schedule 300"]);
+    // The next start shows the same countdown again, and Cancel removes its record.
+    let record = root.path().join("pending-shutdown.json");
+    assert!(record.is_file());
+    let engine = Engine::with_power(checkpoint.clone(), Box::new(power.clone()));
+    loop {
+        match engine.events.recv_timeout(Duration::from_secs(5)).unwrap() {
+            Event::ShutdownScheduled { pending, restored } => {
+                assert!(restored);
+                assert_eq!(pending, scheduled);
+                break;
+            }
+            Event::Error(e) => panic!("{e}"),
+            _ => {}
+        }
+    }
+    engine.commands.send(Command::CancelShutdown).unwrap();
+    loop {
+        match engine.events.recv_timeout(Duration::from_secs(5)).unwrap() {
+            Event::ShutdownCancelled => break,
+            Event::Error(e) => panic!("{e}"),
+            _ => {}
+        }
+    }
+    drop(engine);
+    assert!(!record.exists());
+    assert_eq!(*power.0.lock().unwrap(), ["schedule 300", "abort"]);
     assert!(Process::new("python").args(["-c", "from PIL import Image; import sys; im=Image.open(sys.argv[1]); assert im.size==(20,10); assert im.format=='JPEG'"])
         .arg(&output).status().unwrap().success());
     let restored = session::load(&checkpoint).unwrap();
@@ -58,7 +127,7 @@ fn real_pillow_pipeline_publishes_and_restores_completed_job() {
         !batch_mover::workspace::root(&restored.config.output, restored.id, restored.version)
             .exists()
     );
-    let mut records: Vec<serde_json::Value> = fs::read_dir(root.path().join("logs"))
+    let records: Vec<serde_json::Value> = fs::read_dir(root.path().join("logs"))
         .unwrap()
         .flat_map(|file| {
             fs::read_to_string(file.unwrap().path())
@@ -68,7 +137,27 @@ fn real_pillow_pipeline_publishes_and_restores_completed_job() {
                 .collect::<Vec<_>>()
         })
         .collect();
-    records.sort_by_key(|r| r["sequence"].as_u64().unwrap());
+    // `sequence` restarts for each launch, so order launches by their first record.
+    let started = |instance: &serde_json::Value| {
+        records
+            .iter()
+            .filter(|r| r["instance_id"] == *instance)
+            .map(|r| r["timestamp"].as_str().unwrap().to_owned())
+            .min()
+            .unwrap()
+    };
+    let mut keyed: Vec<_> = records
+        .iter()
+        .map(|r| {
+            (
+                started(&r["instance_id"]),
+                r["sequence"].as_u64().unwrap(),
+                r.clone(),
+            )
+        })
+        .collect();
+    keyed.sort_by(|a, b| (&a.0, a.1).cmp(&(&b.0, b.1)));
+    let records: Vec<_> = keyed.into_iter().map(|(_, _, r)| r).collect();
     let events: Vec<_> = records
         .iter()
         .map(|r| r["event"].as_str().unwrap())
@@ -81,6 +170,10 @@ fn real_pillow_pipeline_publishes_and_restores_completed_job() {
         "output_published",
         "cleanup_finished",
         "batch_finished",
+        "shutdown_scheduled",
+        "shutdown_restored",
+        "shutdown_cancelled",
+        "shutdown_record_cleared",
     ] {
         let index = events
             .iter()
@@ -130,6 +223,7 @@ fn real_handbrake_pipeline_reports_encode_progress() {
         reorganize: false,
         rename: false,
         sound: SoundSettings::silent(),
+        shutdown: ShutdownSettings::default(),
     };
     fs::create_dir_all(&config.output).unwrap();
     let planned = planner::plan(config).unwrap();
@@ -221,6 +315,7 @@ if sys.argv[5]=='true': rename_files(str(target))
                 reorganize,
                 rename,
                 sound: SoundSettings::silent(),
+                shutdown: ShutdownSettings::default(),
             })
             .unwrap();
             for job in &s.jobs {
