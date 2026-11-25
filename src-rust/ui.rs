@@ -21,6 +21,7 @@ const BLUE: Color32 = Color32::from_rgb(105, 166, 255);
 const GREEN: Color32 = Color32::from_rgb(105, 211, 169);
 const AMBER: Color32 = Color32::from_rgb(244, 192, 104);
 const RED: Color32 = Color32::from_rgb(248, 135, 143);
+const VIOLET: Color32 = Color32::from_rgb(190, 160, 255);
 
 /// Applies the theme and installs the CJK fallback fonts. The font report is for the log.
 pub fn configure(ctx: &egui::Context) -> crate::fonts::Report {
@@ -119,11 +120,14 @@ pub struct App {
     handbrake: String,
     ffprobe: String,
     ffmpeg: String,
+    sevenzip: String,
     preset: String,
     /// Preset path and the `PresetName` read from it, cached so the file is parsed once per change.
     preset_name: (String, Option<String>),
     /// Off copies every source file unchanged.
     convert: bool,
+    /// Extract the archives in the source root before planning.
+    auto_extract: bool,
     quality: u8,
     width: u32,
     height: u32,
@@ -163,9 +167,12 @@ impl App {
             handbrake: locations.handbrake.display().to_string(),
             ffprobe: locations.ffprobe.display().to_string(),
             ffmpeg: locations.ffmpeg.display().to_string(),
+            sevenzip: locations.sevenzip.display().to_string(),
             preset: locations.preset.display().to_string(),
             preset_name: (String::new(), None),
             convert: true,
+            // On for a fresh setup, as in the legacy app. Restored sessions keep their own.
+            auto_extract: true,
             quality: 85,
             width: 2000,
             height: 2000,
@@ -201,10 +208,12 @@ impl App {
             handbrake: self.handbrake.clone().into(),
             ffprobe: self.ffprobe.clone().into(),
             ffmpeg: self.ffmpeg.clone().into(),
+            sevenzip: self.sevenzip.clone().into(),
             preset: self.preset.clone().into(),
             convert: self.convert,
             quality: self.quality,
             resolution: [self.width, self.height],
+            auto_extract: self.auto_extract,
             reorganize: self.flatten,
             rename: self.rename,
             keep_modified_time: self.keep_modified_time,
@@ -313,7 +322,9 @@ impl App {
                         self.handbrake = batch.config.handbrake.display().to_string();
                         self.ffprobe = batch.config.ffprobe.display().to_string();
                         self.ffmpeg = batch.config.ffmpeg.display().to_string();
+                        self.sevenzip = batch.config.sevenzip.display().to_string();
                         self.convert = batch.config.convert;
+                        self.auto_extract = batch.config.auto_extract;
                         self.quality = batch.config.quality;
                         [self.width, self.height] = batch.config.resolution;
                         self.flatten = batch.config.reorganize;
@@ -517,6 +528,20 @@ impl App {
                             });
                             ui.add_space(4.0);
                             full_card(ui, |ui| {
+                                section(ui, "Archives", "zip, 7z, rar and tar archives in the source.");
+                                check(ui, &mut self.auto_extract, "Auto-extract archives")
+                                    .on_hover_text(AUTO_EXTRACT_TIP);
+                                check_hint(
+                                    ui,
+                                    if self.auto_extract {
+                                        "Each archive becomes a folder named after it."
+                                    } else {
+                                        "Archives are handled like any other file."
+                                    },
+                                );
+                            });
+                            ui.add_space(4.0);
+                            full_card(ui, |ui| {
                                 section(ui, "Conversion", "Image and video output settings.");
                                 check(ui, &mut self.convert, "Convert")
                                     .on_hover_text("Convert images to JPEG and videos to MP4; other files are skipped. Off copies every source file unchanged, including non-media files, without Python, HandBrake or ffmpeg.");
@@ -692,6 +717,13 @@ impl App {
                                         &mut self.ffmpeg,
                                         PathPicker::Executable,
                                     );
+                                    // Checked at scan time only when the source has archives.
+                                    path_field(
+                                        ui,
+                                        "7-Zip executable (7z.exe)",
+                                        &mut self.sevenzip,
+                                        PathPicker::Executable,
+                                    );
                                 },
                             );
                         });
@@ -799,7 +831,30 @@ impl App {
                 }
                 let state = self.batch.as_ref().map(|s| s.state);
                 let failed = self.batch.as_ref().map_or(0, Session::failed);
+                let retryable = self.batch.as_ref().map_or(0, Session::retryable);
+                let extracting = self.batch.as_ref().is_some_and(|s| s.extracting);
+                let failed_archives = self.batch.as_ref().map_or(0, |s| {
+                    s.archives()
+                        .filter(|j| matches!(j.state, JobState::Failed(_)))
+                        .count()
+                });
                 let (title, hint) = match state {
+                    Some(BatchState::Running) if extracting => (
+                        "Extracting archives",
+                        "The queue is planned once every archive is extracted. Pause waits for the current archive; Force stop discards it.",
+                    ),
+                    Some(BatchState::Pausing) if extracting => (
+                        "Finishing the current archive",
+                        "Extraction pauses when this archive is done. Force stop discards it instead.",
+                    ),
+                    Some(BatchState::Paused) if extracting => (
+                        "Extraction is paused",
+                        "Resume to extract the remaining archives, or edit the setup.",
+                    ),
+                    Some(BatchState::Ready) if failed_archives > 0 => (
+                        "Review your queue",
+                        "Some archives could not be extracted. Retry failed extracts them again; Start converts the rest.",
+                    ),
                     Some(BatchState::Finalizing) => (
                         "Finalizing output",
                         "Publishing converted files and cleaning temporary data.",
@@ -834,7 +889,7 @@ impl App {
                     ),
                 };
                 let status = match state {
-                    Some(state) => batch_label(state).1,
+                    Some(state) => batch_label(state, extracting).1,
                     None if self.folders_ready() => BLUE,
                     None => MUTED,
                 };
@@ -892,11 +947,28 @@ impl App {
                         {
                             self.send(Command::CloseQueue);
                         }
-                        if failed > 0
-                            && matches!(state, Some(BatchState::Finished | BatchState::Paused))
+                        // Failed archives of a started batch cannot be extracted again, so the
+                        // button then stays disabled and says why.
+                        let retry_shown = matches!(
+                            state,
+                            Some(BatchState::Finished | BatchState::Paused)
+                        ) && failed > 0
+                            || state == Some(BatchState::Ready) && retryable > 0;
+                        let replan = failed_archives > 0
+                            && self.batch.as_ref().is_some_and(Session::replannable);
+                        if retry_shown
                             && tip(
-                                ui.add_enabled(!self.pending, egui::Button::new("↻ Retry failed")),
-                                RETRY_FAILED_TIP,
+                                ui.add_enabled(
+                                    !self.pending && retryable > 0,
+                                    egui::Button::new("↻ Retry failed"),
+                                ),
+                                if retryable == 0 {
+                                    RETRY_ARCHIVES_LATE_TIP
+                                } else if replan {
+                                    RETRY_ARCHIVES_TIP
+                                } else {
+                                    RETRY_FAILED_TIP
+                                },
                             )
                             .clicked()
                         {
@@ -945,11 +1017,22 @@ impl App {
         let question = running.map(|job| {
             force_stop_question(&filename(&job.input), job.step, self.file_progress(job))
         });
-        let keep = if running.is_some_and(|job| job.kind == Kind::Copy) {
-            "Keep copying"
-        } else {
-            "Keep converting"
+        let keep = match running.map(|job| job.kind) {
+            Some(Kind::Copy) => "Keep copying",
+            Some(Kind::Archive) => "Keep extracting",
+            _ => "Keep converting",
         };
+        // An archive restarts from scratch too, but what is lost is its partial folder.
+        let question = question.map(|(text, detail)| {
+            if running.is_some_and(|job| job.kind == Kind::Archive) {
+                (
+                    text,
+                    "Its partly extracted folder is removed, and the archive is extracted again from the start when you resume.",
+                )
+            } else {
+                (text, detail)
+            }
+        });
         let mut choice = None;
         if let Some((question, detail)) = &question {
             let modal = egui::Modal::new(egui::Id::new("force_stop_confirm"))
@@ -1016,13 +1099,36 @@ impl App {
                 });
                 ui.add_space(12.0);
                 let total = self.batch.as_ref().map_or(0, |s| s.jobs.len());
-                let completed = self.batch.as_ref().map_or(0, Session::completed);
                 let failed = self.batch.as_ref().map_or(0, Session::failed);
+                // The summary counts archives while they are extracted and files after that;
+                // a failed archive needs attention either way.
+                let extracting = self.batch.as_ref().is_some_and(|s| s.extracting);
+                let counted = |state: Option<&JobState>| {
+                    self.batch.as_ref().map_or(0, |s| {
+                        s.jobs
+                            .iter()
+                            .filter(|j| (j.kind == Kind::Archive) == extracting)
+                            .filter(|j| {
+                                state.is_none_or(|state| match state {
+                                    JobState::Failed(_) => matches!(j.state, JobState::Failed(_)),
+                                    state => j.state == *state,
+                                })
+                            })
+                            .count()
+                    })
+                };
+                let queued = counted(None);
+                let completed = counted(Some(&JobState::Completed));
                 // With nothing scanned the counters are all zero and the tab counts say the
                 // same thing, so the summary row only appears once there is a queue.
                 if total > 0 {
                     ui.columns(3, |cols| {
-                        metric(&mut cols[0], "FILES IN QUEUE", total, BLUE);
+                        let label = if extracting {
+                            "ARCHIVES TO EXTRACT"
+                        } else {
+                            "FILES IN QUEUE"
+                        };
+                        metric(&mut cols[0], label, queued, BLUE);
                         metric(&mut cols[1], "COMPLETED", completed, GREEN);
                         metric(
                             &mut cols[2],
@@ -1033,17 +1139,13 @@ impl App {
                     });
                     ui.add_space(12.0);
 
-                    let staged = self.batch.as_ref().map_or(0, |s| {
-                        s.jobs
-                            .iter()
-                            .filter(|j| j.state == JobState::Staged)
-                            .count()
-                    });
+                    let staged = counted(Some(&JobState::Staged));
+                    let done = completed + staged + counted(Some(&JobState::Failed(String::new())));
                     let running = self.running_job();
                     let live = running.and_then(|job| self.live_progress(job));
                     // Count the running video's encoded fraction so long encodes move the bar.
                     let partial = live.map_or(0.0, |p| p.fraction());
-                    let progress = ((completed + failed + staged) as f32 + partial) / total as f32;
+                    let progress = (done as f32 + partial) / queued.max(1) as f32;
                     ui.add(
                         egui::ProgressBar::new(progress)
                             .fill(BLUE)
@@ -1051,10 +1153,11 @@ impl App {
                     );
                     let folders = self.batch.as_ref().map_or(0, |s| s.folders.len());
                     ui.horizontal(|ui| {
-                        let mut text = format!(
-                            "{} of {total} processed · {staged} awaiting finalization",
-                            completed + failed + staged
-                        );
+                        let mut text = if extracting {
+                            format!("{done} of {queued} archives extracted or failed")
+                        } else {
+                            format!("{done} of {queued} processed · {staged} awaiting finalization")
+                        };
                         if folders > 0 {
                             text.push_str(&format!(" · {folders} empty folder(s) to create"));
                         }
@@ -1080,6 +1183,7 @@ impl App {
                         if let Some(job) = running {
                             let doing = match job.step {
                                 Step::Convert if job.kind == Kind::Copy => "Now copying",
+                                Step::Convert if job.kind == Kind::Archive => "Now extracting",
                                 Step::Convert => "Now converting",
                                 Step::Metadata => "Restoring recording date",
                             };
@@ -1287,12 +1391,9 @@ impl App {
                                         .on_hover_text(job.input.display().to_string());
                                         ui.add(
                                             egui::Label::new(
-                                                RichText::new(format!(
-                                                    "to {}",
-                                                    filename(&job.output)
-                                                ))
-                                                .size(12.0)
-                                                .color(MUTED),
+                                                RichText::new(destination_line(job))
+                                                    .size(12.0)
+                                                    .color(MUTED),
                                             )
                                             .truncate(),
                                         )
@@ -1333,10 +1434,58 @@ impl App {
                     .color(MUTED)
                     .strong(),
             );
-            ui.add(egui::Label::new(format!("From  {}", job.input.display())).truncate())
+            let origin = job
+                .archive
+                .and_then(|id| batch.jobs.iter().find(|a| a.id == id));
+            let (from, to) = match (job.kind, origin) {
+                (Kind::Archive, _) => (
+                    format!("Archive  {}", job.input.display()),
+                    format!("Into       {}", job.output.display()),
+                ),
+                // Name the archive and the path inside it, not the workspace folder.
+                (_, Some(archive)) => (
+                    format!(
+                        "From  {} › {}",
+                        filename(&archive.input),
+                        job.input
+                            .strip_prefix(&archive.staging)
+                            .unwrap_or(&job.input)
+                            .display()
+                    ),
+                    format!("To       {}", job.output.display()),
+                ),
+                _ => (
+                    format!("From  {}", job.input.display()),
+                    format!("To       {}", job.output.display()),
+                ),
+            };
+            ui.add(egui::Label::new(from).truncate())
                 .on_hover_text(job.input.display().to_string());
-            ui.add(egui::Label::new(format!("To       {}", job.output.display())).truncate())
+            ui.add(egui::Label::new(to).truncate())
                 .on_hover_text(job.output.display().to_string());
+            if !job.volumes.is_empty() {
+                let names: Vec<_> = std::iter::once(&job.input)
+                    .chain(&job.volumes)
+                    .map(|p| filename(p))
+                    .collect();
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(format!("{} volumes: {}", names.len(), names.join(", ")))
+                            .size(12.0)
+                            .color(MUTED),
+                    )
+                    .truncate(),
+                );
+            }
+            if job.kind == Kind::Archive && job.state == JobState::Completed {
+                ui.label(
+                    RichText::new(
+                        "Extracted into the temporary workspace. Its files are listed in the queue.",
+                    )
+                    .size(12.0)
+                    .color(MUTED),
+                );
+            }
             if job.state == JobState::Pending && job.step == Step::Metadata {
                 ui.label(
                     RichText::new("Encoded. Only its recording date is still to be restored.")
@@ -1494,6 +1643,10 @@ const FORCE_STOP_TIP: &str =
 const EDIT_SETUP_TIP: &str =
     "Change folders or settings. Files converted so far in this queue are discarded.";
 const RETRY_FAILED_TIP: &str = "Queue the failed files again. Resume to convert them.";
+const RETRY_ARCHIVES_TIP: &str =
+    "Extract the failed archives again and plan the queue anew. Nothing has been converted yet.";
+const RETRY_ARCHIVES_LATE_TIP: &str = "Archives can only be extracted again before the batch starts. Edit setup and scan again to retry them.";
+const AUTO_EXTRACT_TIP: &str = "Before planning, extract each archive directly in the source folder (not in subfolders) into the temporary workspace. Its files go to a folder named after the archive, which counts as a parent album for Re-organize and Rename; the archive itself is not copied. Needs 7-Zip. Encrypted archives are listed as failed (Password required).";
 
 /// The same tooltip whether or not the widget is enabled.
 fn tip(response: egui::Response, text: &str) -> egui::Response {
@@ -1753,8 +1906,9 @@ fn filename(path: &Path) -> String {
         .to_string_lossy()
         .into_owned()
 }
-fn batch_label(state: BatchState) -> (&'static str, Color32) {
+fn batch_label(state: BatchState, extracting: bool) -> (&'static str, Color32) {
     match state {
+        BatchState::Running if extracting => ("Extracting", BLUE),
         BatchState::Ready => ("Ready to start", BLUE),
         BatchState::Running => ("Converting", BLUE),
         BatchState::Finalizing => ("Finalizing output", BLUE),
@@ -1769,7 +1923,15 @@ fn batch_label(state: BatchState) -> (&'static str, Color32) {
 fn media(job: &Job) -> Option<Kind> {
     match job.kind {
         Kind::Copy => media_kind(&job.input),
+        Kind::Archive => None,
         kind => Some(kind),
+    }
+}
+/// The second line of a queue row: where the file goes, or the folder an archive fills.
+fn destination_line(job: &Job) -> String {
+    match job.kind {
+        Kind::Archive => format!("into folder {}", filename(&job.output)),
+        _ => format!("to {}", filename(&job.output)),
     }
 }
 /// `3 system files skipped (desktop.ini, Thumbs.db)`: the count and the distinct names.
@@ -1795,10 +1957,19 @@ fn kind_badge(kind: Kind) -> (&'static str, Color32) {
         Kind::Image => ("IMG", BLUE),
         Kind::Video => ("VID", AMBER),
         Kind::Copy => ("COPY", GREEN),
+        Kind::Archive => ("ARC", VIOLET),
     }
 }
 fn job_label(job: &Job) -> (&'static str, Color32) {
     let copy = job.kind == Kind::Copy;
+    if job.kind == Kind::Archive {
+        return match &job.state {
+            JobState::Pending => ("Pending", MUTED),
+            JobState::Running => ("Extracting", BLUE),
+            JobState::Staged | JobState::Completed => ("Extracted", GREEN),
+            JobState::Failed(_) => (job.failure.unwrap_or(ArchiveFailure::Other).label(), RED),
+        };
+    }
     match (&job.state, job.step) {
         (JobState::Pending, Step::Metadata) => ("Encoded", BLUE),
         (JobState::Running, Step::Metadata) => ("Restoring date", BLUE),
@@ -1829,6 +2000,9 @@ mod tests {
             source_modified: 1,
             step: Step::Convert,
             creation_time: None,
+            archive: None,
+            failure: None,
+            volumes: Vec::new(),
         };
         assert_eq!(kind_badge(Kind::Copy).0, "COPY");
         let skipped = ["a/desktop.ini", "b/Thumbs.db", "c/Desktop.ini"].map(PathBuf::from);
@@ -1846,6 +2020,40 @@ mod tests {
         let mut staged = job("a.txt", Kind::Copy);
         staged.state = JobState::Staged;
         assert_eq!(job_label(&staged).0, "Copied");
+    }
+
+    #[test]
+    fn archives_show_their_own_badge_labels_and_stay_out_of_the_media_tabs() {
+        let mut archive = Job {
+            id: uuid::Uuid::new_v4(),
+            input: "C:/in/女巫.zip".into(),
+            output: "C:/out/女巫".into(),
+            staging: "C:/temp/extracted/x".into(),
+            kind: Kind::Archive,
+            state: JobState::Running,
+            source_size: 1,
+            source_modified: 1,
+            step: Step::Convert,
+            creation_time: None,
+            archive: None,
+            failure: None,
+            volumes: Vec::new(),
+        };
+        assert_eq!(kind_badge(Kind::Archive).0, "ARC");
+        assert_eq!(job_label(&archive).0, "Extracting");
+        assert_eq!(destination_line(&archive), "into folder 女巫");
+        assert_eq!(media(&archive), None);
+        archive.state = JobState::Completed;
+        assert_eq!(job_label(&archive).0, "Extracted");
+        archive.state = JobState::Failed("encrypted".into());
+        archive.failure = Some(ArchiveFailure::PasswordRequired);
+        assert_eq!(job_label(&archive), ("Password required", RED));
+        archive.failure = Some(ArchiveFailure::Corrupt);
+        assert_eq!(job_label(&archive).0, "Corrupt or unsupported");
+        archive.failure = None;
+        assert_eq!(job_label(&archive).0, "Failed");
+        assert_eq!(batch_label(BatchState::Running, true).0, "Extracting");
+        assert_eq!(batch_label(BatchState::Running, false).0, "Converting");
     }
 
     #[test]

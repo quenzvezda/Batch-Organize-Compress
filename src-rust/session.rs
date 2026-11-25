@@ -41,9 +41,33 @@ pub fn load(path: &Path) -> Result<Session> {
             session.version,
         );
         ensure!(job.staging == expected, "Invalid staging path in session");
+        // A file from an archive lies in that archive's extraction folder.
+        let source = match job.archive {
+            Some(archive) => {
+                ensure!(
+                    session
+                        .jobs
+                        .iter()
+                        .any(|a| a.id == archive && a.kind == Kind::Archive),
+                    "Extracted file without its archive in session"
+                );
+                crate::workspace::job_path(
+                    &session.config.output,
+                    session.id,
+                    archive,
+                    Kind::Archive,
+                    session.version,
+                )
+            }
+            None => session.config.input.clone(),
+        };
         ensure!(
-            job.input.starts_with(&session.config.input)
-                && job.output.starts_with(&session.config.output),
+            job.input.starts_with(&source)
+                && job.output.starts_with(&session.config.output)
+                && job
+                    .volumes
+                    .iter()
+                    .all(|v| v.starts_with(&session.config.input)),
             "Job outside session folders"
         );
         ensure!(
@@ -52,7 +76,8 @@ pub fn load(path: &Path) -> Result<Session> {
                 .any(|c| matches!(c, std::path::Component::ParentDir)),
             "Invalid output path"
         );
-        if job.state == JobState::Completed {
+        // An extracted archive is never published; its folder is checked below.
+        if job.state == JobState::Completed && job.kind != Kind::Archive {
             ensure!(
                 job.output.is_file(),
                 "Completed output is missing: {}",
@@ -80,6 +105,14 @@ pub fn load(path: &Path) -> Result<Session> {
         if job.state == JobState::Running {
             job.state = JobState::Pending;
         }
+        // Still extracting and the folder is gone: extract that archive again.
+        if session.extracting
+            && job.kind == Kind::Archive
+            && job.state == JobState::Completed
+            && !job.staging.is_dir()
+        {
+            job.state = JobState::Pending;
+        }
     }
     session.state = BatchState::Paused;
     Ok(session)
@@ -101,6 +134,39 @@ pub fn lock(path: &Path) -> Result<File> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn archive_sessions_round_trip_and_extracted_files_need_their_archive() {
+        let root = tempfile::tempdir().unwrap();
+        let input = root.path().join("in");
+        fs::create_dir(&input).unwrap();
+        fs::write(input.join("a.zip"), b"archive").unwrap();
+        let config: Config = serde_json::from_value(serde_json::json!({
+            "input":input,"output":root.path().join("out"),"python":"","handbrake":"",
+            "preset":"","quality":85,"resolution":[10,10],"reorganize":false,"rename":false,
+            "convert":false,"auto_extract":true}))
+        .unwrap();
+        let mut s = crate::planner::plan(config).unwrap();
+        let path = root.path().join("session.json");
+        save(&s, &path).unwrap();
+        let loaded = load(&path).unwrap();
+        assert!(loaded.extracting);
+        assert_eq!(loaded.jobs[0].kind, Kind::Archive);
+        // Extracted, then its folder vanished before planning: it is extracted again.
+        s.jobs[0].state = JobState::Completed;
+        save(&s, &path).unwrap();
+        assert_eq!(load(&path).unwrap().jobs[0].state, JobState::Pending);
+        fs::create_dir_all(&s.jobs[0].staging).unwrap();
+        fs::write(s.jobs[0].staging.join("photo.png"), b"x").unwrap();
+        crate::planner::plan_files(&s).unwrap().apply(&mut s);
+        save(&s, &path).unwrap();
+        let loaded = load(&path).unwrap();
+        assert_eq!(loaded.jobs[0].state, JobState::Completed);
+        assert_eq!(loaded.jobs[1].archive, Some(s.jobs[0].id));
+        // A file that claims an archive the session does not have is refused.
+        s.jobs[1].archive = Some(uuid::Uuid::new_v4());
+        save(&s, &path).unwrap();
+        assert!(load(&path).is_err());
+    }
     #[test]
     fn only_one_engine_can_own_the_checkpoint() {
         let root = tempfile::tempdir().unwrap();

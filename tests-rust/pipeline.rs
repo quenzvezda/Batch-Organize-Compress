@@ -1,13 +1,17 @@
 use batch_mover::{
+    archive::{self, Archiver},
     engine::{Command, Engine, Event},
+    metadata::{self, Media},
     model::*,
     planner,
     power::{Abort, Power},
     session,
+    worker::{Captured, Conversion},
 };
 use std::{
     collections::BTreeMap,
     fs,
+    path::{Path, PathBuf},
     process::Command as Process,
     sync::{Arc, Mutex},
     time::{Duration, Instant, SystemTime},
@@ -47,10 +51,12 @@ fn real_pillow_pipeline_publishes_and_restores_completed_job() {
         handbrake: "HandBrakeCLI".into(),
         ffprobe: "ffprobe".into(),
         ffmpeg: "ffmpeg".into(),
+        sevenzip: "7z".into(),
         preset: "".into(),
         convert: true,
         quality: 85,
         resolution: [20, 20],
+        auto_extract: false,
         reorganize: false,
         rename: false,
         keep_modified_time: false,
@@ -240,10 +246,12 @@ fn encode_clip(
         handbrake: "HandBrakeCLI".into(),
         ffprobe: "ffprobe".into(),
         ffmpeg: "ffmpeg".into(),
+        sevenzip: "7z".into(),
         preset,
         convert: true,
         quality: 85,
         resolution: [2000, 2000],
+        auto_extract: false,
         reorganize: false,
         rename: false,
         keep_modified_time,
@@ -430,11 +438,13 @@ fn real_handbrake_pipeline_reports_encode_progress() {
         handbrake: "HandBrakeCLI".into(),
         ffprobe: "ffprobe".into(),
         ffmpeg: "ffmpeg".into(),
+        sevenzip: "7z".into(),
         preset: std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("config/NVENC 1080p30 35Q.json"),
         convert: true,
         quality: 85,
         resolution: [2000, 2000],
+        auto_extract: false,
         reorganize: false,
         rename: false,
         keep_modified_time: false,
@@ -527,10 +537,12 @@ if sys.argv[5]=='true': rename_files(str(target))
                 handbrake: "HandBrakeCLI".into(),
                 ffprobe: "ffprobe".into(),
                 ffmpeg: "ffmpeg".into(),
+                sevenzip: "7z".into(),
                 preset,
                 convert: true,
                 quality: 85,
                 resolution: [2000, 2000],
+                auto_extract: false,
                 reorganize,
                 rename,
                 keep_modified_time: false,
@@ -706,10 +718,12 @@ fn matrix_config(
         handbrake: "missing-handbrake.exe".into(),
         ffprobe: "missing-ffprobe.exe".into(),
         ffmpeg: "missing-ffmpeg.exe".into(),
+        sevenzip: "7z".into(),
         preset,
         convert,
         quality: 85,
         resolution: [2000, 2000],
+        auto_extract: false,
         reorganize,
         rename,
         keep_modified_time: false,
@@ -920,4 +934,614 @@ fn matrix_name_collisions_are_rejected_before_any_work() {
         assert_eq!(fs::read_dir(&output).unwrap().count(), 0, "{label}");
         assert!(!root.path().join(".batch-mover-temp").exists(), "{label}");
     }
+}
+
+/// Stands in for ffprobe and ffmpeg when a plan with videos is only compared, not run.
+struct NoMedia;
+impl Media for NoMedia {
+    fn check(&mut self, _: &Path, _: &str) -> anyhow::Result<()> {
+        Ok(())
+    }
+    fn probe(&mut self, _: &Path, _: &Path) -> anyhow::Result<String> {
+        Ok("{}".into())
+    }
+    fn remux(&mut self, _: &Path, _: &metadata::Remux) -> anyhow::Result<Conversion> {
+        anyhow::bail!("not used")
+    }
+}
+
+/// Extracts zip and tar archives with Python's `zipfile`/`tarfile`, as legacy did, so the
+/// legacy comparison runs without 7-Zip. The real-tool variant uses `SevenZip`.
+struct PythonArchiver;
+impl Archiver for PythonArchiver {
+    fn check(&mut self, _: &Path, _: &[archive::Format]) -> anyhow::Result<()> {
+        Ok(())
+    }
+    fn list(
+        &mut self,
+        _: &Path,
+        _: &Path,
+        _: Option<&archive::Secret>,
+    ) -> anyhow::Result<Captured> {
+        Ok(Captured {
+            code: Some(0),
+            stdout: "----------\n".into(),
+            stderr: String::new(),
+        })
+    }
+    fn extract(&mut self, _: &Path, extract: &archive::Extract) -> anyhow::Result<Conversion> {
+        Conversion::start(
+            Process::new("python")
+                .args([
+                    "-c",
+                    "import sys,zipfile,tarfile\na,t=sys.argv[1:3]\nif a.lower().endswith('.zip'): zipfile.ZipFile(a).extractall(t)\nelse: tarfile.open(a).extractall(t,filter='data')",
+                ])
+                .arg(extract.archive)
+                .arg(extract.target)
+                .stdin(std::process::Stdio::null()),
+        )
+    }
+}
+
+/// Files inside the archives of the extraction comparison, each holding its own path.
+const PHOTOS_ZIP: &[&str] = &[
+    "p 10.png",
+    "p 2.png",
+    "readme.txt",
+    "inner.zip", // A nested archive: an ordinary file, in legacy too.
+    "Trip/day 1.png",
+    "Trip/day 2.mp4",
+    "Trip/Night/late.png",
+    "女巫/子.png",
+];
+const MOON_TAR_GZ: &[&str] = &["x.png", "sub/y.txt"];
+/// Source files beside the archives. `Nested/deep.zip` is an archive in a subfolder: legacy
+/// `copytree(ignore=…)` dropped it, Rust copies it as an ordinary file.
+const BESIDE: &[&str] = &[
+    "root.png",
+    "root notes.txt",
+    "Album 2/a.png",
+    "Album 2/notes.txt",
+    "Album 2/Chapter/b.png",
+    "Nested/deep.zip",
+];
+
+/// Write `photos.zip` and `月.tar.gz` (built with Python's zipfile/tarfile) and the files
+/// beside them.
+fn extraction_input(root: &Path) -> PathBuf {
+    let input = matrix_input(root, BESIDE, &[]);
+    let script = r#"
+import sys,zipfile,tarfile,io
+root=sys.argv[1]
+with zipfile.ZipFile(root+'/photos.zip','w') as z:
+    for name in sys.argv[2].split('|'): z.writestr(name,name)
+with tarfile.open(root+'/月.tar.gz','w:gz') as t:
+    for name in sys.argv[3].split('|'):
+        data=name.encode(); info=tarfile.TarInfo(name); info.size=len(data); t.addfile(info,io.BytesIO(data))
+"#;
+    let status = Process::new("python")
+        .args(["-X", "utf8", "-c", script])
+        .arg(&input)
+        .arg(PHOTOS_ZIP.join("|"))
+        .arg(MOON_TAR_GZ.join("|"))
+        .status()
+        .unwrap();
+    assert!(status.success());
+    input
+}
+
+/// The legacy pipeline with Auto-Extract: the real `auto_extract_archives` into a staging
+/// folder, then copy or (stubbed) convert both trees into `reference` as `main.py` did, then
+/// the real `reorganize_files` and `rename_files`.
+fn legacy_extract(
+    input: &Path,
+    reference: &Path,
+    convert: bool,
+    reorganize: bool,
+    rename: bool,
+) -> std::process::Output {
+    let script = r#"
+import sys,shutil,os
+sys.path.insert(0,sys.argv[1])
+from move import reorganize_files
+from rename import rename_files
+from file_utils import collect_files, prepare_output_path
+from convert import IMAGE_EXTENSIONS
+from convert_video import VIDEO_EXTENSIONS
+from extract import auto_extract_archives, ARCHIVE_EXTENSIONS
+source,target=sys.argv[2],sys.argv[3]
+convert,reorganize,rename=(a=='true' for a in sys.argv[4:7])
+staging=target+'-staging'
+result=auto_extract_archives(source,staging,[])
+assert not result.failed, result.failed
+if convert:
+    for base in (source,staging):
+        for extensions,ext in ((IMAGE_EXTENSIONS,'.jpg'),(VIDEO_EXTENSIONS,'.mp4')):
+            for path in collect_files(base,extensions):
+                shutil.copy2(path,prepare_output_path(path,base,target,ext))
+else:
+    shutil.copytree(source,target,dirs_exist_ok=True,ignore=shutil.ignore_patterns(*[f'*{e}' for e in ARCHIVE_EXTENSIONS]))
+    shutil.copytree(staging,target,dirs_exist_ok=True)
+if reorganize: reorganize_files(target)
+if rename: rename_files(target)
+"#;
+    Process::new("python")
+        .args(["-X", "utf8", "-c", script])
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("src"))
+        .arg(input)
+        .arg(reference)
+        .args([convert, reorganize, rename].map(|v| v.to_string()))
+        .env("PYTHONIOENCODING", "utf-8")
+        .output()
+        .expect("Python with natsort and rich is required for the legacy comparison")
+}
+
+/// Auto-extract on, for every Convert × Re-organize × Rename combination, against the legacy
+/// modules. Convert On compares the plan made after extraction; Convert Off runs the batch
+/// and compares the whole output tree. The one intentional difference: the archive in a
+/// subfolder (`Nested/deep.zip`) is copied by Rust and dropped by legacy.
+fn extraction_matrix(archiver: fn() -> Box<dyn Archiver>, sevenzip: PathBuf) {
+    for convert in [true, false] {
+        for reorganize in [false, true] {
+            for rename in [false, true] {
+                let label = format!("convert={convert} reorganize={reorganize} rename={rename}");
+                let root = tempfile::tempdir().unwrap();
+                let input = extraction_input(root.path());
+                let reference = root.path().join("reference");
+                let result = legacy_extract(&input, &reference, convert, reorganize, rename);
+                assert!(
+                    result.status.success(),
+                    "{label}: {}",
+                    String::from_utf8_lossy(&result.stderr)
+                );
+                let expected = tree(&reference);
+                let preset = root.path().join("preset.json");
+                fs::write(&preset, br#"{"PresetList":[{"PresetName":"Fixture"}]}"#).unwrap();
+                let output = root.path().join("output");
+                fs::create_dir(&output).unwrap();
+                let config = Config {
+                    auto_extract: true,
+                    sevenzip: sevenzip.clone(),
+                    ..matrix_config(input, output.clone(), preset, convert, reorganize, rename)
+                };
+                let engine = Engine::with_archiver(
+                    root.path().join("session.json"),
+                    Box::new(RecordedPower::default()),
+                    Box::new(NoMedia),
+                    archiver(),
+                );
+                engine.commands.send(Command::Plan(config)).unwrap();
+                let planned = wait_for(&engine, |s| s.state == BatchState::Ready);
+                let archives: Vec<_> = planned.archives().collect();
+                assert_eq!(archives.len(), 2, "{label}");
+                assert!(
+                    archives.iter().all(|j| j.state == JobState::Completed),
+                    "{label}: {archives:?}"
+                );
+                let nested = |path: &String| path.ends_with(".zip") && path.starts_with("Nested");
+                if convert {
+                    let mut planned_tree = BTreeMap::new();
+                    for job in planned.jobs.iter().filter(|j| j.kind != Kind::Archive) {
+                        let relative = job.output.strip_prefix(&planned.config.output).unwrap();
+                        for folder in relative.ancestors().skip(1) {
+                            if !folder.as_os_str().is_empty() {
+                                let folder = folder.to_string_lossy().replace('\\', "/");
+                                planned_tree.insert(folder, None);
+                            }
+                        }
+                        let content = String::from_utf8(fs::read(&job.input).unwrap()).unwrap();
+                        planned_tree
+                            .insert(relative.to_string_lossy().replace('\\', "/"), Some(content));
+                    }
+                    assert_eq!(planned_tree, expected, "{label}");
+                    continue;
+                }
+                engine.commands.send(Command::Resume).unwrap();
+                let s = wait_for(&engine, |s| s.state == BatchState::Finished);
+                assert_eq!(s.failed(), 0, "{label}");
+                drop(engine);
+                let mut actual = tree(&output);
+                let copied: Vec<_> = actual.keys().filter(|p| nested(p)).cloned().collect();
+                assert_eq!(copied.len(), 1, "{label}: {copied:?}");
+                assert_eq!(actual[&copied[0]].as_deref(), Some("Nested/deep.zip"));
+                actual.remove(&copied[0]);
+                assert_eq!(actual, expected, "{label}");
+                assert!(!batch_mover::workspace::root(&s.config.output, s.id, s.version).exists());
+            }
+        }
+    }
+}
+
+#[test]
+fn auto_extract_matrix_matches_the_legacy_modules() {
+    extraction_matrix(|| Box::new(PythonArchiver), "unused-7z.exe".into());
+}
+
+/// The same comparison with the real 7-Zip. `cargo test --test pipeline -- --ignored real_7zip`.
+#[test]
+#[ignore]
+fn real_7zip_auto_extract_matrix_matches_the_legacy_modules() {
+    extraction_matrix(|| Box::new(archive::SevenZip), seven_zip());
+}
+
+fn seven_zip() -> PathBuf {
+    let tool = batch_mover::runtime::sevenzip();
+    assert!(tool.is_file(), "7-Zip is required: {}", tool.display());
+    tool
+}
+/// WinRAR's console `Rar.exe`, which creates the RAR fixtures; those are skipped without it.
+fn rar_exe() -> Option<PathBuf> {
+    let tool = PathBuf::from(r"C:\Program Files\WinRAR\Rar.exe");
+    tool.is_file().then_some(tool)
+}
+/// Pack the contents of `source` into `archive` with `tool` and `args`, from inside `source`.
+fn pack(tool: &Path, args: &[&str], archive: &Path, source: &Path) {
+    let status = Process::new(tool)
+        .args(args)
+        .arg(archive)
+        .arg(".")
+        .current_dir(source)
+        .stdout(std::process::Stdio::null())
+        .status()
+        .unwrap();
+    assert!(status.success(), "{} {args:?}", archive.display());
+}
+/// The content every real fixture archive holds: a CJK name and a file big enough to split.
+fn archive_content(root: &Path) -> (PathBuf, BTreeMap<String, Vec<u8>>) {
+    let source = root.join("content");
+    let mut files = BTreeMap::new();
+    files.insert("photo.png".to_owned(), b"not really a png".to_vec());
+    files.insert("Sub/女巫 1.txt".to_owned(), "女巫".as_bytes().to_vec());
+    // xorshift: incompressible enough that 100 KB volumes split it.
+    let mut state = 0x9e37_79b9_7f4a_7c15u64;
+    let noise: Vec<u8> = (0..250_000)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 24) as u8
+        })
+        .collect();
+    files.insert("Sub/deep/noise.bin".to_owned(), noise);
+    for (relative, bytes) in &files {
+        let path = source.join(relative);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, bytes).unwrap();
+    }
+    (source, files)
+}
+/// Never given to the app; it must not show up in any log or checkpoint either.
+const FIXTURE_PASSWORD: &str = "Secret-pw-123";
+
+/// Every format with the real 7-Zip through the engine: plain archives, multi-volume sets,
+/// encrypted ones (zip, 7z, 7z with encrypted headers, rar, rar with encrypted headers),
+/// damaged ones, CJK names, and a loose file beside them; then the Convert Off batch.
+#[test]
+#[ignore]
+fn real_7zip_extracts_every_format_and_reports_failed_archives() {
+    let root = tempfile::tempdir().unwrap();
+    let tool = seven_zip();
+    let (content, files) = archive_content(root.path());
+    let input = root.path().join("input");
+    fs::create_dir(&input).unwrap();
+    fs::write(input.join("loose.txt"), b"loose").unwrap();
+    let pw = format!("-p{FIXTURE_PASSWORD}");
+    let mut plain = vec![
+        "plain", "seven", "tarball", "gz", "bz", "xz", "女巫", "split",
+    ];
+    for (name, args) in [
+        ("plain.zip", vec!["a", "-tzip"]),
+        ("seven.7z", vec!["a", "-t7z"]),
+        ("tarball.tar", vec!["a", "-ttar"]),
+        ("女巫.zip", vec!["a", "-tzip"]),
+        ("split.7z", vec!["a", "-t7z", "-v100k"]),
+        ("enc-zip.zip", vec!["a", "-tzip", &pw]),
+        ("enc-7z.7z", vec!["a", "-t7z", &pw]),
+        ("enchead-7z.7z", vec!["a", "-t7z", &pw, "-mhe=on"]),
+    ] {
+        let mut args = args;
+        args.extend(["-bso0", "-bsp0"]);
+        pack(&tool, &args, &input.join(name), &content);
+    }
+    // Compressed tars: a tar, then gzip/bzip2/xz around it.
+    let tar = root.path().join("inner.tar");
+    pack(&tool, &["a", "-ttar", "-bso0", "-bsp0"], &tar, &content);
+    for (name, kind) in [
+        ("gz.tar.gz", "gzip"),
+        ("bz.tar.bz2", "bzip2"),
+        ("xz.tar.xz", "xz"),
+    ] {
+        let status = Process::new(&tool)
+            .args(["a", &format!("-t{kind}"), "-bso0", "-bsp0"])
+            .arg(input.join(name))
+            .arg(&tar)
+            .status()
+            .unwrap();
+        assert!(status.success(), "{name}");
+    }
+    // Damaged: a truncated zip and random bytes named .7z.
+    let whole = fs::read(input.join("plain.zip")).unwrap();
+    fs::write(input.join("truncated.zip"), &whole[..whole.len() / 2]).unwrap();
+    fs::write(input.join("garbage.7z"), vec![0x5au8; 300]).unwrap();
+    let rar = rar_exe();
+    if let Some(rar) = &rar {
+        let hp = format!("-hp{FIXTURE_PASSWORD}");
+        for (name, args) in [
+            ("rar5.rar", vec!["a", "-r", "-idq"]),
+            ("vol.rar", vec!["a", "-r", "-idq", "-v100k"]),
+            ("enc-rar.rar", vec!["a", "-r", "-idq", &pw]),
+            ("enchead-rar.rar", vec!["a", "-r", "-idq", &hp]),
+        ] {
+            pack(rar, &args, &input.join(name), &content);
+        }
+        plain.extend(["rar5", "vol"]);
+        assert!(input.join("vol.part2.rar").is_file());
+    } else {
+        eprintln!("Rar.exe not found: RAR fixtures skipped");
+    }
+    assert!(input.join("split.7z.002").is_file());
+    let output = root.path().join("output");
+    fs::create_dir(&output).unwrap();
+    let config = Config {
+        auto_extract: true,
+        sevenzip: tool.clone(),
+        ..matrix_config(
+            input.clone(),
+            output.clone(),
+            "".into(),
+            false,
+            false,
+            false,
+        )
+    };
+    let checkpoint = root.path().join("session.json");
+    let engine = Engine::with_power(checkpoint.clone(), Box::new(RecordedPower::default()));
+    let started = Instant::now();
+    engine.commands.send(Command::Plan(config)).unwrap();
+    let ready = wait_for(&engine, |s| s.state == BatchState::Ready);
+    // Encrypted archives fail at once instead of waiting at a password prompt.
+    assert!(
+        started.elapsed() < Duration::from_secs(30),
+        "{:?}",
+        started.elapsed()
+    );
+    let state = |name: &str| {
+        let job = ready
+            .archives()
+            .find(|j| j.input.file_name().unwrap().to_string_lossy() == name)
+            .unwrap_or_else(|| panic!("no archive job for {name}"));
+        (job.state.clone(), job.failure)
+    };
+    for name in [
+        "plain.zip",
+        "seven.7z",
+        "tarball.tar",
+        "gz.tar.gz",
+        "bz.tar.bz2",
+        "xz.tar.xz",
+        "女巫.zip",
+        "split.7z.001",
+    ] {
+        assert_eq!(state(name), (JobState::Completed, None), "{name}");
+    }
+    let mut encrypted = vec!["enc-zip.zip", "enc-7z.7z", "enchead-7z.7z"];
+    if rar.is_some() {
+        assert_eq!(state("rar5.rar"), (JobState::Completed, None));
+        assert_eq!(state("vol.part1.rar"), (JobState::Completed, None));
+        encrypted.extend(["enc-rar.rar", "enchead-rar.rar"]);
+    }
+    for name in &encrypted {
+        let (job, failure) = state(name);
+        assert!(matches!(job, JobState::Failed(_)), "{name}: {job:?}");
+        assert_eq!(failure, Some(ArchiveFailure::PasswordRequired), "{name}");
+    }
+    for name in ["truncated.zip", "garbage.7z"] {
+        assert_eq!(state(name).1, Some(ArchiveFailure::Corrupt), "{name}");
+    }
+    assert_eq!(
+        ready.archives().count(),
+        plain.len() + encrypted.len() + 2,
+        "one job per archive, volumes included"
+    );
+    engine.commands.send(Command::Resume).unwrap();
+    let finished = wait_for(&engine, |s| s.state == BatchState::Finished);
+    assert_eq!(finished.failed(), encrypted.len() + 2);
+    drop(engine);
+    let mut expected = BTreeMap::new();
+    expected.insert("loose.txt".to_owned(), Some("loose".to_owned()));
+    for name in &plain {
+        expected.insert(name.to_string(), None);
+        for relative in files.keys() {
+            let mut path = PathBuf::from(name);
+            for part in Path::new(relative).parent().unwrap().iter() {
+                path.push(part);
+                expected.insert(path.to_string_lossy().replace('\\', "/"), None);
+            }
+            expected.insert(format!("{name}/{relative}"), Some(String::new()));
+        }
+    }
+    let actual: BTreeMap<_, _> = walkdir::WalkDir::new(&output)
+        .min_depth(1)
+        .into_iter()
+        .map(Result::unwrap)
+        .map(|e| {
+            let relative = e.path().strip_prefix(&output).unwrap();
+            let relative = relative.to_string_lossy().replace('\\', "/");
+            if e.file_type().is_file() {
+                let (_, inner) = relative.split_once('/').unwrap_or(("", &relative));
+                if let Some(bytes) = files.get(inner) {
+                    assert_eq!(&fs::read(e.path()).unwrap(), bytes, "{relative}");
+                    return (relative, Some(String::new()));
+                }
+                (
+                    relative,
+                    Some(String::from_utf8(fs::read(e.path()).unwrap()).unwrap()),
+                )
+            } else {
+                (relative, None)
+            }
+        })
+        .collect();
+    assert_eq!(actual, expected);
+    let mut logged = String::new();
+    for file in fs::read_dir(root.path().join("logs")).unwrap() {
+        logged.push_str(&fs::read_to_string(file.unwrap().path()).unwrap());
+    }
+    logged.push_str(&fs::read_to_string(&checkpoint).unwrap());
+    assert!(!logged.contains(FIXTURE_PASSWORD));
+    assert!(logged.contains("archive_extraction_finished"));
+    assert!(logged.contains("archive_volume_consumed"));
+}
+
+/// The extraction step itself, bypassing the listing that already catches encryption: each
+/// encrypted fixture fails with exit code 2 and a password message within seconds, because
+/// of the empty `-p`. A password on stdin (the round-2 seam) extracts it.
+#[test]
+#[ignore]
+fn real_7zip_never_waits_for_a_password_and_takes_one_on_stdin() {
+    let root = tempfile::tempdir().unwrap();
+    let tool = seven_zip();
+    let (content, _) = archive_content(root.path());
+    let pw = format!("-p{FIXTURE_PASSWORD}");
+    let mut fixtures = vec![
+        ("enc.zip", archive::Format::Zip),
+        ("enc.7z", archive::Format::SevenZip),
+        ("enchead.7z", archive::Format::SevenZip),
+    ];
+    for (name, args) in [
+        ("enc.zip", vec!["a", "-tzip", &pw]),
+        ("enc.7z", vec!["a", "-t7z", &pw]),
+        ("enchead.7z", vec!["a", "-t7z", &pw, "-mhe=on"]),
+    ] {
+        let mut args = args;
+        args.extend(["-bso0", "-bsp0"]);
+        pack(&tool, &args, &root.path().join(name), &content);
+    }
+    if let Some(rar) = rar_exe() {
+        let hp = format!("-hp{FIXTURE_PASSWORD}");
+        pack(
+            &rar,
+            &["a", "-r", "-idq", &pw],
+            &root.path().join("enc.rar"),
+            &content,
+        );
+        pack(
+            &rar,
+            &["a", "-r", "-idq", &hp],
+            &root.path().join("enchead.rar"),
+            &content,
+        );
+        fixtures.extend([
+            ("enc.rar", archive::Format::Rar),
+            ("enchead.rar", archive::Format::Rar),
+        ]);
+    }
+    let run = |name: &str, format, password: Option<&archive::Secret>| {
+        let target = root
+            .path()
+            .join("out")
+            .join(format!("{name}-{}", password.is_some()));
+        let archive_path = root.path().join(name);
+        let extract = archive::Extract {
+            archive: &archive_path,
+            target: &target,
+            format,
+            password,
+        };
+        let started = Instant::now();
+        let mut process = archive::SevenZip.extract(&tool, &extract).unwrap();
+        while !process.done().unwrap() {
+            assert!(started.elapsed() < Duration::from_secs(20), "{name} waits");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let code = process.exit_code().unwrap();
+        (code, process.output(), started.elapsed(), target)
+    };
+    let secret = archive::Secret::new(FIXTURE_PASSWORD);
+    for (name, format) in fixtures {
+        let (code, output, elapsed, _) = run(name, format, None);
+        assert_eq!(code, Some(2), "{name}: {output}");
+        assert!(elapsed < Duration::from_secs(5), "{name}: {elapsed:?}");
+        let failure = archive::classify(code, &output);
+        assert_eq!(
+            failure.class,
+            ArchiveFailure::PasswordRequired,
+            "{name}: {output}"
+        );
+        let (code, output, _, target) = run(name, format, Some(&secret));
+        assert_eq!(code, Some(0), "{name}: {output}");
+        assert_eq!(
+            fs::read(target.join("photo.png")).unwrap(),
+            b"not really a png"
+        );
+        assert!(!output.contains(FIXTURE_PASSWORD));
+    }
+}
+
+/// Convert On with an archive holding a real PNG beside a loose one: both become JPEG, and
+/// the archive's folder is the first-level parent. Needs Python with Pillow and 7-Zip.
+#[test]
+#[ignore]
+fn real_7zip_convert_on_extracts_then_converts() {
+    let root = tempfile::tempdir().unwrap();
+    let tool = seven_zip();
+    let content = root.path().join("content");
+    fs::create_dir_all(content.join("Trip")).unwrap();
+    let input = root.path().join("input");
+    fs::create_dir(&input).unwrap();
+    let image = "from PIL import Image; import sys; [Image.new('RGB',(64,32),'blue').save(p) for p in sys.argv[1:]]";
+    assert!(
+        Process::new("python")
+            .args(["-c", image])
+            .arg(content.join("Trip/pic 2.png"))
+            .arg(content.join("cover.png"))
+            .arg(input.join("root.png"))
+            .status()
+            .unwrap()
+            .success()
+    );
+    fs::write(content.join("notes.txt"), b"not media").unwrap();
+    pack(
+        &tool,
+        &["a", "-tzip", "-bso0", "-bsp0"],
+        &input.join("相册.zip"),
+        &content,
+    );
+    let output = root.path().join("output");
+    fs::create_dir(&output).unwrap();
+    let config = Config {
+        auto_extract: true,
+        sevenzip: tool,
+        python: "python".into(),
+        rename: true,
+        ..matrix_config(input, output.clone(), "".into(), true, false, false)
+    };
+    let engine = Engine::with_power(
+        root.path().join("session.json"),
+        Box::new(RecordedPower::default()),
+    );
+    engine.commands.send(Command::Plan(config)).unwrap();
+    let ready = wait_for(&engine, |s| s.state == BatchState::Ready);
+    assert_eq!(
+        ready.jobs.iter().filter(|j| j.kind == Kind::Image).count(),
+        3
+    );
+    engine.commands.send(Command::Resume).unwrap();
+    let finished = wait_for(&engine, |s| s.state == BatchState::Finished);
+    assert_eq!(finished.failed(), 0, "{finished:?}");
+    drop(engine);
+    for published in ["root.jpg", "相册/相册 1.jpg", "相册/Trip/pic 2.jpg"] {
+        let path = output.join(published);
+        assert!(
+            Process::new("python")
+                .args(["-c", "from PIL import Image; import sys; assert Image.open(sys.argv[1]).format=='JPEG'"])
+                .arg(&path)
+                .status()
+                .unwrap()
+                .success(),
+            "{published}"
+        );
+    }
+    assert!(!output.join("相册/notes.txt").exists());
+    assert!(!output.join("相册.zip").exists());
 }

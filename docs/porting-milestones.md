@@ -6,8 +6,8 @@ This file orders the remaining port work. Behavior rules that already exist live
 never overwrite or auto-delete existing output, and keep Python only as the Pillow
 worker.
 
-Order is by value per effort. Milestone 6 is split into sub-milestones that
-can each land as their own commit with tests.
+Order is by value per effort. Milestone 6 lands in two rounds: extraction first, then
+the password vault.
 
 | # | Milestone | Size | Status |
 | --- | --- | --- | --- |
@@ -15,8 +15,8 @@ can each land as their own commit with tests.
 | 2 | Live video progress and ETA | Small–medium | Done (`d378e5d`) |
 | 3 | Restore video `creation_time` metadata | Medium | Done (`6078ca8`) |
 | 4 | Shut down when the batch finishes | Medium | Done (`6c58d46`) |
-| 5 | Convert Off (copy-only) | Large | Done |
-| 6 | Auto-extract archives and password vault | Largest | Not started |
+| 5 | Convert Off (copy-only) | Large | Done (`1908755`) |
+| 6 | Auto-extract archives and password vault | Largest | Round 1 done; round 2 (vault) next |
 
 Features deliberately not ported:
 
@@ -36,6 +36,18 @@ Known issues to fix separately (not part of a milestone):
   and only when the batch has videos (milestone 3). Validate them the same way, by
   running the tool before any folder is created, so a wrong path does not surface
   only when the first job starts.
+
+Planned UI improvement (after milestone 6 round 2):
+
+- **Queue grouped by first-level parent.** The overview lists one row per first-level
+  parent: each folder, each archive (its extraction and conversion merged into one row)
+  and a "Root files" row for files directly in the source. Each row shows its kind, a
+  small progress bar, `done/total`, status and failed count. Clicking a row drills into
+  that group's files, with a breadcrumb back (`‹ All folders / <name>`), also on Esc
+  and mouse back. The group header previews the output names (e.g. `→ Album A 1..100.jpg`).
+  The Images/Videos/Failed tabs stay as filters; Failed lists only groups with failures.
+  A **Show current** action next to "Now converting" opens the active group and file.
+  Later: per-group actions (retry failed in this folder, open its output folder).
 
 ---
 
@@ -242,7 +254,7 @@ in tests, not observed on a real machine, because running `shutdown /a` has side
 effects. Changing the system clock while a record exists can make the deadline and
 boot checks wrong.
 
-## 5. Convert Off (copy-only) — done (uncommitted)
+## 5. Convert Off (copy-only) — done
 
 ### Setting
 
@@ -421,63 +433,346 @@ Known limitations:
   read or write returns.
 - The queue lists files only; empty folders appear as a count.
 
-## 6. Auto-extract archives and password vault
+## 6. Auto-extract archives and password vault — round 1 done
 
-Legacy (`extract.py`, `password_vault.py`, [auto-extract.md](auto-extract.md)):
-`.zip/.7z/.rar/.tar*` archives in the input are extracted into per-archive folders in
-a staging area. Each archive is tried with no password, then every vault password in
-order. Failures are reported and the archive is skipped. The extracted tree then goes
-through the normal pipeline. The vault is `config/archive_passwords.json` (plain-text
-list, atomic save, created from the `.example` file).
+Milestone 6 lands in two rounds. Round 1 (this section) extracts archives without
+passwords: an encrypted archive is a visible failed item classified as
+**Password required**. Round 2 adds the password vault, password retries and the vault UI;
+its open work is listed at the end. Legacy behavior is described in
+[auto-extract.md](auto-extract.md) (`src/extract.py`, `src/main.py`).
 
-### 6a. Tool discovery and settings
+### Setting and tool
 
-- Rust owns the subprocesses. Use `7z.exe` (7-Zip) for zip/7z/tar and `UnRAR.exe` for
-  rar; the repo already ships `bin/UnRAR.exe`. Assess whether `7z.exe` alone covers
-  RAR5 well enough to drop UnRAR.
-- Add both paths to Advanced settings with discovery (bundled `bin/`, then
-  `%LOCALAPPDATA%`, then PATH). Validate them through a real extraction test, not just
-  an existence check.
+- `Config.auto_extract`, checkbox **Auto-extract archives** in a small **Archives** card
+  under Folders, locked with the rest of the setup. A fresh setup starts with it on, as
+  legacy did. Sessions without the field load with it off, so a restored queue keeps its
+  meaning. Nothing else depends on the default: without archives in the source root a
+  scan is unchanged, and no tool is checked.
+- `Config.sevenzip`, **7-Zip executable (7z.exe)** under **Advanced · conversion tools**.
+  Discovery: `bin\7z.exe` beside the app, then `7-Zip\7z.exe` under `%ProgramFiles%`,
+  `%ProgramW6432%` and `%ProgramFiles(x86)%`, then `%LOCALAPPDATA%\Programs\7-Zip` and
+  `%LOCALAPPDATA%\7-Zip`, then PATH (inherited plus the registry user/machine PATH).
+  Sessions without the field load with the discovered tool.
+- 7-Zip handles every format: zip, 7z, rar (RAR4 and RAR5), tar, tar.gz, tar.bz2 and tar.xz.
+  UnRAR is not used. 7-Zip 26.06 on this machine lists `Rar` and `Rar5` under `7z i`, and
+  the opt-in tests extract RAR5 single and multi-volume archives and classify
+  header-encrypted RAR5.
+- The scan checks 7-Zip only when it found archives to extract, before any folder is
+  created: `7z i` must name 7-Zip and list every format the batch needs (`zip`, `7z`,
+  `Rar` + `Rar5`, `tar`, and `gzip`/`bzip2`/`xz` for compressed tars), and 7-Zip must
+  extract a 127-byte zip embedded in the app into a system temp folder with the same
+  arguments a batch uses. A failure refuses the scan ("7-Zip is needed to extract the N
+  archive(s) …, or turn off Auto-extract") and logs `archive_tool_checked` at ERROR.
 
-### 6b. Password vault in Rust
+### Flow and state
 
-- Read and write the same `config/archive_passwords.json` format, with atomic save and
-  creation from the `.example` file, so both apps share one vault during the
-  migration.
-- UI: a collapsible **Archive passwords** section, shown when Auto-extract is on, with
-  masked entries, add and remove.
-- **Never** put passwords in diagnostics logs, checkpoints, error messages or process
-  listings. Pass them to the tool through stdin or a switch that is not logged, and
-  log only "attempt N of M".
+Extract everything first, then plan once. The output stays untouched until publication,
+so plan before work still holds for the output.
 
-### 6c. Extraction phase and planning
+1. **Scan.** Archives directly in the source root are found (non-recursive, like legacy
+   `os.listdir`; regular files only, links ignored), by the legacy extensions `.zip .rar
+   .7z .tar .tar.gz .tar.bz2 .tar.xz` in any case, plus the volume names below. Their
+   folder names are checked (see Collisions). With at least one archive the session holds
+   only archive jobs (`Kind::Archive`), `Session.extracting` is set and the batch goes
+   straight to `Running`: the extraction phase. Without archives the scan plans as before.
+2. **Archive job.** `input` is the archive (the first volume), `volumes` the other
+   volumes, `staging` its own folder `<workspace>/extracted/<job UUID>`, and `output` the
+   first-level output folder `<output>/<folder name>`. The job is checkpointed like any
+   other; nothing is written into the source or the output.
+3. **Dispatch**, one archive at a time in the converter slot: the archive must still have
+   its scan size and modified time; a partial folder from a stop or crash is removed; then
+   `7z l -slt` (synchronous, 120 s timeout). Encrypted entries fail the archive as Password
+   required without extracting; entries that are links fail it as Corrupt; an unpacked size
+   that does not fit fails it before extraction. Then 7-Zip extracts.
+4. **Finish.** Exit code 0: the folder is verified (Safety below) and the archive is
+   `Completed` ("Extracted"). Otherwise the failure is classified, the folder removed and
+   the archive `Failed` with its class in `Job.failure`. A failed archive never blocks the
+   others.
+5. **Plan.** When no archive is pending, `planner::plan_files` plans the source tree plus
+   every extracted folder, which acts as a first-level folder named after its archive.
+   Videos then need ffprobe/ffmpeg as before. The queue becomes `Ready` with the archive
+   jobs first and the files after them; Start converts or copies as before. A queue whose
+   only result is failed archives still becomes Ready, so they are visible.
+6. **Plan error after extraction** (an extracted file collides with an existing output,
+   a conversion name collision inside an archive, a missing preset or video tool, nothing
+   to convert): the extracted data is discarded, the queue returns to its state after the
+   scan (`Stopped`, archives pending again) and the error says so. Scan again after fixing
+   the cause.
 
-- Extraction runs before planning, inside the batch workspace (never in the input or
-  output folder). The planner then plans from the source tree plus the extracted
-  trees. Name each extracted folder after its archive, matching `_dest_name_for`.
-- Decide how extracted files count for Re-organize/Rename parents (legacy: the archive
-  folder acts as a first-level parent) and lock that down with fixtures.
-- Archives themselves are not copied or converted.
+`Session.extracting` (serde default false) distinguishes the phase; the states are the
+existing ones. **Pause** waits for the current archive and then pauses; Resume continues
+with the next archive. **Force stop** reaps 7-Zip through the job object, removes that
+archive's folder and requeues it. Closing the app does the same. After a crash the
+checkpoint holds the archive as Running; on load it becomes Pending, and its partial folder
+is removed when it is extracted again. A Completed archive whose folder vanished while the
+session was still extracting is extracted again. **Edit setup** removes the workspace and
+returns the queue to its state after the scan, so Restore queue and Resume extract again.
 
-### 6d. Password retry and failure reporting
+A successful batch removes the whole workspace, extracted folders included. A finished
+batch keeps it only while Retry failed can still do something.
 
-- Per archive: no password, then each vault entry. Classify "wrong password" versus
-  "corrupt or unsupported" from the tool's exit code. Stop retrying on corruption.
-- A failed archive becomes a visible failed item (Failed tab, with a retry after
-  adding a password) and does not block the rest of the batch.
+### 7-Zip invocation
 
-### 6e. Pause, resume and recovery
+| Run | Arguments |
+| --- | --- |
+| Check | `7z i`, then `x -bsp1 -y -aou -bb0 -bso1 -bse2 -sccUTF-8 -p -o<temp>\out -- probe.zip` |
+| List | `l -slt -sccUTF-8 -p -- <archive>` |
+| Extract | `x -bsp1 -y -aou -bb0 -bso1 -bse2 -sccUTF-8 -p -o<extracted\job> -- <archive>` |
+| Compressed tar | `x -so -t<gzip\|bzip2\|xz> -bsp2 -bse2 -sccUTF-8 -p -- <archive>` piped into `x -si -ttar -bsp0 -y -aou -bb0 -bso1 -bse2 -sccUTF-8 -p -o<extracted\job>` |
 
-- Extraction becomes checkpointed jobs, e.g. `Kind::Archive`, in the session. Pause
-  waits for the current archive. Stop kills the extractor through the existing job
-  object and removes its partial folder. Restore re-extracts unfinished archives.
-- Planning for an archive's contents happens after it finishes. Define how a session
-  grows its job list mid-batch, or extract everything first and plan once (simpler;
-  recommended for the first version).
+- Stdin is null (the pipe's second process reads the first one's output), no console
+  window, all processes in one kill-on-close job object, output drained into the bounded
+  tail. A compressed tar needs the pipe: `7z x a.tar.gz` only removes the gzip layer and
+  writes `a.tar`, and chained types (`-ttar.gz`, `-tgzip.tar`) are not supported for
+  extraction. The pipe's exit code is the first non-zero one, upstream first, because a
+  damaged gzip gave the unpacking side a short stream that it accepted with exit code 0.
+- `-p` with nothing after it is an explicit empty password. Without it, 7-Zip asks for the
+  password on stdin: with an open stdin it was still waiting after 5 s; with stdin closed it
+  exits 255 ("Break signaled"). With `-p` every encrypted fixture fails in about 0.05 s.
+- `-aou` renames an entry whose name differs only in case from an earlier one
+  (`A.jpg`, `a.jpg`) instead of letting Windows overwrite it. `-sccUTF-8` keeps CJK names
+  intact in the output used for messages. `--` ends switches, so an archive named `-x.zip`
+  is a file name.
+- Progress is the newest `NN%` in 7-Zip's progress output (`-bsp1`, or `-bsp2` of the
+  decompressing side), sent as `Event::Progress` (never checkpointed). A safety net stops
+  an extraction whose output has not grown for 30 minutes and fails it as Other.
+- Round 2 seam: `Extract.password` and `Archiver::list(…, password)` take an
+  `archive::Secret`. Its `Debug` prints `Secret(***)`; with a password the `-p` switch is
+  left out and the password is written to 7-Zip's stdin, which is then closed
+  (`Conversion::start_with_input`, `worker::capture(…, input, …)`). The arguments, which are
+  logged, never contain it. An opt-in test extracts each encrypted fixture that way.
 
-### 6f. Tests
+### Verified 7-Zip results (7-Zip 26.06 x64, generated fixtures)
 
-- Fixtures for each format, encrypted and plain, wrong password, corrupt archive,
-  Unicode names and an archive next to loose files. Add an opt-in end-to-end test that
-  needs the real tools, plus an assertion that no password appears in logs or the
-  checkpoint.
+| Archive | Exit code | Message (stderr) | Class |
+| --- | --- | --- | --- |
+| zip, 7z, rar (RAR5), tar, tar.gz/bz2/xz, `.7z.001`, `.partN.rar` | 0 | `Everything is Ok` | — |
+| zip or rar, entries encrypted | 2 | `ERROR: Wrong password : a.txt` (listing: `Encrypted = +`) | Password required |
+| 7z, entries encrypted | 2 | `ERROR: Data Error in encrypted file. Wrong password? : a.txt` | Password required |
+| 7z `-mhe=on`, rar `-hp` (encrypted headers) | 2 | `Cannot open encrypted archive. Wrong password?` (listing fails too) | Password required |
+| truncated zip | 2 | `ERRORS: Unexpected end of archive` | Corrupt |
+| random bytes named `.7z` | 2 | `Open ERROR: Cannot open the file as [7z] archive` / `Is not archive` | Corrupt |
+| `.partN.rar` with a volume missing | 2 | `Missing volume : vol.part3.rar`, `ERROR: Data Error : data.bin` | Corrupt |
+| `.7z.001` with a part missing | 2 | `Unexpected end of archive` | Corrupt |
+| damaged gzip in a `.tar.gz` | 2 (upstream) | `ERROR: Unexpected end of data : plain.tar` | Corrupt |
+| zip with trailing junk | 0 | — | — |
+
+Wrong passwords for zip and rar leave partly written files; the folder is always removed.
+RAR fixtures were made with `C:\Program Files\WinRAR\Rar.exe`; the opt-in tests skip them
+when it is missing.
+
+### Failure classes
+
+| Class | Label | When |
+| --- | --- | --- |
+| `PasswordRequired` | Password required | Listing shows encrypted entries, or the text has `Wrong password`, `encrypted archive` or `Enter password` (checked first: `Data Error in encrypted file` is a password case) |
+| `Corrupt` | Corrupt or unsupported | `Can't open as archive`, `Cannot open the file as`, `Is not archive`, `Unexpected end`, `Missing volume`, `Headers Error`, `Data Error`, `CRC Failed`, `Unsupported`, `Unconfirmed start`; a missing first volume; links in the archive; a path written outside its folder |
+| `ToolMissing` | 7-Zip missing | 7-Zip cannot be started (`NotFound` when listing or extracting) |
+| `Stopped` | Stopped | Exit code 255 not caused by this app (Force stop requeues instead) |
+| `Other` | Failed | Not enough space (checked or reported), exit code 8 (memory) or 7 (command line), no files in the archive, the archive changed since the scan, stalled, any other code |
+
+The queue message is the class sentence plus up to about 300 characters of 7-Zip's error
+lines; the log has the last 2000 characters of its output (`stderr_tail`).
+
+### Retry
+
+**Retry failed** extracts failed archives again only while no file has been converted,
+copied or attempted (`Session::replannable`: every file job Pending at its first step).
+That is the safety condition, so it holds in Ready, in a paused extraction, after a restore
+of a never-started queue, and after Force stop of the very first file. The failed archives
+become Pending, all file jobs are dropped and the files are planned again once the archives
+are done. In Ready the extraction starts at once (the queue returns to Ready); in a paused
+extraction it waits for Resume. Archives that were extracted are not extracted again.
+
+Once a file has been attempted, Retry failed only retries files; failed archives stay
+failed and a notice says to Edit setup and scan again. When failed archives are the only
+failures, the button is shown disabled with that explanation, and a finished batch removes
+its workspace because nothing can be retried.
+
+### Collisions and folder names
+
+The folder name follows legacy `_dest_name_for`: `.tar.gz`, `.tar.bz2` and `.tar.xz` are
+removed whole, other names as `os.path.splitext` splits them (`a.b.7z` → `a.b`). Volumes
+use the set's base (`x.part1.rar`, `x.7z.001` → `x`). The scan is refused, before anything is
+extracted, when a folder name:
+
+- equals (case-insensitively) a first-level entry of the source root, file or folder, that
+  is not itself part of an archive (`a.zip` beside a folder `A` or a file `a`);
+- equals another archive's folder name (`a.zip` and `a.7z`, `x.tar.gz` and `x.part1.rar`);
+- is not a valid Windows folder name (`CON.zip`, `name..zip` → `name.`), or is empty.
+
+The error names both entries; `archive_collision_rejected` is logged. Renaming one of them,
+or turning off Auto-extract, resolves it. A non-destructive automatic rename (for example
+`a (archive)`) was not chosen: it would change the album name that Rename uses for numbering,
+silently. An existing folder of that name in the output is reused like any output folder;
+each file in it is still checked for no-overwrite.
+
+### Multi-volume archives
+
+| Pattern | First volume | Other volumes |
+| --- | --- | --- |
+| `name.partN.rar` (any case, `part01` style too) | number 1 | the other numbers |
+| `name.7z.NNN`, `name.zip.NNN` (3+ digits) | `.001` | the other numbers |
+| `name.rNN` beside `name.rar` (RAR4 naming) | `name.rar` | `.r00`, `.r01`, … |
+| `name.zNN` beside `name.zip` (split zip) | `name.zip` | `.z01`, … |
+
+7-Zip opens the first volume and reads the others itself. The other volumes are consumed:
+not extracted on their own, not copied, logged as `archive_volume_consumed`, and shown in
+the archive's details. A set without its first volume is a failed item (Corrupt, "The first
+volume x.part1.rar … is missing") without running 7-Zip; its volumes are not copied either.
+`.rNN` without `name.rar` and `.zNN` without `name.zip` are ordinary files. The last two rows
+are grouped by name only: Rar 7 no longer writes RAR4 volume names and 7-Zip cannot write
+`.z01` splits, so no real-tool fixture covers them.
+
+### Planning rules
+
+- Each extracted folder is a first-level folder named after its archive, as legacy staged
+  it: Re-organize flattens its children into it, Rename numbers its direct files from 1
+  (`photos/photos 1.jpg`). Locked down against the legacy modules (Tests).
+- Archives in the source root that are extracted (or fail) are never planned themselves,
+  nor their volumes. With Auto-extract off, and in subfolders, archives are ordinary files:
+  copied in Convert Off, skipped as non-media when converting.
+- Nested archives inside extracted content are ordinary files (legacy did not extract them).
+- System files inside archives are skipped in Convert Off like any other system file; they
+  appear in the skipped list as `<folder>/…/Thumbs.db`.
+- File jobs from an archive carry `Job.archive` (the archive job's ID); their `input` lies in
+  its extraction folder. Session load accepts only inputs below the folder of an archive job
+  of the same session.
+
+### Safety
+
+- 7-Zip itself writes `../x`, `C:/x` and `/x` entries inside the target (`escape.txt`,
+  `C_/abs.txt`, `rooted.txt`) and ignores tar links whose target contains `..` ("Dangerous
+  link path was ignored", exit 2). It does try to create other links: an absolute tar
+  symlink, a zip symlink entry and a RAR junction each gave "Cannot create symbolic link :
+  A required privilege is not held by the client" here, and would be created for an
+  administrator or with Developer Mode. Therefore:
+  - the listing rejects archives whose entries are links: `Symbolic Link` or `Hard Link`
+    set, a Unix mode starting with `l`, Windows attribute `L`, or `Link:` in
+    `Characteristics` (Corrupt, "contains links (…)"), before anything is extracted;
+  - after a successful run the folder is walked without following links: any symbolic
+    link, junction or other reparse point fails the archive, and any entry beside the
+    archive's folder in `extracted` (only job folders belong there) is removed and fails it;
+  - removal never follows links (`remove_dir_all` removes a junction, not its target; a
+    unit test checks a junction to an outside folder).
+- Free space: the listing's unpacked size plus 64 MB must be free on the workspace volume
+  (`fs2::available_space`), else the archive fails as Other with both sizes
+  (`archive_space_check_failed`).
+
+### UI
+
+- Archives card with the checkbox and a tooltip; 7-Zip path under Advanced.
+- Queue: archive rows with a violet **ARC** badge, "into folder <name>", and the labels
+  Pending, **Extracting 42%**, **Extracted**, or the failure label (**Password required**,
+  **Corrupt or unsupported**, **7-Zip missing**, **Stopped**, **Failed**). Details show the
+  archive and target folder, the volumes, and the error. A file from an archive shows
+  `From <archive> › <path inside>`. Images and Videos tabs list no archives; Failed lists
+  failed archives.
+- During extraction the summary counts **ARCHIVES TO EXTRACT**, the progress line says
+  "N of M archives extracted or failed · Now extracting: x.tar.bz2 · 32%", and the action bar
+  "Extracting archives" with Pause and Force stop. The Force stop window says the partly
+  extracted folder is removed and offers **Keep extracting**. Ready with failed archives
+  explains Retry failed. Screenshots of the setup, an extraction in progress and a failed
+  Password required item were checked with a temporary `LOCALAPPDATA`.
+
+### Intentional divergence from legacy
+
+- Legacy merged extracted trees into `temp` with `copytree(dirs_exist_ok=True)`, so an
+  archive named like a source folder, or two archives with one name, merged silently. Rust
+  refuses the scan.
+- Legacy Convert Off with Auto-Extract copied the input with
+  `ignore_patterns(*ARCHIVE_EXTENSIONS)`, which dropped every archive anywhere in the tree.
+  Rust drops only the root archives it extracts (or failed to extract) and their volumes;
+  archives in subfolders, nested ones and all archives with Auto-extract off are copied.
+- Legacy treated each `.partN.rar` as an archive of its own, with its own folder (`x.part1`,
+  `x.part2`, …), and copied `.7z.001` files as ordinary files. Rust groups volumes.
+- Legacy extracted during the run, into a shared `temp_extract` in the app folder, after the
+  output had been chosen but before anything was planned. Rust extracts into the batch
+  workspace, then plans, and shows the result before Start.
+- Legacy `tarfile.extractall` (Python 3.12, no filter) created the links of a tar archive,
+  and both it and `zipfile` wrote a case-only duplicate over the earlier file. Rust refuses
+  archives with links and renames duplicates (`-aou`).
+- Legacy tried the vault passwords; round 1 tries none. Legacy needed UnRAR for rar; Rust
+  uses 7-Zip.
+- An archive named only `.tar.gz` (empty folder name) extracted into the staging root in
+  legacy; Rust refuses it. `.tgz` is not an archive in either (legacy list).
+- Like legacy, an archive without files fails ("contains no files") and a failed archive is
+  not copied.
+
+### Tests
+
+- `archive.rs` unit tests: legacy folder names and formats; root-only discovery with
+  `partN`/`part01`, `.001`, `.rNN`, `.zNN` grouping and a missing first volume; collisions
+  with root files and folders (case-insensitive), between archives, and invalid names; the
+  exact never-prompt arguments, the pipe arguments, and that a `Secret` appears in neither
+  arguments nor `Debug`; listing parsing (counts, sizes, encryption, tar/zip/RAR links) from
+  verbatim 7-Zip output; classification of every verified message; progress parsing; the
+  space margin; post-extraction verification (stray file, junction, empty archive); the
+  `7z i` format list; `NotFound` detection.
+- Planner: archives become first-level folders with Rename numbering, nested and subfolder
+  archives as files, system files inside archives skipped, a failed archive's files left
+  out, Auto-extract off; a batch of only failed archives; collisions refused before anything
+  is created; a set without its first volume.
+- Engine, with a fake `archive::Archiver` (the 7-Zip seam, like `metadata::Media`): scan →
+  extraction → plan → Ready → Start → output, with the tool check only for archives;
+  encrypted (listing and headers) and damaged archives as failed items while the rest
+  completes; retry before Start re-extracting only the failed archive and planning anew, and
+  the notice after Start; progress events, Pause waiting, Force stop removing the folder and
+  a restore extracting again; a crash with a partial folder; the scan refused when 7-Zip
+  fails its check (nothing created); a missing tool, links, a path escape and a full disk;
+  the stall safety net; volumes consumed; a plan error after extraction discarding the
+  extracted data; Edit setup returning to the pre-extraction queue. Model/session: old
+  sessions load without extraction and write no new fields for other jobs; archive sessions
+  round-trip; an extracted file must name an archive of its session.
+- `tests-rust/pipeline.rs`, `auto_extract_matrix_matches_the_legacy_modules`: all eight
+  Convert × Re-organize × Rename combinations with `photos.zip` (CJK, nested archive, natural
+  numbers, a video, a subfolder) and `月.tar.gz` beside loose files, a source folder and an
+  archive in a subfolder. The reference runs the real legacy `auto_extract_archives` and the
+  `main.py` copy/convert steps, then `reorganize_files`/`rename_files`. Rust plans through the
+  engine (Convert On compares the plan; Convert Off runs the batch and compares the output
+  tree). This test extracts with Python's `zipfile`/`tarfile` through the seam so it needs
+  no 7-Zip; `real_7zip_auto_extract_matrix_matches_the_legacy_modules` repeats it with 7-Zip.
+  Only difference: `Nested/deep.zip`, copied by Rust and dropped by legacy.
+- Opt-in, real 7-Zip (`cargo test --test pipeline -- --ignored real_7zip`):
+  every format and failure above through the engine with the CJK archive name `女巫.zip`,
+  CJK names inside, a loose file, the Convert Off batch and its output tree byte for byte,
+  plus that the fixture password appears in no log or checkpoint; encrypted fixtures
+  failing within 5 s through the extraction step itself and extracting with the password on
+  stdin; Convert On extracting `相册.zip` and converting its PNGs with Pillow.
+
+### Known limitations
+
+- Listing and the space check run on the engine thread (up to 120 s); commands, including
+  Force stop, wait meanwhile. Listing is fast for zip, 7z and rar.
+- A compressed tar's listing shows only the inner tar, so its links are not seen in advance;
+  7-Zip still ignores `..` link targets and the post-check rejects any link, but a link
+  exists in the workspace while that archive extracts. The unpacked size is gzip's stored
+  size (modulo 4 GiB) or xz's; bzip2 reports none, so no space check.
+- Convert Off copies extracted files into staging again, so the workspace briefly needs about
+  twice the unpacked size; the space check covers the extraction only.
+- An error when planning after extraction discards the extracted data; fixing a tool path
+  means extracting again.
+- Progress is 7-Zip's percent for the current archive; no ETA.
+
+### Round 2
+
+- **Vault file**: read and write legacy `config/archive_passwords.json`
+  (`{"passwords": [...]}`, atomic save, created from `config/archive_passwords.example.json`
+  when missing), so both apps share one vault during the migration.
+- **Retries**: for an archive classified Password required, try each vault entry in order
+  with `Secret` on stdin, listing with the password first for header-encrypted archives;
+  stop on Corrupt; remove the folder between attempts; log only "attempt N of M".
+- **Vault UI**: a collapsible **Archive passwords** section under the Archives card when
+  Auto-extract is on: masked entries, add, remove.
+- **No password in logs, checkpoints, error messages or process listings**: the seam already
+  keeps it off command lines and out of `Debug`; round 2 must also keep it out of `JobState`
+  messages and of the vault's own diagnostics.
+- **Retry after Start**: every file of an archive lands below `<output>/<folder>/`, a name
+  reserved at the scan, and Re-organize and Rename count per first-level folder, so a late
+  archive could be planned on its own and appended without renumbering anything. Needed:
+  extraction while a batch is Paused or Finished, planning one archive's files against the
+  outputs already published, and keeping failed archives' workspace after finish. Open
+  question: offer it, or keep "before Start" and ask to rescan.
+- Open questions: should a vault password that worked be remembered per archive in the
+  session (it must not be written to the checkpoint)? Should Password required archives be
+  retried automatically after adding a password, or only through Retry failed?

@@ -1,3 +1,4 @@
+pub mod archive;
 pub mod diagnostics;
 pub mod engine;
 pub mod metadata;

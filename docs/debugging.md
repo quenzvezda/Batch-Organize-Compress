@@ -17,8 +17,9 @@ E:\Batch Rename - Mover\.batch-mover-temp\<batch UUID>\converted\<job UUID>.jpg
 
 A copy job (Convert off) stages as `<job UUID>.copy` in the same folder.
 
-`extracted` is a separate area in the same owned workspace, reserved for archive
-extraction. All conversion attempts finish before Finalizing publishes successful
+With Auto-extract, each archive of the source root is extracted into
+`extracted\<archive job UUID>\` in the same owned workspace before the queue is planned,
+and its files are converted or copied from there. All conversion attempts finish before Finalizing publishes successful
 jobs to their final destinations. Publication is per file, not an atomic whole-batch
 rename. A one-image batch can pass through staging and finalization too quickly to
 notice in Explorer. A paused batch preserves staging. Successful finalization cleans
@@ -43,8 +44,9 @@ Important events include commands received/applied, checkpoint state and counts,
 converter PID/executable/input/staging/output, conversion result, publication,
 cleanup result and engine errors. Converter progress output is not dumped on every
 frame. Conversion errors include the existing bounded diagnostic tail. Passwords
-and credentials must never be added to diagnostic fields when archive support is
-implemented. Paths and filenames are local debugging data; review before sharing.
+and credentials must never be added to diagnostic fields: the logged 7-Zip arguments never
+hold one (round 2 passes vault passwords on 7-Zip's stdin). Paths and filenames are local
+debugging data; review before sharing.
 
 Path confirmations emit `path_confirmation_requested` and
 `path_confirmation_answered` with a request UUID, the reviewed output and the
@@ -103,6 +105,28 @@ from the tick and pauses the batch. A scan with Convert off logs no
 `ehthumbs.db`, `.DS_Store`, any case), it logs `system_files_skipped` with the new batch
 ID, `count`, the first 50 `paths` relative to the source, `truncated` and the matched
 `names`. Filter with `-Event 'folder_*' -Json` or `-Event 'system_files_*' -Json`.
+
+Auto-extract: a scan that finds archives in the source root logs `archive_tool_checked`
+(`path`, `formats`, `error`; at ERROR the scan is refused) and, once the batch exists, one
+`archive_discovered` per archive (`archive`, `folder`, `extraction` folder, `format`,
+`bytes`, `volumes` counting the first) plus `archive_volume_consumed` for each further
+volume. A folder name that would merge with a source entry or another archive logs
+`archive_collision_rejected` (`archive`, `folder`, `with`, `with_archive`) before the
+`engine_error`. Each extraction logs `archive_extraction_started` (`converter_pid`,
+`executable`, `format`, `entries` and `unpacked_bytes` from the listing, `listed` false for
+a compressed tar whose listing shows only the inner tar, `free_bytes`, `volumes`, and the
+exact `args` and `upstream_args`), then `archive_extraction_finished` (`files`, `bytes`,
+`elapsed_ms`) or `archive_extraction_failed` (`class`: `PasswordRequired`, `Corrupt`,
+`ToolMissing`, `Stopped` or `Other`; `error`, the message shown in the queue; `exit_code`,
+null when the listing or a check failed before extraction or the stall timeout stopped
+7-Zip; the last 2000 characters of 7-Zip's output as `stderr_tail`; `partial_removed`).
+`archive_space_check_failed` (WARN) has `needed`, `available` and `workspace`. When every
+archive is done, `archives_planned` has `files`, `extracted`, `failed` and `folders`; a plan
+error at that point is an `engine_error` saying the extracted files were discarded. Retry
+failed that extracts again logs `archive_retry_replan` (`archives`). Force stop and closing
+use the converter events: `converter_stop_requested`, `converter_reaped`, and
+`partial_removed_requeued` whose `partial` is the archive's folder. Extraction progress
+reaches the GUI only. Filter with `-Event 'archive*' -Json`.
 
 With **Keep original modified time** on, `output_published` has
 `keep_modified_time: true`. `modified_time_failed` (WARN) means that output was still

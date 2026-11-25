@@ -15,6 +15,7 @@ pub struct Locations {
     pub handbrake: PathBuf,
     pub ffprobe: PathBuf,
     pub ffmpeg: PathBuf,
+    pub sevenzip: PathBuf,
 }
 
 fn root_for(executable: &Path) -> PathBuf {
@@ -57,6 +58,7 @@ pub fn discover() -> Result<Locations> {
         data.join("rust-session.json")
     };
     let paths = search_paths();
+    let sevenzip = find_sevenzip(&root, &paths);
     Ok(Locations {
         root,
         checkpoint,
@@ -65,6 +67,7 @@ pub fn discover() -> Result<Locations> {
         handbrake: find_tool("HandBrakeCLI", &paths),
         ffprobe: find_tool("ffprobe", &paths),
         ffmpeg: find_tool("ffmpeg", &paths),
+        sevenzip,
     })
 }
 
@@ -76,6 +79,37 @@ pub fn ffprobe() -> PathBuf {
 /// `ffmpeg` on the search path, or the bare name.
 pub fn ffmpeg() -> PathBuf {
     find_tool("ffmpeg", &search_paths())
+}
+
+/// `7z.exe` as `discover` finds it. Also the serde default for sessions written before
+/// archive support.
+pub fn sevenzip() -> PathBuf {
+    let root = env::current_exe()
+        .map(|exe| root_for(&exe))
+        .unwrap_or_else(|_| PathBuf::from("."));
+    find_sevenzip(&root, &search_paths())
+}
+
+/// 7-Zip's console `7z.exe`: a copy bundled in `bin`, then the standard 7-Zip installs under
+/// Program Files and the user's local programs, then the search path. The bare name when
+/// none exists, so the scan-time check reports it.
+fn find_sevenzip(root: &Path, paths: &[PathBuf]) -> PathBuf {
+    let executable = if cfg!(windows) { "7z.exe" } else { "7z" };
+    let mut candidates = vec![root.join("bin").join(executable)];
+    for variable in ["ProgramFiles", "ProgramW6432", "ProgramFiles(x86)"] {
+        if let Some(folder) = env::var_os(variable) {
+            candidates.push(PathBuf::from(folder).join("7-Zip").join(executable));
+        }
+    }
+    if let Some(local) = env::var_os("LOCALAPPDATA") {
+        let local = PathBuf::from(local);
+        candidates.push(local.join("Programs").join("7-Zip").join(executable));
+        candidates.push(local.join("7-Zip").join(executable));
+    }
+    candidates
+        .into_iter()
+        .find(|p| p.is_file())
+        .unwrap_or_else(|| find_tool("7z", paths))
 }
 
 fn search_paths() -> Vec<PathBuf> {
@@ -146,6 +180,32 @@ mod tests {
         let debug = temp.path().join("target/debug");
         fs::create_dir_all(&debug).unwrap();
         assert_eq!(root_for(&debug.join("batch-mover.exe")), temp.path());
+    }
+    #[test]
+    fn sevenzip_prefers_the_bundled_copy_then_installs_then_path() {
+        let temp = tempfile::tempdir().unwrap();
+        let name = if cfg!(windows) { "7z.exe" } else { "7z" };
+        let on_path = temp.path().join("path dir");
+        fs::create_dir(&on_path).unwrap();
+        fs::write(on_path.join(name), b"fixture").unwrap();
+        let root = temp.path().join("app");
+        fs::create_dir_all(root.join("bin")).unwrap();
+        let found = find_sevenzip(&root, std::slice::from_ref(&on_path));
+        // Without a bundled copy: an installed 7-Zip if this machine has one, else PATH.
+        assert!(found.ends_with(name), "{}", found.display());
+        fs::write(root.join("bin").join(name), b"bundled").unwrap();
+        assert_eq!(
+            find_sevenzip(&root, &[on_path]),
+            root.join("bin").join(name)
+        );
+        let nowhere = temp.path().join("empty");
+        fs::create_dir(&nowhere).unwrap();
+        let bare = find_sevenzip(&nowhere, &[]);
+        assert!(
+            bare == Path::new("7z") || bare.ends_with(name),
+            "{}",
+            bare.display()
+        );
     }
     #[test]
     fn executable_lookup_preserves_spaces() {

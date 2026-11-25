@@ -1,5 +1,12 @@
 # Auto-Extract Archives
 
+> **Legacy Python app only.** This page describes `src/extract.py` and `src/main.py`. The
+> Rust app extracts with 7-Zip into the batch workspace, plans afterwards, and has no
+> password vault yet (round 1 of milestone 6). Its behavior, the verified 7-Zip results and
+> the divergences from this page are in
+> [porting-milestones.md](porting-milestones.md#6-auto-extract-archives-and-password-vault--round-1-done)
+> and [rust-engine.md](rust-engine.md#auto-extract-archives).
+
 ## Overview
 
 When the input folder contains archive files (`.zip`, `.7z`, `.rar`, `.tar` and

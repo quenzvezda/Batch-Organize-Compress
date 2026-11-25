@@ -26,15 +26,21 @@ enum Task {
 
 struct Process {
     child: Child,
+    /// The first process of a pipeline, whose stdout feeds `child`'s stdin (a compressed tar:
+    /// one 7-Zip decompresses, the other unpacks the tar). Same job object and output tail.
+    upstream: Option<Child>,
     #[cfg(windows)]
     job: Option<std::os::windows::io::OwnedHandle>,
     tail: Arc<Mutex<VecDeque<u8>>>,
+    /// Bytes of output received so far, to notice a tool that stopped making progress.
+    received: Arc<AtomicU64>,
     readers: Vec<thread::JoinHandle<()>>,
 }
 
 fn drain(
     mut stream: impl Read + Send + 'static,
     tail: Arc<Mutex<VecDeque<u8>>>,
+    received: Arc<AtomicU64>,
 ) -> thread::JoinHandle<()> {
     thread::spawn(move || {
         let mut bytes = [0; 2048];
@@ -42,6 +48,7 @@ fn drain(
             if n == 0 {
                 break;
             }
+            received.fetch_add(n as u64, Ordering::Relaxed);
             if let Ok(mut buffer) = tail.lock() {
                 buffer.extend(&bytes[..n]);
                 while buffer.len() > 16384 {
@@ -63,6 +70,7 @@ impl Conversion {
     pub fn spawn(job: &Job, config: &Config) -> Result<Self> {
         let mut command = match job.kind {
             Kind::Copy => return Copy::start(job).map(|copy| Self(Task::Copy(copy))),
+            Kind::Archive => anyhow::bail!("Archives are extracted through archive::Archiver"),
             Kind::Image => {
                 let mut c = Command::new(&config.python);
                 c.args(["-u", "-c", PILLOW]).stdin(Stdio::piped());
@@ -111,10 +119,35 @@ impl Conversion {
     pub fn start(command: &mut Command) -> Result<Self> {
         Process::start(command).map(|p| Self(Task::Process(p)))
     }
-    /// True once the process exited or the copy ended; `finish` then collects the result.
+    /// Like `start`, with `input` written to the process's stdin, which is then closed. For a
+    /// secret that must not appear on the command line; a second read gets end of input.
+    pub fn start_with_input(command: &mut Command, input: &[u8]) -> Result<Self> {
+        let mut process = Process::start(command.stdin(Stdio::piped()))?;
+        let written = match process.child.stdin.take() {
+            Some(mut stdin) => stdin.write_all(input).and_then(|_| stdin.flush()),
+            None => Err(std::io::ErrorKind::BrokenPipe.into()),
+        };
+        if let Err(error) = written {
+            let _ = process.stop();
+            return Err(error).context("Cannot pass input to the process");
+        }
+        Ok(Self(Task::Process(process)))
+    }
+    /// Run `upstream | downstream` as one task: `upstream`'s stdout becomes `downstream`'s
+    /// stdin. Both share the job object, so stopping ends both; both outputs go to the tail.
+    /// `upstream` must have its stdin set; `downstream`'s stdin is replaced.
+    pub fn pipe(upstream: &mut Command, downstream: &mut Command) -> Result<Self> {
+        Process::pipe(upstream, downstream).map(|p| Self(Task::Process(p)))
+    }
+    /// True once the process (every process of a pipeline) exited or the copy ended;
+    /// `finish` then collects the result.
     pub fn done(&mut self) -> Result<bool> {
         match &mut self.0 {
-            Task::Process(p) => Ok(p.child.try_wait()?.is_some()),
+            Task::Process(p) => Ok(p.child.try_wait()?.is_some()
+                && match &mut p.upstream {
+                    Some(upstream) => upstream.try_wait()?.is_some(),
+                    None => true,
+                }),
             Task::Copy(c) => Ok(c.worker.as_ref().is_none_or(|w| w.is_finished())),
         }
     }
@@ -134,11 +167,43 @@ impl Conversion {
             .map(|v| String::from_utf8_lossy(&v.iter().copied().collect::<Vec<_>>()).into_owned())
             .unwrap_or_default()
     }
+    /// Bytes of output the process has written so far; 0 for a copy.
+    pub fn output_len(&self) -> u64 {
+        match &self.0 {
+            Task::Process(p) => p.received.load(Ordering::Relaxed),
+            Task::Copy(_) => 0,
+        }
+    }
+    /// Wait for the process (every process of a pipeline) and collect its output. The exit
+    /// code of a pipeline is the first one that is not 0, upstream first: a failed
+    /// decompression hands the unpacking side a short stream that it may accept. `None`
+    /// when a process ended without a code.
+    pub fn exit_code(&mut self) -> Result<Option<i32>> {
+        let Task::Process(process) = &mut self.0 else {
+            anyhow::bail!("A copy has no exit code");
+        };
+        let upstream = match &mut process.upstream {
+            Some(upstream) => Some(upstream.wait()?.code()),
+            None => None,
+        };
+        let status = process.child.wait()?;
+        for reader in process.readers.drain(..) {
+            let _ = reader.join();
+        }
+        Ok(match upstream {
+            Some(code) if code != Some(0) => code,
+            _ => status.code(),
+        })
+    }
     pub fn finish(&mut self, kind: Kind, id: uuid::Uuid) -> Result<()> {
         let process = match &mut self.0 {
             Task::Process(p) => p,
             Task::Copy(c) => return c.finish(),
         };
+        if let Some(upstream) = &mut process.upstream {
+            let status = upstream.wait()?;
+            ensure!(status.success(), "The first process exited with {status}");
+        }
         let status = process.child.wait()?;
         for reader in process.readers.drain(..) {
             let _ = reader.join();
@@ -173,34 +238,100 @@ impl Conversion {
     }
 }
 
+/// Hide the console window a console tool would otherwise open.
+fn no_window(command: &mut Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x08000000); // CREATE_NO_WINDOW
+    }
+    #[cfg(not(windows))]
+    let _ = command;
+}
+
 impl Process {
-    fn start(command: &mut Command) -> Result<Self> {
-        command.stdout(Stdio::piped()).stderr(Stdio::piped());
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            command.creation_flags(0x08000000); // No extra console window.
-        }
-        let child = command.spawn()?;
-        let tail = Arc::new(Mutex::new(VecDeque::new()));
-        let mut active = Self {
+    fn new(child: Child) -> Self {
+        Self {
             child,
+            upstream: None,
             #[cfg(windows)]
             job: None,
-            tail,
+            tail: Arc::new(Mutex::new(VecDeque::new())),
+            received: Arc::new(AtomicU64::new(0)),
             readers: Vec::new(),
-        };
+        }
+    }
+    fn start(command: &mut Command) -> Result<Self> {
+        command.stdout(Stdio::piped()).stderr(Stdio::piped());
+        no_window(command);
+        let mut active = Self::new(command.spawn()?);
         #[cfg(windows)]
         {
             active.job = Some(windows_job(&active.child)?);
         }
-        if let Some(stdout) = active.child.stdout.take() {
-            active.readers.push(drain(stdout, active.tail.clone()));
-        }
-        if let Some(stderr) = active.child.stderr.take() {
-            active.readers.push(drain(stderr, active.tail.clone()));
-        }
+        active.drain_child();
         Ok(active)
+    }
+    fn pipe(upstream: &mut Command, downstream: &mut Command) -> Result<Self> {
+        upstream.stdout(Stdio::piped()).stderr(Stdio::piped());
+        no_window(upstream);
+        let mut first = upstream.spawn()?;
+        // Reap `first` on every error below; closing the job alone would leave it unwaited.
+        let abandon = |first: &mut Child| {
+            let _ = first.kill();
+            let _ = first.wait();
+        };
+        #[cfg(windows)]
+        let job = match windows_job(&first) {
+            Ok(job) => job,
+            Err(error) => {
+                abandon(&mut first);
+                return Err(error);
+            }
+        };
+        let Some(stream) = first.stdout.take() else {
+            abandon(&mut first);
+            anyhow::bail!("Missing pipeline output");
+        };
+        downstream
+            .stdin(Stdio::from(stream))
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        no_window(downstream);
+        let child = match downstream.spawn() {
+            Ok(child) => child,
+            Err(error) => {
+                abandon(&mut first);
+                return Err(error.into());
+            }
+        };
+        let mut active = Self::new(child);
+        if let Some(stderr) = first.stderr.take() {
+            let reader = drain(stderr, active.tail.clone(), active.received.clone());
+            active.readers.push(reader);
+        }
+        active.upstream = Some(first);
+        #[cfg(windows)]
+        {
+            let assigned = assign(&job, &active.child);
+            active.job = Some(job);
+            if let Err(error) = assigned {
+                let _ = active.stop();
+                return Err(error);
+            }
+        }
+        active.drain_child();
+        Ok(active)
+    }
+    fn drain_child(&mut self) {
+        let streams: [Option<Box<dyn Read + Send>>; 2] = [
+            self.child.stdout.take().map(|s| Box::new(s) as _),
+            self.child.stderr.take().map(|s| Box::new(s) as _),
+        ];
+        for stream in streams.into_iter().flatten() {
+            let reader = drain(stream, self.tail.clone(), self.received.clone());
+            self.readers.push(reader);
+        }
     }
     fn stop(&mut self) -> Result<()> {
         // Close the process group first, including any descendants holding pipes.
@@ -208,15 +339,81 @@ impl Process {
         {
             self.job.take();
         }
-        if self.child.try_wait()?.is_none() {
-            self.child.kill()?;
+        for child in self.upstream.iter_mut().chain([&mut self.child]) {
+            if child.try_wait()?.is_none() {
+                child.kill()?;
+            }
+            child.wait()?;
         }
-        self.child.wait()?;
         for reader in self.readers.drain(..) {
             let _ = reader.join();
         }
         Ok(())
     }
+}
+
+/// Exit code and output of a short tool run, captured whole.
+#[derive(Debug, Clone)]
+pub struct Captured {
+    pub code: Option<i32>,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+/// Run a short tool invocation without a console window and capture its output. Stdin
+/// receives `input` and is then closed, or is closed from the start. A spawn failure keeps
+/// its `std::io::Error` (e.g. `NotFound`) as the error source. A run longer than `timeout`
+/// is killed and reported as an error.
+pub fn capture(
+    command: &mut Command,
+    input: Option<&[u8]>,
+    timeout: std::time::Duration,
+) -> Result<Captured> {
+    command
+        .stdin(if input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    no_window(command);
+    let program = command.get_program().to_string_lossy().into_owned();
+    let mut child = command
+        .spawn()
+        .with_context(|| format!("Cannot run {program}"))?;
+    if let (Some(input), Some(mut stdin)) = (input, child.stdin.take()) {
+        // A tool that exits without reading leaves a broken pipe; its exit code tells why.
+        let _ = stdin.write_all(input);
+    }
+    let read = |stream: Option<Box<dyn Read + Send>>| {
+        thread::spawn(move || {
+            let mut bytes = Vec::new();
+            if let Some(mut stream) = stream {
+                let _ = stream.read_to_end(&mut bytes);
+            }
+            String::from_utf8_lossy(&bytes).into_owned()
+        })
+    };
+    let stdout = read(child.stdout.take().map(|s| Box::new(s) as _));
+    let stderr = read(child.stderr.take().map(|s| Box::new(s) as _));
+    let started = Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if started.elapsed() > timeout {
+            let _ = child.kill();
+            let _ = child.wait();
+            anyhow::bail!("{program} did not finish within {}s", timeout.as_secs());
+        }
+        thread::sleep(std::time::Duration::from_millis(10));
+    };
+    Ok(Captured {
+        code: status.code(),
+        stdout: stdout.join().unwrap_or_default(),
+        stderr: stderr.join().unwrap_or_default(),
+    })
 }
 
 /// Bytes per read. Force stop waits for at most one buffer to be written.
@@ -323,6 +520,25 @@ impl Copy {
             let _ = worker.join();
         }
     }
+}
+
+/// Add another process to a kill-on-close job object.
+#[cfg(windows)]
+fn assign(job: &std::os::windows::io::OwnedHandle, child: &Child) -> Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    // SAFETY: both handles are valid and owned for the duration of the call.
+    let assigned = unsafe {
+        windows_sys::Win32::System::JobObjects::AssignProcessToJobObject(
+            job.as_raw_handle(),
+            child.as_raw_handle(),
+        )
+    };
+    ensure!(
+        assigned != 0,
+        "Cannot attach converter to job: {}",
+        std::io::Error::last_os_error()
+    );
+    Ok(())
 }
 
 #[cfg(windows)]
@@ -442,6 +658,19 @@ impl Conversion {
         )
         .unwrap()
     }
+    /// A process that prints `stdout` and then runs until stopped, like a tool in progress.
+    pub(crate) fn printing_fixture(stdout: &str) -> Self {
+        Self::start(
+            Command::new("python")
+                .args([
+                    "-c",
+                    "import sys,time; sys.stdout.write(sys.argv[1]); sys.stdout.flush(); time.sleep(30)",
+                ])
+                .arg(stdout)
+                .stdin(Stdio::null()),
+        )
+        .unwrap()
+    }
     pub(crate) fn sleeping_fixture() -> Self {
         let mut command = Command::new("python");
         command
@@ -456,13 +685,12 @@ impl Conversion {
         let child = command.spawn().unwrap();
         #[cfg(windows)]
         let job = Some(windows_job(&child).unwrap());
-        Self(Task::Process(Process {
-            child,
-            tail: Arc::new(Mutex::new(VecDeque::new())),
-            readers: Vec::new(),
-            #[cfg(windows)]
-            job,
-        }))
+        let mut process = Process::new(child);
+        #[cfg(windows)]
+        {
+            process.job = job;
+        }
+        Self(Task::Process(process))
     }
     /// A copy into `staging` of `total` bytes that arrive slowly (about 6 MB/s), so a test
     /// can stop it halfway.
@@ -582,6 +810,9 @@ mod tests {
             source_modified,
             step: Step::Convert,
             creation_time: None,
+            archive: None,
+            failure: None,
+            volumes: Vec::new(),
         }
     }
     /// Tool paths that cannot run: a copy must not need any of them.

@@ -18,6 +18,10 @@ pub struct Config {
     /// Writes `creation_time` into the encoded video.
     #[serde(default = "crate::runtime::ffmpeg")]
     pub ffmpeg: PathBuf,
+    /// Extracts the archives of an Auto-extract batch. Sessions written before archive
+    /// support load with the tool found by discovery.
+    #[serde(default = "crate::runtime::sevenzip")]
+    pub sevenzip: PathBuf,
     pub preset: PathBuf,
     /// Convert media to JPEG/MP4. Off copies every input file unchanged, as legacy Convert
     /// Off did. Sessions written before copy-only support load with it on.
@@ -25,6 +29,11 @@ pub struct Config {
     pub convert: bool,
     pub quality: u8,
     pub resolution: [u32; 2],
+    /// Extract the archives directly in the source folder before planning, each into a
+    /// first-level folder named after it. Sessions written before archive support load with
+    /// it off, so they keep their meaning; a fresh setup starts with it on, as legacy did.
+    #[serde(default)]
+    pub auto_extract: bool,
     #[serde(alias = "flatten")]
     pub reorganize: bool,
     pub rename: bool,
@@ -118,6 +127,39 @@ pub enum Kind {
     Video,
     /// Any file, media or not, published unchanged because Convert is off.
     Copy,
+    /// An archive in the source root, extracted into the batch workspace before planning. Its
+    /// `staging` is the extraction folder and its `output` the first-level output folder its
+    /// files go to. It is never published itself.
+    Archive,
+}
+
+/// Why an archive could not be extracted. Round 2 retries `PasswordRequired` with the
+/// passwords of the vault; the other classes are final until the cause is fixed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ArchiveFailure {
+    /// Encrypted, and no password or only wrong ones were given.
+    PasswordRequired,
+    /// Damaged, truncated, not an archive, a missing volume, or content that is refused for
+    /// safety (links).
+    Corrupt,
+    /// 7-Zip could not be started.
+    ToolMissing,
+    /// 7-Zip was ended by something other than this app before it finished.
+    Stopped,
+    /// Anything else: not enough space, no files in the archive, an unexpected exit code.
+    Other,
+}
+impl ArchiveFailure {
+    /// The short status shown on a failed archive in the queue.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::PasswordRequired => "Password required",
+            Self::Corrupt => "Corrupt or unsupported",
+            Self::ToolMissing => "7-Zip missing",
+            Self::Stopped => "Stopped",
+            Self::Other => "Failed",
+        }
+    }
 }
 
 /// Windows and macOS system files that a copy-only batch leaves out, in lower case. They
@@ -180,6 +222,17 @@ pub struct Job {
     /// `None` when the source has no tag or has not been read yet.
     #[serde(default)]
     pub creation_time: Option<String>,
+    /// For a file extracted from an archive: that archive's job. Its `input` lies in the
+    /// archive's extraction folder. Absent for source files and from older sessions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archive: Option<Uuid>,
+    /// For a failed archive: the failure class. The message is in `JobState::Failed`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure: Option<ArchiveFailure>,
+    /// For a multi-volume archive: the volumes after the first (`input`), which are part of
+    /// it and neither copied nor extracted on their own.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub volumes: Vec<PathBuf>,
 }
 impl Job {
     /// The source's modified time recorded at planning.
@@ -242,6 +295,12 @@ pub struct Session {
     /// Absent from older sessions; always empty when converting.
     #[serde(default)]
     pub skipped: Vec<PathBuf>,
+    /// True from an Auto-extract scan until every archive job is extracted or failed and
+    /// the files are planned; `jobs` then holds archive jobs only. The extraction runs as
+    /// `BatchState::Running` (Pause and Force stop work as for conversions) and ends in
+    /// Ready. Absent from older sessions, which never extract.
+    #[serde(default)]
+    pub extracting: bool,
 }
 
 impl Session {
@@ -255,6 +314,30 @@ impl Session {
         self.jobs
             .iter()
             .filter(|j| matches!(j.state, JobState::Failed(_)))
+            .count()
+    }
+    /// The archive jobs of an Auto-extract batch.
+    pub fn archives(&self) -> impl Iterator<Item = &Job> {
+        self.jobs.iter().filter(|j| j.kind == Kind::Archive)
+    }
+    /// True while no file has been converted, copied or attempted, so the files can be
+    /// planned again from scratch. Retrying a failed archive requires it: its files would
+    /// otherwise join a queue whose numbering and outputs are already in use.
+    pub fn replannable(&self) -> bool {
+        self.jobs
+            .iter()
+            .filter(|j| j.kind != Kind::Archive)
+            .all(|j| j.state == JobState::Pending && j.step == Step::Convert)
+    }
+    /// Failed jobs that Retry failed would queue again: failed files, and failed archives
+    /// while the files can still be planned again.
+    pub fn retryable(&self) -> usize {
+        let replannable = self.replannable();
+        self.jobs
+            .iter()
+            .filter(|j| {
+                matches!(j.state, JobState::Failed(_)) && (j.kind != Kind::Archive || replannable)
+            })
             .count()
     }
 }
@@ -313,6 +396,35 @@ mod tests {
         for name in ["desktop.ini.bak", "my thumbs.db", "DS_Store", "photo.png"] {
             assert!(!is_system_file(Path::new(name)), "{name}");
         }
+    }
+    #[test]
+    fn sessions_without_archive_fields_load_without_extraction() {
+        let session: Session = serde_json::from_value(serde_json::json!({
+            "version":2,"id":uuid::Uuid::nil(),"state":"Paused",
+            "jobs":[{"id":uuid::Uuid::nil(),"input":"C:/in/a.png","output":"C:/out/a.jpg",
+                "staging":"C:/temp/a.jpg","kind":"Image","state":"Pending",
+                "source_size":1,"source_modified":2}],
+            "config":{"input":"C:/in","output":"C:/out","python":"","handbrake":"",
+                "preset":"","quality":85,"resolution":[2000,2000],"reorganize":true,"rename":true}}))
+        .unwrap();
+        assert!(!session.extracting);
+        assert!(!session.config.auto_extract); // Keeps its meaning: no extraction.
+        assert!(session.config.sevenzip.to_string_lossy().contains("7z"));
+        let job = &session.jobs[0];
+        assert_eq!((job.archive, job.failure), (None, None));
+        assert!(job.volumes.is_empty());
+        // Files written for jobs without archives leave the new fields out.
+        let written = serde_json::to_value(job).unwrap();
+        for field in ["archive", "failure", "volumes"] {
+            assert!(written.get(field).is_none(), "{field}");
+        }
+        assert_eq!(serde_json::to_value(Kind::Archive).unwrap(), "Archive");
+        assert_eq!(
+            serde_json::to_value(ArchiveFailure::PasswordRequired).unwrap(),
+            "PasswordRequired"
+        );
+        assert!(session.replannable());
+        assert_eq!(session.retryable(), 0);
     }
     #[test]
     fn jobs_without_a_step_load_as_convert() {

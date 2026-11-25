@@ -12,7 +12,8 @@ documented in [debugging.md](debugging.md). Use Open logs in the GUI and
 
 Open `Batch Mover.exe` beside the README. Normal launches require no Cargo, Rust
 compiler, terminal or batch file. Python with Pillow, HandBrakeCLI, ffprobe and ffmpeg
-are still external conversion dependencies. Executable discovery checks the inherited PATH
+are still external conversion dependencies, and 7-Zip (`7z.exe`) extracts archives when
+Auto-extract is on. Executable discovery checks the inherited PATH
 and Windows user/machine PATH registry entries without changing the environment.
 
 To rebuild the executable after source changes, use `start-rust.bat --build`
@@ -81,9 +82,9 @@ is a compiled application, not yet an installer bundling all external media tool
   retained for compatibility. Each update flushes a temporary file and replaces the checkpoint.
   Interrupted jobs restart from their beginning. Completed jobs remain completed.
 - New sessions (schema 2) stage conversions and copies in a sibling workspace:
-  `<output parent>/.batch-mover-temp/<session UUID>/converted`. A separate `extracted`
-  directory is reserved for the upcoming extraction implementation; it does not
-  mean Auto-Extract is available yet. A session/output ownership marker is checked
+  `<output parent>/.batch-mover-temp/<session UUID>/converted`. Auto-extract unpacks each
+  archive into its own `extracted/<job UUID>` folder in the same workspace (see Auto-extract
+  archives below). A session/output ownership marker is checked
   before recursive cleanup. Other batches and source folders are never removed.
 - Converted files have a Staged state. Output publication begins only after all
   pending conversions have been attempted, in the explicit Finalizing phase.
@@ -203,18 +204,48 @@ Finalizing. Pause waits for the current copy; Force stop ends it within one 1 Mi
 buffer and removes the partial file. The queue shows a COPY badge and copy progress;
 the Images and Videos tabs list copies by extension, other files under All files only.
 Behavior, the empty-folder rules and the divergences from legacy are in
-[porting-milestones.md](porting-milestones.md#5-convert-off-copy-only--done-uncommitted).
+[porting-milestones.md](porting-milestones.md#5-convert-off-copy-only--done).
+
+## Auto-extract archives
+
+**Auto-extract archives** (Archives card; on for a fresh setup, off for restored sessions
+that predate it) extracts the archives directly in the source folder before the queue is
+planned: zip, 7z, rar, tar, tar.gz, tar.bz2 and tar.xz, and multi-volume sets
+(`x.part1.rar`, `x.7z.001`, …) as one archive. Archives in subfolders, and all archives with
+the option off, are ordinary files. 7-Zip does every format; its path is under **Advanced**,
+and a scan that finds archives first checks that 7-Zip runs, reads the needed formats and
+extracts a tiny test archive.
+
+The scan plans only the archives and starts extracting at once, one archive at a time, into
+`<workspace>/extracted/<job UUID>`: the source and the output are not touched. The queue
+shows each archive with an ARC badge and Extracting 42% / Extracted / Password required /
+Corrupt or unsupported. Pause waits for the current archive, Force stop ends 7-Zip and
+removes its partial folder, and a restored queue extracts unfinished archives again. When
+all are done, the files of the source plus each extracted folder are planned, each archive's
+folder acting as a first-level parent named after the archive (`photos.zip` → `photos/`) for
+Re-organize and Rename. The queue then waits in Ready for Start as usual.
+
+A failed archive (encrypted, damaged, does not fit, contains links, 7-Zip missing) is a
+failed item with its reason and never blocks the other archives or files. Round 1 has no
+password vault: encrypted archives fail at once as Password required, because 7-Zip always
+gets an empty `-p` and never waits at a prompt. **Retry failed** extracts failed archives
+again and plans anew while no file has been converted or copied yet; after that it retries
+files only. An archive folder named like an entry of the source root or like another
+archive's folder refuses the scan instead of merging. Arguments, verified 7-Zip messages,
+the state model, safety checks, divergences from legacy and the round-2 plan are in
+[porting-milestones.md](porting-milestones.md#6-auto-extract-archives-and-password-vault--round-1-done).
 
 ## Current scope and remaining migration
 
-Working slice: image/video conversion, Convert Off (copy-only), preview, natural
-ordering, legacy parent/child Re-organize and per-parent Rename, queue status, graceful
-pause/resume, Force stop, retry failed jobs and restore checkpoint.
+Working slice: image/video conversion, Convert Off (copy-only), Auto-extract archives
+without passwords, preview, natural ordering, legacy parent/child Re-organize and
+per-parent Rename, queue status, graceful pause/resume, Force stop, retry failed jobs and
+restore checkpoint.
 
 Native HandBrake `p`/`r` control via Windows console/ConPTY remains a separate
 integration milestone; the GUI deliberately offers only finish-current-file pause.
-See `handbrake-native-pause-research.md`. Archive extraction/password vault and
-complete legacy-flow parity are not implemented yet.
+See `handbrake-native-pause-research.md`. The archive password vault (round 2 of
+milestone 6) and complete legacy-flow parity are not implemented yet.
 
 ## Checks
 
@@ -232,4 +263,12 @@ ffprobe and ffmpeg on PATH and cover encode progress and `creation_time` restora
 
 ```powershell
 cargo test -- --ignored real_handbrake
+```
+
+Archive tests with the real 7-Zip (and, when `C:\Program Files\WinRAR\Rar.exe` exists, RAR
+fixtures it creates) are opt-in too; the default suite uses a fake 7-Zip and Python's
+`zipfile`/`tarfile` for the comparison with the legacy modules:
+
+```powershell
+cargo test --test pipeline -- --ignored real_7zip
 ```

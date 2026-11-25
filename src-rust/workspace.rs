@@ -19,6 +19,11 @@ pub fn root(output: &Path, id: Uuid, version: u32) -> PathBuf {
 }
 pub fn job_path(output: &Path, session: Uuid, job: Uuid, kind: Kind, version: u32) -> PathBuf {
     let root = root(output, session, version);
+    if kind == Kind::Archive {
+        // The archive's own folder: 7-Zip writes only below it, and its files are planned
+        // from there. Named by job, so no archive name can clash with another.
+        return root.join("extracted").join(job.to_string());
+    }
     let folder = if version == 1 {
         root
     } else {
@@ -31,6 +36,7 @@ pub fn job_path(output: &Path, session: Uuid, job: Uuid, kind: Kind, version: u3
             Kind::Image => "jpg",
             Kind::Video => "mp4",
             Kind::Copy => "copy",
+            Kind::Archive => unreachable!("handled above"),
         }
     ))
 }
@@ -105,10 +111,12 @@ mod tests {
             handbrake: "HandBrakeCLI".into(),
             ffprobe: "ffprobe".into(),
             ffmpeg: "ffmpeg".into(),
+            sevenzip: "7z".into(),
             preset: "".into(),
             convert: true,
             quality: 85,
             resolution: [10, 10],
+            auto_extract: false,
             reorganize: false,
             rename: false,
             keep_modified_time: false,

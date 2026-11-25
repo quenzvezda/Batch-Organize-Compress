@@ -1,4 +1,4 @@
-use crate::{model::*, paths, workspace};
+use crate::{archive, model::*, paths, workspace};
 use anyhow::{Context, Result, bail, ensure};
 use std::{
     cmp::Ordering,
@@ -72,6 +72,9 @@ fn suffix(name: &str) -> &str {
     }
 }
 
+/// Plan a batch from `config`. With Auto-extract on and archives directly in the source,
+/// only the archive jobs are planned (`Session::extracting`): their folder names are checked
+/// now, and the files follow with `plan_files` once every archive is extracted or failed.
 pub fn plan(mut config: Config) -> Result<Session> {
     config.sound.validate()?;
     config.shutdown.validate()?;
@@ -94,44 +97,147 @@ pub fn plan(mut config: Config) -> Result<Session> {
         !temp.starts_with(&config.input) && !config.input.starts_with(&temp),
         "Input cannot overlap the temporary workspace"
     );
+    let found = if config.auto_extract {
+        archive::discover(&config.input)?
+    } else {
+        Vec::new()
+    };
+    archive::check_names(&config.input, &found)?;
+    let mut session = Session {
+        version: 2,
+        id,
+        config,
+        state: BatchState::Ready,
+        jobs: Vec::new(),
+        completion_notified: false,
+        folders: Vec::new(),
+        skipped: Vec::new(),
+        extracting: !found.is_empty(),
+    };
+    for archive in &found {
+        let job = archive_job(&session, archive)?;
+        session.jobs.push(job);
+    }
+    if !session.extracting {
+        plan_files(&session)?.apply(&mut session);
+    }
+    Ok(session)
+}
+
+/// The job that extracts one archive of the source root into the batch workspace.
+fn archive_job(s: &Session, found: &archive::Found) -> Result<Job> {
+    let id = Uuid::new_v4();
+    let (source_size, source_modified) = fingerprint(&found.path)?;
+    let missing = found
+        .missing
+        .as_ref()
+        .map(|first| format!("The first volume {first} of this multi-volume archive is missing."));
+    Ok(Job {
+        id,
+        input: found.path.clone(),
+        output: s.config.output.join(&found.name),
+        staging: workspace::job_path(&s.config.output, s.id, id, Kind::Archive, s.version),
+        kind: Kind::Archive,
+        state: match &missing {
+            Some(message) => JobState::Failed(message.clone()),
+            None => JobState::Pending,
+        },
+        source_size,
+        source_modified,
+        step: Step::Convert,
+        creation_time: None,
+        archive: None,
+        failure: missing.map(|_| ArchiveFailure::Corrupt),
+        volumes: found.volumes.clone(),
+    })
+}
+
+/// The file jobs, empty folders and skipped system files of a plan. `apply` puts them into
+/// the session beside its archive jobs, replacing an earlier plan.
+#[derive(Debug)]
+pub struct Planned {
+    pub jobs: Vec<Job>,
+    pub folders: Vec<PathBuf>,
+    pub skipped: Vec<PathBuf>,
+}
+impl Planned {
+    pub fn apply(self, s: &mut Session) {
+        s.jobs.retain(|j| j.kind == Kind::Archive);
+        s.jobs.extend(self.jobs);
+        s.folders = self.folders;
+        s.skipped = self.skipped;
+        s.extracting = false;
+    }
+}
+
+/// Plan every file: the source tree plus the folder of each extracted archive, which acts
+/// as a first-level folder named after the archive, as legacy staged it. The archives in
+/// the source root (with their other volumes) are never planned themselves, extracted or
+/// not. Archives elsewhere, or with Auto-extract off, are ordinary files.
+pub fn plan_files(s: &Session) -> Result<Planned> {
+    let config = &s.config;
+    let members: HashSet<&Path> = s
+        .archives()
+        .flat_map(|j| std::iter::once(&j.input).chain(&j.volumes))
+        .map(PathBuf::as_path)
+        .collect();
+    // Each source: the folder to walk, its relative path in the plan, and its archive job.
+    let mut sources = vec![(config.input.clone(), PathBuf::new(), None)];
+    for job in s.archives().filter(|j| j.state == JobState::Completed) {
+        let name = job.output.strip_prefix(&config.output)?.to_path_buf();
+        sources.push((job.staging.clone(), name, Some(job.id)));
+    }
+    // Input file, relative path, kind and archive job of every planned file.
     let mut files = Vec::new();
     // Every input folder below the root, relative to it. Only copy-only batches use them.
     let mut directories = Vec::new();
     // System files a copy leaves out, relative to the input.
     let mut skipped = Vec::new();
-    for entry in WalkDir::new(&config.input).follow_links(false) {
-        let entry = entry.context("Cannot scan an input folder")?;
-        if entry.depth() > 0 && entry.file_type().is_dir() {
-            directories.push(entry.path().strip_prefix(&config.input)?.to_path_buf());
-            continue;
+    for (root, prefix, archive) in &sources {
+        if archive.is_some() {
+            directories.push(prefix.clone());
         }
-        if !entry.file_type().is_file() {
-            continue;
-        }
-        // Convert Off copies every file, like the legacy `copytree`, except system files;
-        // converting keeps media only, so system files are dropped there anyway.
-        let kind = match media_kind(entry.path()) {
-            _ if !config.convert && is_system_file(entry.path()) => {
-                skipped.push(entry.path().strip_prefix(&config.input)?.to_path_buf());
+        for entry in WalkDir::new(root).follow_links(false) {
+            let entry = entry.context("Cannot scan an input folder")?;
+            let relative = prefix.join(entry.path().strip_prefix(root)?);
+            if entry.depth() > 0 && entry.file_type().is_dir() {
+                directories.push(relative);
                 continue;
             }
-            _ if !config.convert => Kind::Copy,
-            Some(kind) => kind,
-            None => continue,
-        };
-        files.push((entry.into_path(), kind));
+            if !entry.file_type().is_file()
+                || (archive.is_none() && entry.depth() == 1 && members.contains(entry.path()))
+            {
+                continue;
+            }
+            // Convert Off copies every file, like the legacy `copytree`, except system files;
+            // converting keeps media only, so system files are dropped there anyway.
+            let kind = match media_kind(entry.path()) {
+                _ if !config.convert && is_system_file(entry.path()) => {
+                    skipped.push(relative);
+                    continue;
+                }
+                _ if !config.convert => Kind::Copy,
+                Some(kind) => kind,
+                None => continue,
+            };
+            files.push((entry.into_path(), relative, kind, *archive));
+        }
     }
-    files.sort_by(|a, b| natural(&a.0.to_string_lossy(), &b.0.to_string_lossy()));
+    files.sort_by(|a, b| natural(&a.1.to_string_lossy(), &b.1.to_string_lossy()));
     skipped.sort_by(|a, b| natural(&a.to_string_lossy(), &b.to_string_lossy()));
+    // A batch whose only result is a failed archive still gets a queue, to show it.
+    let failed_archive = s.archives().any(|j| matches!(j.state, JobState::Failed(_)));
     ensure!(
-        !files.is_empty(),
-        if config.convert {
-            "No supported images or videos found"
-        } else {
-            "No files found in the source folder"
+        !files.is_empty() || failed_archive,
+        match (config.convert, s.archives().next().is_some()) {
+            (true, false) => "No supported images or videos found",
+            (true, true) =>
+                "No supported images or videos found in the source folder or its archives",
+            (false, false) => "No files found in the source folder",
+            (false, true) => "No files found in the source folder or its archives",
         }
     );
-    if files.iter().any(|(_, k)| *k == Kind::Video) {
+    if files.iter().any(|(_, _, k, _)| *k == Kind::Video) {
         ensure!(
             config.preset.is_file(),
             "Choose a HandBrake preset JSON for video jobs"
@@ -141,12 +247,12 @@ pub fn plan(mut config: Config) -> Result<Session> {
     // moving input files or creating temporary intermediate rename collisions.
     let mut relative_paths = Vec::new();
     let mut converted_names = HashSet::new();
-    for (input, kind) in &files {
-        let mut relative = input.strip_prefix(&config.input)?.to_path_buf();
+    for (_, relative, kind, _) in &files {
+        let mut relative = relative.clone();
         match kind {
             Kind::Image => relative.set_extension("jpg"),
             Kind::Video => relative.set_extension("mp4"),
-            Kind::Copy => true, // Published unchanged, with its own extension.
+            Kind::Copy | Kind::Archive => true, // Published unchanged, with its own extension.
         };
         ensure!(
             converted_names.insert(relative.to_string_lossy().to_lowercase()),
@@ -233,10 +339,10 @@ pub fn plan(mut config: Config) -> Result<Session> {
     let folders: Vec<PathBuf> = folders.iter().map(|f| config.output.join(f)).collect();
     check_plan(&config.output, &destinations, &folders)?;
     let mut jobs = Vec::new();
-    for ((input, kind), destination) in files.into_iter().zip(destinations) {
+    for ((input, _, kind, archive), destination) in files.into_iter().zip(destinations) {
         paths::check_destination(&config.output, &destination)?;
         let job_id = Uuid::new_v4();
-        let staging = workspace::job_path(&config.output, id, job_id, kind, 2);
+        let staging = workspace::job_path(&config.output, s.id, job_id, kind, s.version);
         let (source_size, source_modified) = fingerprint(&input)?;
         jobs.push(Job {
             id: job_id,
@@ -249,18 +355,16 @@ pub fn plan(mut config: Config) -> Result<Session> {
             source_modified,
             step: Step::Convert,
             creation_time: None,
+            archive,
+            failure: None,
+            volumes: Vec::new(),
         });
     }
     for folder in &folders {
         paths::check_folder(&config.output, folder)?;
     }
-    Ok(Session {
-        version: 2,
-        id,
-        config,
-        state: BatchState::Ready,
+    Ok(Planned {
         jobs,
-        completion_notified: false,
         folders,
         skipped,
     })
@@ -326,10 +430,12 @@ mod tests {
             handbrake: "HandBrakeCLI".into(),
             ffprobe: "ffprobe".into(),
             ffmpeg: "ffmpeg".into(),
+            sevenzip: "7z".into(),
             preset: "missing".into(),
             convert: true,
             quality: 85,
             resolution: [2000, 2000],
+            auto_extract: false,
             reorganize: false,
             rename: false,
             keep_modified_time: false,
@@ -452,6 +558,7 @@ mod tests {
             handbrake: "".into(),
             ffprobe: "".into(),
             ffmpeg: "".into(),
+            sevenzip: "7z".into(),
             preset: "".into(),
             quality: 0, // Not used when copying.
             ..config(root.path())
@@ -638,5 +745,197 @@ mod tests {
         let mut planned = outputs(&s);
         planned.sort();
         assert_eq!(planned, ["Album/._1.gz", "Album/Sub_1", "Album/Sub_2"]);
+    }
+    /// Stand in for 7-Zip: write `files` into each archive's folder and mark it extracted.
+    fn extract(s: &mut Session, contents: &[&[&str]]) {
+        for (job, files) in s
+            .jobs
+            .iter_mut()
+            .filter(|j| j.kind == Kind::Archive)
+            .zip(contents)
+        {
+            for relative in *files {
+                let path = job.staging.join(relative);
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(path, relative).unwrap();
+            }
+            job.state = JobState::Completed;
+        }
+    }
+    #[test]
+    fn extracted_archives_become_first_level_folders() {
+        let root = tempfile::tempdir().unwrap();
+        let mut c = Config {
+            convert: false,
+            auto_extract: true,
+            rename: true,
+            ..config(root.path())
+        };
+        tree(
+            &c,
+            &[
+                "album.zip",
+                "root.png",
+                "sub/inner.zip",
+                "v.part1.rar",
+                "v.part2.rar",
+            ],
+            &[],
+        );
+        let mut s = plan(c.clone()).unwrap();
+        // Only the archives are planned until they are extracted.
+        assert!(s.extracting);
+        let archives: Vec<_> = s
+            .jobs
+            .iter()
+            .map(|j| (j.kind, filename(&j.output)))
+            .collect();
+        assert_eq!(
+            archives,
+            [(Kind::Archive, "album".into()), (Kind::Archive, "v".into())]
+        );
+        assert!(s.jobs.iter().all(|j| j.state == JobState::Pending));
+        assert_eq!(
+            s.jobs[1].volumes,
+            [c.input.canonicalize().unwrap().join("v.part2.rar")]
+        );
+        let workspace = workspace::root(&s.config.output, s.id, s.version);
+        assert!(
+            s.jobs
+                .iter()
+                .all(|j| j.staging.starts_with(workspace.join("extracted")))
+        );
+        extract(
+            &mut s,
+            &[
+                &[
+                    "photo 10.png",
+                    "photo 2.png",
+                    "Chapter/x.png",
+                    "Thumbs.db",
+                    "inner.7z",
+                ],
+                &["clip.mp4"],
+            ],
+        );
+        plan_files(&s).unwrap().apply(&mut s);
+        assert!(!s.extracting);
+        let mut planned = outputs(&s)[2..].to_vec(); // After the two archive jobs.
+        planned.sort();
+        // The archive folders number like any parent; a nested archive is an ordinary file,
+        // and the archives in the root are not planned, unlike the one in `sub`.
+        assert_eq!(
+            planned,
+            [
+                "album/Chapter/x.png",
+                "album/album 1.7z",
+                "album/album 2.png",
+                "album/album 3.png",
+                "root.png",
+                "sub/sub 1.zip",
+                "v/v 1.mp4"
+            ]
+        );
+        let skipped: Vec<_> = s
+            .skipped
+            .iter()
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .collect();
+        assert_eq!(skipped, ["album/Thumbs.db"]);
+        let from_album = s
+            .jobs
+            .iter()
+            .filter(|j| j.archive == Some(s.jobs[0].id))
+            .count();
+        assert_eq!(from_album, 4);
+        assert!(
+            s.jobs
+                .iter()
+                .filter(|j| j.archive.is_some())
+                .all(|j| j.input.starts_with(workspace.join("extracted")))
+        );
+        // A failed archive keeps its files out; the batch still gets a queue.
+        s.jobs[1].state = JobState::Failed("fixture".into());
+        plan_files(&s).unwrap().apply(&mut s);
+        assert!(!outputs(&s).iter().any(|o| o.starts_with("v/")));
+        // Auto-extract off: every archive is an ordinary file.
+        c.auto_extract = false;
+        let s = plan(c).unwrap();
+        assert!(!s.extracting);
+        let mut planned = outputs(&s);
+        planned.sort();
+        assert_eq!(
+            planned,
+            [
+                "album.zip",
+                "root.png",
+                "sub/sub 1.zip",
+                "v.part1.rar",
+                "v.part2.rar"
+            ]
+        );
+    }
+    #[test]
+    fn a_batch_of_failed_archives_still_plans_but_an_empty_one_does_not() {
+        let root = tempfile::tempdir().unwrap();
+        let c = Config {
+            auto_extract: true,
+            ..config(root.path())
+        };
+        tree(&c, &["only.zip", "notes.txt"], &[]);
+        let mut s = plan(c).unwrap();
+        s.jobs[0].state = JobState::Failed("encrypted".into());
+        let planned = plan_files(&s).unwrap();
+        assert!(planned.jobs.is_empty());
+        // Extracted, but nothing to convert: refused like any empty source.
+        extract(&mut s, &[&["readme.txt"]]);
+        let error = plan_files(&s).unwrap_err().to_string();
+        assert!(error.contains("or its archives"), "{error}");
+    }
+    #[test]
+    fn archive_folder_collisions_refuse_the_scan_before_anything_is_created() {
+        let root = tempfile::tempdir().unwrap();
+        let c = Config {
+            auto_extract: true,
+            ..config(root.path())
+        };
+        tree(&c, &["a.zip", "A/photo.png"], &[]);
+        let error = plan(c.clone()).unwrap_err();
+        assert!(
+            error.downcast_ref::<archive::Collision>().is_some(),
+            "{error}"
+        );
+        assert!(!c.output.exists());
+        assert!(!root.path().join(".batch-mover-temp").exists());
+        // The same files are fine with Auto-extract off: `a.zip` is just a file then.
+        let s = plan(Config {
+            auto_extract: false,
+            ..c
+        })
+        .unwrap();
+        assert_eq!(s.jobs.len(), 1);
+    }
+    #[test]
+    fn a_set_without_its_first_volume_fails_at_the_scan() {
+        let root = tempfile::tempdir().unwrap();
+        let c = Config {
+            convert: false,
+            auto_extract: true,
+            ..config(root.path())
+        };
+        tree(&c, &["set.part2.rar", "set.part3.rar", "a.txt"], &[]);
+        let mut s = plan(c).unwrap();
+        assert_eq!(s.jobs.len(), 1);
+        assert_eq!(s.jobs[0].failure, Some(ArchiveFailure::Corrupt));
+        let JobState::Failed(error) = &s.jobs[0].state else {
+            panic!("expected a failed archive")
+        };
+        assert!(error.contains("set.part1.rar"), "{error}");
+        plan_files(&s).unwrap().apply(&mut s);
+        // Neither volume is copied.
+        assert_eq!(outputs(&s), ["set", "a.txt"]);
+    }
+    fn filename(path: &Path) -> String {
+        path.file_name().unwrap().to_string_lossy().into_owned()
     }
 }

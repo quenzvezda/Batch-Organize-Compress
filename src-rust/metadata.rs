@@ -5,11 +5,9 @@ use crate::worker::Conversion;
 use anyhow::{Context, Result, ensure};
 use std::{
     ffi::OsString,
-    io::Read,
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 /// The external side of metadata restoration. One seam so engine tests never need the real
@@ -157,53 +155,17 @@ impl Media for Ffmpeg {
 /// Run a short tool invocation and return its stdout. Fails on a non-zero exit, with the
 /// stderr text, or when it runs longer than `TOOL_TIMEOUT`.
 fn run(command: &mut Command) -> Result<String> {
-    command
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(0x08000000); // No extra console window.
-    }
     let program = command.get_program().to_string_lossy().into_owned();
-    let mut child = command
-        .spawn()
-        .with_context(|| format!("Cannot run {program}"))?;
-    let read = |stream: Option<Box<dyn Read + Send>>| {
-        thread::spawn(move || {
-            let mut bytes = Vec::new();
-            if let Some(mut stream) = stream {
-                let _ = stream.read_to_end(&mut bytes);
-            }
-            String::from_utf8_lossy(&bytes).into_owned()
-        })
-    };
-    let stdout = read(child.stdout.take().map(|s| Box::new(s) as _));
-    let stderr = read(child.stderr.take().map(|s| Box::new(s) as _));
-    let started = Instant::now();
-    let status = loop {
-        if let Some(status) = child.try_wait()? {
-            break status;
-        }
-        if started.elapsed() > TOOL_TIMEOUT {
-            let _ = child.kill();
-            let _ = child.wait();
-            anyhow::bail!(
-                "{program} did not finish within {}s",
-                TOOL_TIMEOUT.as_secs()
-            );
-        }
-        thread::sleep(Duration::from_millis(10));
-    };
-    let stdout = stdout.join().unwrap_or_default();
-    let stderr = stderr.join().unwrap_or_default();
+    let output = crate::worker::capture(command, None, TOOL_TIMEOUT)?;
     ensure!(
-        status.success(),
-        "{program} exited with {status}: {}",
-        stderr.trim()
+        output.code == Some(0),
+        "{program} exited with {}: {}",
+        output
+            .code
+            .map_or("no exit code".to_owned(), |c| format!("exit code: {c}")),
+        output.stderr.trim()
     );
-    Ok(stdout)
+    Ok(output.stdout)
 }
 
 #[cfg(test)]

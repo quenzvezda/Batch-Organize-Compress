@@ -15,7 +15,7 @@ combinations are checked against the original Python modules
 `tests-rust/pipeline.rs`), including mixed images/videos, non-media files, empty
 folders, Unicode names, root-level files and a failed job. The behavior and the
 deliberate divergences are in
-[porting-milestones.md](porting-milestones.md#5-convert-off-copy-only--done-uncommitted).
+[porting-milestones.md](porting-milestones.md#5-convert-off-copy-only--done).
 
 For an input root containing `Album A/Chapter 1/photo.png` and
 `Album B/Chapter 2/photo.png`, the old app behaves as follows after conversion:
@@ -67,6 +67,14 @@ The current, ordered port plan with sub-milestones is in
    queue and subprocesses; expose CLI paths for `7z.exe` and `UnRAR.exe` (and assess
    `WinRAR.exe` as an alternative). Python remains a Pillow conversion worker.
    Validate those settings through actual extraction jobs, not inactive fields.
+   Round 1 done (milestone 6): 7-Zip alone handles every format including RAR5, so UnRAR
+   is not used; 7-Zip is validated by extracting a test archive at scan time. Extracted
+   folders are first-level parents as in legacy, checked against the legacy modules for
+   all eight Convert × Re-organize × Rename combinations. Deliberate divergences: a folder
+   name that would merge is refused, archives outside the source root are copied rather
+   than dropped in Convert Off, and volume sets are one archive. The password vault is
+   round 2. Details in
+   [porting-milestones.md](porting-milestones.md#6-auto-extract-archives-and-password-vault--round-1-done).
 4. Complete video runtime verification, progress/ETA, metadata restoration, and
    Windows native HandBrake pause transport. Keep persistent recovery separate
    from pausing a live encoder.

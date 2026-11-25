@@ -31,22 +31,7 @@ fn syntax(path: &Path, label: &str) -> Result<()> {
     #[cfg(windows)]
     for component in path.components() {
         if let Component::Normal(name) = component {
-            let name = name.to_string_lossy();
-            ensure!(
-                !name.chars().any(|c| c < ' ' || "<>:\"|?*".contains(c))
-                    && !name.ends_with([' ', '.']),
-                "{label} path contains an invalid Windows folder name: {name}"
-            );
-            let stem = name.split('.').next().unwrap_or("").to_ascii_uppercase();
-            let numbered = stem
-                .strip_prefix("COM")
-                .or_else(|| stem.strip_prefix("LPT"));
-            ensure!(
-                !matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-                    && !numbered
-                        .is_some_and(|n| n.len() == 1 && matches!(n.as_bytes()[0], b'1'..=b'9')),
-                "{label} path uses a reserved Windows device name: {name}"
-            );
+            check_name(&name.to_string_lossy(), &format!("{label} path"))?;
         }
         if let Component::Prefix(prefix) = component {
             use std::path::Prefix;
@@ -62,6 +47,25 @@ fn syntax(path: &Path, label: &str) -> Result<()> {
             );
         }
     }
+    Ok(())
+}
+
+/// A folder name Windows can create as written: no reserved characters, no trailing space
+/// or dot (Windows would silently drop them) and no device name such as `CON` or `LPT1`.
+pub fn check_name(name: &str, label: &str) -> Result<()> {
+    ensure!(
+        !name.chars().any(|c| c < ' ' || "<>:\"|?*".contains(c)) && !name.ends_with([' ', '.']),
+        "{label} contains an invalid Windows folder name: {name}"
+    );
+    let stem = name.split('.').next().unwrap_or("").to_ascii_uppercase();
+    let numbered = stem
+        .strip_prefix("COM")
+        .or_else(|| stem.strip_prefix("LPT"));
+    ensure!(
+        !matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+            && !numbered.is_some_and(|n| n.len() == 1 && matches!(n.as_bytes()[0], b'1'..=b'9')),
+        "{label} uses a reserved Windows device name: {name}"
+    );
     Ok(())
 }
 
@@ -248,10 +252,12 @@ mod tests {
             handbrake: "HandBrakeCLI".into(),
             ffprobe: "ffprobe".into(),
             ffmpeg: "ffmpeg".into(),
+            sevenzip: "7z".into(),
             preset: "".into(),
             convert: true,
             quality: 85,
             resolution: [10, 10],
+            auto_extract: false,
             reorganize: false,
             rename: false,
             keep_modified_time: false,
