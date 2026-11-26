@@ -6,7 +6,8 @@ from PIL import Image
 
 def main():
     try:
-        request = json.load(sys.stdin)
+        # Rust writes UTF-8; text-mode stdin would decode it with the ANSI code page.
+        request = json.load(sys.stdin.buffer)
         if request["version"] != 1:
             raise ValueError("Unsupported worker protocol")
         with Image.open(request["input"]) as source:

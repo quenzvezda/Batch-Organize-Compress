@@ -27,6 +27,20 @@ class PillowWorkerTests(unittest.TestCase):
                 self.assertEqual(image.mode, "RGB")
             source.unlink()
 
+    def test_reads_raw_utf8_paths_like_the_rust_engine_sends(self):
+        with tempfile.TemporaryDirectory() as folder:
+            parent = Path(folder) / "魔女"
+            parent.mkdir()
+            source = parent / "魔女 1.png"
+            output = parent / "魔女 1.jpg"
+            with Image.new("RGB", (8, 8), "blue") as image:
+                image.save(source)
+            # serde_json does not escape non-ASCII, so neither may the test.
+            payload = json.dumps(dict(version=1, job_id="cjk", input=str(source), output=str(output), quality=85, resolution=[4, 4]), ensure_ascii=False)
+            result = subprocess.run([sys.executable, str(WORKER)], input=payload.encode("utf-8"), capture_output=True, timeout=10)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertTrue(output.is_file())
+
     def test_invalid_protocol_fails_without_writing_output(self):
         with tempfile.TemporaryDirectory() as folder:
             output = Path(folder) / "unused.jpg"
