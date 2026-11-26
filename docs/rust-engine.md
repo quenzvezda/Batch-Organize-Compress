@@ -127,7 +127,24 @@ again after Start (Retry failed) keeps its row and gains its files. Each row has
 (converted or published files), a status chip (Pending, Extracting N%, Extracted,
 Converting, Copying, Paused, Converted/Copied while finalization still has to publish
 them, Done, Needs attention, or the archive's failure) and the failed count. The row that
-holds the running file is highlighted.
+holds the running file is highlighted, with a spinner beside its chip; the open group's
+header and the running file's row in a group show the spinner too, and so does "Now
+converting …".
+
+The active row does not blink between two files. The engine reports a finished file in
+the same snapshot as the start of the next one (it starts the next job before it
+publishes, so the GUI never receives a running batch with nothing running; before, that
+gap lasted a whole checkpoint save, about 120–220 ms with 300 files, longer than the GUI's
+100 ms repaint). The GUI also holds the activity across any snapshot that still has such a
+gap (a file that fails to start, one already published before a crash, later parallel
+workers; `groups::Activity`): the file that ran last stays named in "Now converting …"
+until the next one starts, and its group stays highlighted with its Converting/Copying
+chip while it has pending files, until a file of another group starts. All of it ends
+when the batch pauses, finishes or stops, or nothing is left to run. The spinners turn
+only while the batch runs or is pausing, at about 30 frames a second and only while
+visible; paused, finished or idle, the window repaints at its usual 100 ms. Status chips
+and counts sit in fixed columns (counts right-aligned, a reserved spinner slot), so rows
+keep their height and nothing moves when a status or count changes.
 
 Clicking a row opens that group: a breadcrumb `‹ All folders / <name>` (Esc and the mouse
 back button go back too), the group's status, a summary such as `118/240 · 2 failed`, and

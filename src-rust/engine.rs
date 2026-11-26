@@ -1255,6 +1255,12 @@ impl Actor {
         }
         self.finish_step()
     }
+    /// Whether `tick` goes on to dispatch a pending job: the batch runs and one is left.
+    fn dispatches_next(&self) -> bool {
+        self.session.as_ref().is_some_and(|s| {
+            s.state == BatchState::Running && s.jobs.iter().any(|j| j.state == JobState::Pending)
+        })
+    }
     /// Settle a pause once no step is running, then checkpoint.
     fn finish_step(&mut self) -> Result<()> {
         if let Some(s) = &mut self.session
@@ -1682,9 +1688,16 @@ impl Actor {
                 (_, Step::Convert) => self.finish_conversion(index, process)?,
                 (_, Step::Metadata) => self.finish_remux(index, process)?,
             }
-            self.publish();
             if self.active.is_some() {
+                self.publish();
                 return Ok(()); // The video moved on to its metadata remux.
+            }
+            // When the next job starts below in this same tick, its snapshot reports both, so
+            // the GUI never sees a running batch with nothing running between two files: that
+            // gap lasts a whole checkpoint save. Every path below publishes, an error too
+            // (`run` stops, which publishes).
+            if !self.dispatches_next() {
+                self.publish();
             }
         }
         let Some(s) = &mut self.session else {
@@ -1944,8 +1957,12 @@ impl Actor {
                     None,
                     json!({"error":format!("{error:#}"),"source":"tick"}),
                 );
-                // A checkpoint/IO failure halts scheduling; never silently continue.
-                let _ = self.stop();
+                // A checkpoint/IO failure halts scheduling; never silently continue. `stop`
+                // publishes; when it fails too, still show what the engine holds now (a
+                // finished job's snapshot may have waited for the next job's dispatch).
+                if self.stop().is_err() {
+                    self.publish();
+                }
                 let _ = self.send.send(Event::Error(format!("{error:#}")));
             }
         }
@@ -3407,6 +3424,61 @@ mod tests {
         let folders = records(root.path(), "folder_published");
         assert_eq!(folders.len(), 1);
         assert_eq!(folders[0]["data"]["existed"], false);
+    }
+    fn snapshots(events: &Receiver<Event>) -> Vec<Session> {
+        events
+            .try_iter()
+            .filter_map(|e| match e {
+                Event::Snapshot(s) => Some(*s),
+                _ => None,
+            })
+            .collect()
+    }
+    #[test]
+    fn a_finished_job_is_reported_with_the_next_one_already_running() {
+        let root = tempfile::tempdir().unwrap();
+        let (mut a, events) = media_actor(root.path(), &FakeMedia::default());
+        a.command(Command::Plan(planned_copy(root.path()).config))
+            .unwrap();
+        a.command(Command::Resume).unwrap();
+        settle(&mut a);
+        let seen = snapshots(&events);
+        let running = |s: &Session| s.jobs.iter().position(|j| j.state == JobState::Running);
+        let first = seen.iter().position(|s| running(s).is_some()).unwrap();
+        // Once the first job ran, a running batch with pending files always has one running:
+        // no snapshot falls between one job's end and the next one's start.
+        for s in &seen[first..] {
+            if s.state == BatchState::Running && s.jobs.iter().any(|j| j.state == JobState::Pending)
+            {
+                assert!(running(s).is_some(), "{:?}", s.jobs);
+            }
+        }
+        // The previous job's result arrives with the next one running.
+        let staged = seen
+            .iter()
+            .find(|s| s.jobs[0].state == JobState::Staged)
+            .unwrap();
+        assert_eq!(running(staged), Some(1));
+        assert_eq!(seen.last().unwrap().state, BatchState::Finished);
+
+        // A pause still reports the finished file at once: nothing is dispatched after it.
+        let root = tempfile::tempdir().unwrap();
+        let (mut a, events) = media_actor(root.path(), &FakeMedia::default());
+        a.command(Command::Plan(planned_copy(root.path()).config))
+            .unwrap();
+        a.command(Command::Resume).unwrap();
+        a.tick().unwrap();
+        a.command(Command::Pause).unwrap();
+        settle(&mut a);
+        let last = snapshots(&events).pop().unwrap();
+        assert_eq!(last.state, BatchState::Paused);
+        assert_eq!(
+            last.jobs
+                .iter()
+                .map(|j| j.state.clone())
+                .collect::<Vec<_>>(),
+            [JobState::Staged, JobState::Pending, JobState::Pending]
+        );
     }
     #[test]
     fn pause_waits_for_a_copy_and_force_stop_requeues_it() {

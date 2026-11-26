@@ -1,6 +1,6 @@
 use batch_mover::{
     engine::{Command, Engine, Event},
-    groups::{self, Filter, Group, GroupKind, Navigation, Overview, Status},
+    groups::{self, Activity, Filter, Group, GroupKind, Navigation, Overview, Status},
     model::*,
     power::PendingShutdown,
     runtime::Locations,
@@ -211,6 +211,8 @@ pub struct App {
     filter: Filter,
     /// The queue grouped by first-level parent, rebuilt with every snapshot.
     overview: Overview,
+    /// The active group and current file, held between two files (`groups::Activity`).
+    activity: Activity,
     /// The open group, or the overview.
     nav: Navigation,
     selected: Option<uuid::Uuid>,
@@ -266,6 +268,7 @@ impl App {
             closing: false,
             filter: Filter::All,
             overview: Overview::default(),
+            activity: Activity::default(),
             nav: Navigation::default(),
             selected: None,
             scroll_to: None,
@@ -326,6 +329,22 @@ impl App {
         self.batch
             .as_ref()
             .and_then(|s| s.jobs.iter().find(|j| j.state == JobState::Running))
+    }
+    /// The file "Now converting" names: the running one, or between two files the one that
+    /// ran last (`groups::Activity`).
+    fn current_job(&self) -> Option<(&Job, &groups::Current)> {
+        let current = self.activity.current()?;
+        let job = self.batch.as_ref()?.jobs.get(current.index)?;
+        Some((job, current))
+    }
+    /// Work is in progress, so the spinners turn: a file runs or the next one is starting.
+    /// Never while paused, finished or finalizing.
+    fn spinning(&self) -> bool {
+        self.activity.current().is_some()
+            && self
+                .batch
+                .as_ref()
+                .is_some_and(|s| matches!(s.state, BatchState::Running | BatchState::Pausing))
     }
     /// Encoded fraction of a running video. `None` for images and during the date remux,
     /// whose last encode progress would read as a stuck 100%.
@@ -424,6 +443,7 @@ impl App {
                     }
                     // Grouped once per snapshot; progress events only move the active row.
                     self.overview = Overview::new(&batch);
+                    self.activity.sync(&batch, &self.overview);
                     self.nav.sync(&self.overview);
                     self.batch = Some(*batch);
                 }
@@ -1489,6 +1509,8 @@ impl App {
                             .desired_height(6.0),
                     );
                     let folders = self.batch.as_ref().map_or(0, |s| s.folders.len());
+                    // Between two files the last one stays named, so the line never blinks.
+                    let current = self.current_job();
                     let mut show_current = None;
                     ui.horizontal(|ui| {
                         let mut text = if extracting {
@@ -1518,10 +1540,10 @@ impl App {
                                     }
                                 ));
                         }
-                        if let Some(job) = running {
-                            let doing = match job.step {
-                                Step::Convert if job.kind == Kind::Copy => "Now copying",
-                                Step::Convert if job.kind == Kind::Archive => "Now extracting",
+                        if let Some((job, current)) = current {
+                            let doing = match current.step {
+                                Step::Convert if current.kind == Kind::Copy => "Now copying",
+                                Step::Convert if current.kind == Kind::Archive => "Now extracting",
                                 Step::Convert => "Now converting",
                                 Step::Metadata => "Restoring recording date",
                             };
@@ -1535,6 +1557,7 @@ impl App {
                                 Vec2::new(width, 18.0),
                                 egui::Layout::left_to_right(egui::Align::Center),
                                 |ui| {
+                                    spinner(ui, self.spinning());
                                     ui.add(
                                         egui::Label::new(
                                             RichText::new(text).size(12.0).color(BLUE),
@@ -1710,10 +1733,12 @@ impl App {
     /// The overview of the groups, or the files of the open group.
     fn queue(&mut self, ui: &mut egui::Ui) {
         let live = self.progress;
+        let spinning = self.spinning();
         let Some(batch) = &self.batch else {
             return;
         };
         let overview = &self.overview;
+        let activity = &self.activity;
         let filter = self.filter;
         let Some(open) = self.nav.current().and_then(|key| overview.find(key)) else {
             let shown = overview.groups.iter().filter(|g| g.visible(filter)).count();
@@ -1729,7 +1754,15 @@ impl App {
                 );
             });
             let list_height = (ui.available_height() - 60.0).max(120.0);
-            if let Some(key) = group_list(ui, batch, overview, filter, live, list_height) {
+            let shown = Shown {
+                batch,
+                overview,
+                activity,
+                filter,
+                live,
+                spinning,
+            };
+            if let Some(key) = group_list(ui, &shown, list_height) {
                 self.nav.open(key);
             }
             ui.add_space(8.0);
@@ -1745,7 +1778,8 @@ impl App {
         };
         let group = &overview.groups[open];
         // The header describes the whole group; the tab filters only the list below it.
-        let status = group.status(batch, Filter::All);
+        let status = activity.status(open, group, batch, Filter::All);
+        let active = activity.group() == Some(open);
         let extracting = group.archive.and_then(|i| live_fraction(batch, live, i));
         let mut back = false;
         ui.horizontal(|ui| {
@@ -1773,6 +1807,7 @@ impl App {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let (label, color) = status_chip(status, extracting);
                 badge(ui, &label, color);
+                spinner(ui, spinning && active);
             });
         });
         let all = group.counts(Filter::All);
@@ -1827,6 +1862,7 @@ impl App {
             );
         }
         let jobs = shown;
+        let current = activity.current().map(|c| c.job).filter(|_| spinning);
         area.show_rows(ui, row_height, jobs.len(), |ui, range| {
             for i in range {
                 let job = jobs[i];
@@ -1846,11 +1882,14 @@ impl App {
                         ui.horizontal(|ui| {
                             let (kind, color) = kind_badge(job.kind);
                             badge(ui, kind, color);
-                            let name_width = (ui.available_width() - 120.0).max(120.0);
+                            // A fixed column with room for the spinner, so the statuses line
+                            // up and never move as a file starts or ends.
+                            let name_width = (ui.available_width() - 160.0).max(120.0);
                             ui.allocate_ui_with_layout(
                                 Vec2::new(name_width, 40.0),
                                 egui::Layout::top_down(egui::Align::Min),
                                 |ui| {
+                                    ui.set_min_width(name_width);
                                     ui.add(
                                         egui::Label::new(
                                             RichText::new(filename(&job.input)).strong(),
@@ -1869,6 +1908,7 @@ impl App {
                                     .on_hover_text(job.output.display().to_string());
                                 },
                             );
+                            spinner(ui, current == Some(job.id));
                             let (label, color) = job_label(job);
                             match live
                                 .filter(|(id, _)| *id == job.id && job.state == JobState::Running)
@@ -2549,15 +2589,50 @@ fn bar(ui: &mut egui::Ui, fraction: f32, color: Color32) {
         painter.rect_filled(fill, 3, color);
     }
 }
-/// The overview list: one row per group that `filter` shows. Returns the group clicked.
-fn group_list(
-    ui: &mut egui::Ui,
-    batch: &Session,
-    overview: &Overview,
+/// What the overview list draws from.
+struct Shown<'a> {
+    batch: &'a Session,
+    overview: &'a Overview,
+    activity: &'a Activity,
     filter: Filter,
     live: Option<(uuid::Uuid, VideoProgress)>,
-    height: f32,
-) -> Option<groups::Key> {
+    /// The active row's spinner turns.
+    spinning: bool,
+}
+/// Room for a spinner, also where none turns, so the chips beside it never move.
+const SPINNER: f32 = 14.0;
+/// A spinner in a fixed square. It animates only while `on` and visible, and then asks for
+/// about 30 frames a second; egui's own `Spinner` asks for one at the display rate.
+fn spinner(ui: &mut egui::Ui, on: bool) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(SPINNER), egui::Sense::hover());
+    if !on || !ui.is_rect_visible(rect) {
+        return;
+    }
+    // egui subtracts the predicted frame time (about 17 ms) from the delay.
+    ui.ctx().request_repaint_after(Duration::from_millis(50));
+    let turn = ui.input(|i| i.time) * std::f64::consts::TAU;
+    let radius = SPINNER / 2.0 - 1.5;
+    let points: Vec<egui::Pos2> = (0..=24)
+        .map(|i| {
+            // A three-quarter arc going round.
+            let angle = turn + i as f64 / 24.0 * 1.5 * std::f64::consts::PI;
+            let (sin, cos) = angle.sin_cos();
+            rect.center() + radius * Vec2::new(cos as f32, sin as f32)
+        })
+        .collect();
+    ui.painter()
+        .add(egui::Shape::line(points, egui::Stroke::new(2.0_f32, BLUE)));
+}
+/// The overview list: one row per group that `filter` shows. Returns the group clicked.
+fn group_list(ui: &mut egui::Ui, shown: &Shown, height: f32) -> Option<groups::Key> {
+    let Shown {
+        batch,
+        overview,
+        activity,
+        filter,
+        live,
+        spinning,
+    } = *shown;
     let rows: Vec<usize> = (0..overview.groups.len())
         .filter(|&i| overview.groups[i].visible(filter))
         .collect();
@@ -2567,7 +2642,8 @@ fn group_list(
         ui.add_space(30.0);
         return None;
     }
-    let active = overview.running.map(|(_, group)| group);
+    // Held between two files, so the highlight does not blink (`groups::Activity`).
+    let active = activity.group();
     let mut clicked = None;
     egui::ScrollArea::vertical()
         .id_salt("group_list")
@@ -2576,8 +2652,8 @@ fn group_list(
             for row in range {
                 let group = &overview.groups[rows[row]];
                 let active = active == Some(rows[row]);
-                let (fraction, count, status, extracting) =
-                    group_progress(batch, group, filter, live);
+                let (fraction, count, _, extracting) = group_progress(batch, group, filter, live);
+                let status = activity.status(rows[row], group, batch, filter);
                 let (label, color) = status_chip(status, extracting);
                 let counts_anything =
                     group.counts(filter).total > 0 || status == Status::Extracting;
@@ -2606,7 +2682,7 @@ fn group_list(
                             let (kind, kind_color) = group_badge(group.kind);
                             badge(ui, kind, kind_color);
                             // Fixed columns, so bars, counts and chips line up across rows.
-                            let name_width = (ui.available_width() - 470.0).max(120.0);
+                            let name_width = (ui.available_width() - 492.0).max(120.0);
                             ui.allocate_ui_with_layout(
                                 Vec2::new(name_width, 40.0),
                                 egui::Layout::top_down(egui::Align::Min),
@@ -2638,10 +2714,11 @@ fn group_list(
                                 },
                             );
                             ui.allocate_ui_with_layout(
-                                Vec2::new(150.0, 30.0),
+                                Vec2::new(172.0, 30.0),
                                 egui::Layout::left_to_right(egui::Align::Center),
                                 |ui| {
-                                    ui.set_min_width(150.0);
+                                    ui.set_min_width(172.0);
+                                    spinner(ui, spinning && active);
                                     badge(ui, &label, color);
                                 },
                             );

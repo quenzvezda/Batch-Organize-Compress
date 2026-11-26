@@ -386,6 +386,105 @@ fn display(path: &Path) -> String {
         .unwrap_or(text)
 }
 
+/// The work the queue shows as in progress: the active group row, its chip, the spinners and
+/// "Now converting". A running batch can report no running job between two files (a file
+/// that fails to start, one already published before a crash, later parallel workers), so
+/// this is kept across such snapshots instead of blinking: the file that ran last stays the
+/// current one until the next starts, and its group stays active while it has pending files.
+/// It ends when the batch pauses, finishes or stops, or when nothing is left to run.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Activity {
+    current: Option<Current>,
+}
+
+/// The file the queue shows as current.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Current {
+    pub job: uuid::Uuid,
+    /// Its index into `Session::jobs` in the latest snapshot.
+    pub index: usize,
+    /// Its kind and step while it ran: a finished remux leaves the job at `Step::Convert`.
+    pub kind: Kind,
+    pub step: Step,
+    /// Running in the latest snapshot; false between it and the next file.
+    pub running: bool,
+    /// Its group in the latest overview while that group is active.
+    group: Option<usize>,
+    /// The media type it counts under, for the Images and Videos tabs.
+    media: Option<Kind>,
+}
+
+impl Activity {
+    /// After each snapshot, with the overview built from it.
+    pub fn sync(&mut self, s: &Session, overview: &Overview) {
+        let previous = self.current.take();
+        if !matches!(
+            s.state,
+            BatchState::Running | BatchState::Pausing | BatchState::Finalizing
+        ) {
+            return;
+        }
+        if let Some((index, group)) = overview.running {
+            let job = &s.jobs[index];
+            self.current = Some(Current {
+                job: job.id,
+                index,
+                kind: job.kind,
+                step: job.step,
+                running: true,
+                group: Some(group),
+                media: media(job),
+            });
+            return;
+        }
+        // Between two files: keep the last one while something is left to run.
+        if !s.jobs.iter().any(|j| j.state == JobState::Pending) {
+            return;
+        }
+        let Some(mut current) = previous else {
+            return;
+        };
+        let Some(index) = s.jobs.iter().position(|j| j.id == current.job) else {
+            return;
+        };
+        let group = overview.of_job[index];
+        current.index = index;
+        current.running = false;
+        current.group = (overview.groups[group].counts(Filter::All).pending > 0).then_some(group);
+        self.current = Some(current);
+    }
+    pub fn current(&self) -> Option<&Current> {
+        self.current.as_ref()
+    }
+    /// The group row to highlight.
+    pub fn group(&self) -> Option<usize> {
+        self.current.as_ref().and_then(|c| c.group)
+    }
+    /// The status chip of the group at `index`: between two files the active group keeps
+    /// its in-progress chip instead of falling back to Pending for a moment.
+    pub fn status(&self, index: usize, group: &Group, s: &Session, filter: Filter) -> Status {
+        let status = group.status(s, filter);
+        let Some(current) = self.current.as_ref() else {
+            return status;
+        };
+        let shown = match filter {
+            Filter::All => true,
+            Filter::Images => current.media == Some(Kind::Image),
+            Filter::Videos => current.media == Some(Kind::Video),
+            Filter::Failed => false,
+        };
+        if current.running || current.group != Some(index) || status != Status::Pending || !shown {
+            return status;
+        }
+        match current.kind {
+            Kind::Copy => Status::Copying,
+            Kind::Image | Kind::Video => Status::Converting,
+            // An extracted archive whose files were just planned: none of them runs yet.
+            Kind::Archive => status,
+        }
+    }
+}
+
 /// Which view of the queue is open: the overview, or one group. Kept by key across
 /// snapshots, so a growing or changing queue keeps the group open; a group that disappears
 /// (Edit setup, a new scan) returns to the overview.
@@ -705,6 +804,143 @@ mod tests {
             format!("→ {}", Path::new("C:/out").join("Album A").display())
         );
         assert_eq!(display(Path::new(r"\\?\E:\out\x")), r"E:\out\x");
+    }
+
+    #[test]
+    fn the_active_group_and_its_chip_hold_between_two_files() {
+        let mut s = session(
+            vec![
+                job("A/1.jpg", Kind::Image, Running),
+                job("A/2.jpg", Kind::Image, Pending),
+                job("B/1.jpg", Kind::Image, Pending),
+                job("B/2.mp4", Kind::Video, Pending),
+            ],
+            false,
+        );
+        let mut activity = Activity::default();
+        let mut snapshot = |s: &Session| {
+            let o = Overview::new(s);
+            activity.sync(s, &o);
+            let status: Vec<Status> = o
+                .groups
+                .iter()
+                .enumerate()
+                .map(|(i, g)| activity.status(i, g, s, Filter::All))
+                .collect();
+            let current = activity.current().map(|c| (c.index, c.running));
+            (activity.group(), status, current, activity.clone(), o)
+        };
+        let (group, status, current, ..) = snapshot(&s);
+        assert_eq!(group, Some(0));
+        assert_eq!(status, [Status::Converting, Status::Pending]);
+        assert_eq!(current, Some((0, true)));
+        // A/1 is converted and A/2 has not started yet: the snapshot says nothing runs.
+        s.jobs[0].state = Staged;
+        let (group, status, current, activity, o) = snapshot(&s);
+        assert_eq!(o.groups[0].status(&s, Filter::All), Status::Pending);
+        assert_eq!(group, Some(0));
+        assert_eq!(status, [Status::Converting, Status::Pending]);
+        // The last file stays the current one, as no longer running.
+        assert_eq!(current, Some((0, false)));
+        // Images keep the chip for an image; Videos and Failed never borrow it.
+        assert_eq!(
+            activity.status(0, &o.groups[0], &s, Filter::Images),
+            Status::Converting
+        );
+        assert_eq!(
+            activity.status(1, &o.groups[1], &s, Filter::Images),
+            Status::Pending
+        );
+        assert_eq!(
+            activity.status(0, &o.groups[0], &s, Filter::Videos),
+            o.groups[0].status(&s, Filter::Videos)
+        );
+        assert_eq!(
+            activity.status(0, &o.groups[0], &s, Filter::Failed),
+            o.groups[0].status(&s, Filter::Failed)
+        );
+        // The next file of the same group starts.
+        s.jobs[1].state = Running;
+        let (group, status, current, ..) = snapshot(&s);
+        assert_eq!((group, current), (Some(0), Some((1, true))));
+        assert_eq!(status, [Status::Converting, Status::Pending]);
+        // A's last file is done: nothing is left in A, so it is no longer active, while
+        // "Now converting" keeps naming its file until B starts.
+        s.jobs[1].state = Staged;
+        let (group, status, current, ..) = snapshot(&s);
+        assert_eq!((group, current), (None, Some((1, false))));
+        assert_eq!(
+            status,
+            [Status::Converted { copied: false }, Status::Pending]
+        );
+        // A job in another group starts: it becomes the active one.
+        s.jobs[2].state = Running;
+        let (group, status, current, ..) = snapshot(&s);
+        assert_eq!((group, current), (Some(1), Some((2, true))));
+        assert_eq!(
+            status,
+            [Status::Converted { copied: false }, Status::Converting]
+        );
+        // A copy keeps Copying.
+        s.config.convert = false;
+        s.jobs[2].kind = Kind::Copy;
+        snapshot(&s);
+        s.jobs[2].state = Staged;
+        let (group, status, ..) = snapshot(&s);
+        assert_eq!(group, Some(1));
+        assert_eq!(status[1], Status::Copying);
+    }
+
+    #[test]
+    fn the_activity_ends_when_the_batch_rests_or_nothing_is_left() {
+        let running = || {
+            session(
+                vec![
+                    job("A/1.jpg", Kind::Image, Running),
+                    job("A/2.jpg", Kind::Image, Pending),
+                ],
+                false,
+            )
+        };
+        for state in [
+            BatchState::Paused,
+            BatchState::Finished,
+            BatchState::Stopped,
+        ] {
+            let mut s = running();
+            let mut activity = Activity::default();
+            activity.sync(&s, &Overview::new(&s));
+            assert_eq!(activity.group(), Some(0));
+            // The engine reports the pause (finish, stop) with nothing running.
+            s.jobs[0].state = Staged;
+            s.state = state;
+            let o = Overview::new(&s);
+            activity.sync(&s, &o);
+            assert_eq!((activity.group(), activity.current()), (None, None));
+            assert_eq!(
+                activity.status(0, &o.groups[0], &s, Filter::All),
+                o.groups[0].status(&s, Filter::All)
+            );
+        }
+        // Pausing still runs the current file.
+        let mut s = running();
+        s.state = BatchState::Pausing;
+        let mut activity = Activity::default();
+        activity.sync(&s, &Overview::new(&s));
+        assert_eq!(activity.group(), Some(0));
+        // Running with nothing pending: the finalization comes next, nothing is current.
+        let mut s = running();
+        activity.sync(&s, &Overview::new(&s));
+        s.jobs[0].state = Staged;
+        s.jobs[1].state = Failed("bad".into());
+        activity.sync(&s, &Overview::new(&s));
+        assert_eq!(activity.current(), None);
+        // A gap with no file run before it (right after Start) shows nothing either.
+        let mut s = running();
+        s.jobs[0].state = Pending;
+        let mut activity = Activity::default();
+        activity.sync(&s, &Overview::new(&s));
+        assert_eq!(activity.current(), None);
     }
 
     #[test]
