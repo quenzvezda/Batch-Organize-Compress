@@ -37,17 +37,40 @@ impl Power for RecordedPower {
     }
 }
 
+/// A solid-colour image, saved in the format its extension names.
+fn save_image(path: &Path, width: u32, height: u32, colour: [u8; 3]) {
+    image::RgbImage::from_pixel(width, height, image::Rgb(colour))
+        .save(path)
+        .unwrap();
+}
+
+/// `path` is a JPEG of `size`, whatever its name says.
+fn assert_jpeg(path: &Path, size: (u32, u32)) {
+    let bytes = fs::read(path).unwrap();
+    assert_eq!(
+        image::guess_format(&bytes).unwrap(),
+        image::ImageFormat::Jpeg,
+        "{}",
+        path.display()
+    );
+    let decoded = image::load_from_memory(&bytes).unwrap();
+    assert_eq!(
+        (decoded.width(), decoded.height()),
+        size,
+        "{}",
+        path.display()
+    );
+}
+
 #[test]
-fn real_pillow_pipeline_publishes_and_restores_completed_job() {
+fn real_image_pipeline_publishes_and_restores_completed_job() {
     let root = tempfile::tempdir().unwrap();
     let input = root.path().join("input with spaces");
     fs::create_dir(&input).unwrap();
-    assert!(Process::new("python").args(["-c", "from PIL import Image; import sys; Image.new('RGB',(80,40),'red').save(sys.argv[1])"])
-        .arg(input.join("sample.png")).status().expect("Python with Pillow is required for the conversion integration test").success());
+    save_image(&input.join("sample.png"), 80, 40, [255, 0, 0]);
     let config = Config {
         input,
         output: root.path().join("output with spaces"),
-        python: "python".into(),
         handbrake: "HandBrakeCLI".into(),
         ffprobe: "ffprobe".into(),
         ffmpeg: "ffmpeg".into(),
@@ -128,8 +151,9 @@ fn real_pillow_pipeline_publishes_and_restores_completed_job() {
     drop(engine);
     assert!(!record.exists());
     assert_eq!(*power.0.lock().unwrap(), ["schedule 300", "abort"]);
-    assert!(Process::new("python").args(["-c", "from PIL import Image; import sys; im=Image.open(sys.argv[1]); assert im.size==(20,10); assert im.format=='JPEG'"])
-        .arg(&output).status().unwrap().success());
+    assert_jpeg(&output, (20, 10));
+    let red = image::open(&output).unwrap().to_rgb8();
+    assert!(red.get_pixel(10, 5)[0] > 240 && red.get_pixel(10, 5)[1] < 16);
     let restored = session::load(&checkpoint).unwrap();
     assert_eq!(restored.completed(), 1);
     assert_eq!(restored.jobs[0].state, JobState::Completed);
@@ -204,6 +228,18 @@ fn real_pillow_pipeline_publishes_and_restores_completed_job() {
             .all(|r| r["batch_id"] == restored.id.to_string()
                 && r["job_id"] == restored.jobs[0].id.to_string())
     );
+    // Converted inside the app: no process, and the steps are timed.
+    let started = records
+        .iter()
+        .find(|r| r["event"] == "job_started")
+        .unwrap();
+    assert!(started["data"]["converter_pid"].is_null() && started["data"]["executable"].is_null());
+    let staged = records
+        .iter()
+        .find(|r| r["event"] == "conversion_staged")
+        .unwrap();
+    assert_eq!(staged["data"]["image"]["width"], 20);
+    assert!(staged["data"]["image"]["encode_ms"].is_f64());
 }
 
 /// Encode a short generated clip through the real pipeline. Returns the published output,
@@ -243,7 +279,6 @@ fn encode_clip(
     let config = Config {
         input,
         output: root.join("output"),
-        python: "python".into(),
         handbrake: "HandBrakeCLI".into(),
         ffprobe: "ffprobe".into(),
         ffmpeg: "ffmpeg".into(),
@@ -436,7 +471,6 @@ fn real_handbrake_pipeline_reports_encode_progress() {
     let config = Config {
         input,
         output: root.path().join("output"),
-        python: "python".into(),
         handbrake: "HandBrakeCLI".into(),
         ffprobe: "ffprobe".into(),
         ffmpeg: "ffmpeg".into(),
@@ -536,7 +570,6 @@ if sys.argv[5]=='true': rename_files(str(target))
             let s = planner::plan(Config {
                 input,
                 output: root.path().join("output"),
-                python: "python".into(),
                 handbrake: "HandBrakeCLI".into(),
                 ffprobe: "ffprobe".into(),
                 ffmpeg: "ffmpeg".into(),
@@ -720,7 +753,6 @@ fn matrix_config(
         input,
         output,
         // Copies must not need any of these; conversion plans never run them here.
-        python: "missing-python.exe".into(),
         handbrake: "missing-handbrake.exe".into(),
         ffprobe: "missing-ffprobe.exe".into(),
         ffmpeg: "missing-ffmpeg.exe".into(),
@@ -1499,7 +1531,7 @@ fn real_7zip_never_waits_for_a_password_and_takes_one_on_stdin() {
 }
 
 /// Convert On with an archive holding a real PNG beside a loose one: both become JPEG, and
-/// the archive's folder is the first-level parent. Needs Python with Pillow and 7-Zip.
+/// the archive's folder is the first-level parent. Needs 7-Zip.
 #[test]
 #[ignore]
 fn real_7zip_convert_on_extracts_then_converts() {
@@ -1509,17 +1541,13 @@ fn real_7zip_convert_on_extracts_then_converts() {
     fs::create_dir_all(content.join("Trip")).unwrap();
     let input = root.path().join("input");
     fs::create_dir(&input).unwrap();
-    let image = "from PIL import Image; import sys; [Image.new('RGB',(64,32),'blue').save(p) for p in sys.argv[1:]]";
-    assert!(
-        Process::new("python")
-            .args(["-c", image])
-            .arg(content.join("Trip/pic 2.png"))
-            .arg(content.join("cover.png"))
-            .arg(input.join("root.png"))
-            .status()
-            .unwrap()
-            .success()
-    );
+    for path in [
+        content.join("Trip/pic 2.png"),
+        content.join("cover.png"),
+        input.join("root.png"),
+    ] {
+        save_image(&path, 64, 32, [0, 0, 255]);
+    }
     fs::write(content.join("notes.txt"), b"not media").unwrap();
     pack(
         &tool,
@@ -1532,7 +1560,6 @@ fn real_7zip_convert_on_extracts_then_converts() {
     let config = Config {
         auto_extract: true,
         sevenzip: tool,
-        python: "python".into(),
         rename: true,
         ..matrix_config(input, output.clone(), "".into(), true, false, false)
     };
@@ -1551,16 +1578,7 @@ fn real_7zip_convert_on_extracts_then_converts() {
     assert_eq!(finished.failed(), 0, "{finished:?}");
     drop(engine);
     for published in ["root.jpg", "相册/相册 1.jpg", "相册/Trip/pic 2.jpg"] {
-        let path = output.join(published);
-        assert!(
-            Process::new("python")
-                .args(["-c", "from PIL import Image; import sys; assert Image.open(sys.argv[1]).format=='JPEG'"])
-                .arg(&path)
-                .status()
-                .unwrap()
-                .success(),
-            "{published}"
-        );
+        assert_jpeg(&output.join(published), (64, 32));
     }
     assert!(!output.join("相册/notes.txt").exists());
     assert!(!output.join("相册.zip").exists());

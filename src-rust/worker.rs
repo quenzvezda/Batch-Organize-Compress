@@ -1,4 +1,4 @@
-use crate::model::*;
+use crate::{image_convert, model::*};
 use anyhow::{Context, Result, ensure};
 use std::{
     collections::VecDeque,
@@ -13,15 +13,15 @@ use std::{
     time::Instant,
 };
 
-const PILLOW: &str = include_str!("../workers/pillow_worker.py");
-
-/// The engine owns this handle: a converter or helper process, or a copy running on a
-/// worker thread. Drop also stops it (and reaps a process) on error paths.
+/// The engine owns this handle: a converter or helper process, or a copy or image
+/// conversion running on a worker thread. Drop also stops it (and reaps a process) on
+/// error paths.
 pub struct Conversion(Task);
 
 enum Task {
     Process(Process),
     Copy(Copy),
+    Image(ImageJob),
 }
 
 struct Process {
@@ -60,22 +60,18 @@ fn drain(
 }
 
 impl Conversion {
-    /// The process ID; `None` for a copy, which runs inside the app.
+    /// The process ID; `None` for a copy or an image, which run inside the app.
     pub fn id(&self) -> Option<u32> {
         match &self.0 {
             Task::Process(p) => Some(p.child.id()),
-            Task::Copy(_) => None,
+            Task::Copy(_) | Task::Image(_) => None,
         }
     }
     pub fn spawn(job: &Job, config: &Config) -> Result<Self> {
         let mut command = match job.kind {
             Kind::Copy => return Copy::start(job).map(|copy| Self(Task::Copy(copy))),
             Kind::Archive => anyhow::bail!("Archives are extracted through archive::Archiver"),
-            Kind::Image => {
-                let mut c = Command::new(&config.python);
-                c.args(["-u", "-c", PILLOW]).stdin(Stdio::piped());
-                c
-            }
+            Kind::Image => return ImageJob::start(job, config).map(|i| Self(Task::Image(i))),
             Kind::Video => {
                 let preset: serde_json::Value =
                     serde_json::from_reader(std::fs::File::open(&config.preset)?)?;
@@ -95,23 +91,7 @@ impl Conversion {
                 c
             }
         };
-        let mut active =
-            Process::start(&mut command).context("Cannot launch conversion executable")?;
-        if job.kind == Kind::Image {
-            let mut input = active
-                .child
-                .stdin
-                .take()
-                .context("Missing Pillow input pipe")?;
-            serde_json::to_writer(
-                &mut input,
-                &serde_json::json!({
-                    "version": 1, "job_id": job.id, "input": job.input, "output": job.staging,
-                    "quality": config.quality, "resolution": config.resolution
-                }),
-            )?;
-            input.flush()?;
-        }
+        let active = Process::start(&mut command).context("Cannot launch conversion executable")?;
         Ok(Self(Task::Process(active)))
     }
     /// Run any helper tool (e.g. the ffmpeg metadata remux) with the same handling as a
@@ -149,6 +129,7 @@ impl Conversion {
                     None => true,
                 }),
             Task::Copy(c) => Ok(c.worker.as_ref().is_none_or(|w| w.is_finished())),
+            Task::Image(i) => Ok(i.worker.as_ref().is_none_or(|w| w.is_finished())),
         }
     }
     /// Latest HandBrake progress line in the captured output, or the copied share.
@@ -156,6 +137,14 @@ impl Conversion {
         match &self.0 {
             Task::Process(_) => parse_progress(&self.output()),
             Task::Copy(c) => c.progress(),
+            Task::Image(_) => None,
+        }
+    }
+    /// What a finished image conversion produced, once `finish` collected it.
+    pub fn image_outcome(&self) -> Option<&image_convert::Outcome> {
+        match &self.0 {
+            Task::Image(i) => i.outcome.as_ref(),
+            _ => None,
         }
     }
     pub fn output(&self) -> String {
@@ -167,11 +156,11 @@ impl Conversion {
             .map(|v| String::from_utf8_lossy(&v.iter().copied().collect::<Vec<_>>()).into_owned())
             .unwrap_or_default()
     }
-    /// Bytes of output the process has written so far; 0 for a copy.
+    /// Bytes of output the process has written so far; 0 for a copy or an image.
     pub fn output_len(&self) -> u64 {
         match &self.0 {
             Task::Process(p) => p.received.load(Ordering::Relaxed),
-            Task::Copy(_) => 0,
+            Task::Copy(_) | Task::Image(_) => 0,
         }
     }
     /// Wait for the process (every process of a pipeline) and collect its output. The exit
@@ -180,7 +169,7 @@ impl Conversion {
     /// when a process ended without a code.
     pub fn exit_code(&mut self) -> Result<Option<i32>> {
         let Task::Process(process) = &mut self.0 else {
-            anyhow::bail!("A copy has no exit code");
+            anyhow::bail!("Only a process has an exit code");
         };
         let upstream = match &mut process.upstream {
             Some(upstream) => Some(upstream.wait()?.code()),
@@ -195,10 +184,11 @@ impl Conversion {
             _ => status.code(),
         })
     }
-    pub fn finish(&mut self, kind: Kind, id: uuid::Uuid) -> Result<()> {
+    pub fn finish(&mut self) -> Result<()> {
         let process = match &mut self.0 {
             Task::Process(p) => p,
             Task::Copy(c) => return c.finish(),
+            Task::Image(i) => return i.finish(),
         };
         if let Some(upstream) = &mut process.upstream {
             let status = upstream.wait()?;
@@ -213,25 +203,20 @@ impl Conversion {
             "Conversion exited with {status}: {}",
             self.output()
         );
-        if kind == Kind::Image {
-            let response: serde_json::Value =
-                serde_json::from_str(self.output().trim()).context("Invalid Pillow response")?;
-            ensure!(
-                response["ok"] == true
-                    && response["version"] == 1
-                    && response["job_id"] == id.to_string(),
-                "Pillow response did not match job"
-            );
-        }
         Ok(())
     }
-    /// Stop now: reap the process, or end the copy and close its file, so the caller can
-    /// remove the partial staging file.
+    /// Stop now: reap the process, or end the copy or image conversion and close its file,
+    /// so the caller can remove the partial staging file. An image conversion ends after
+    /// its current step (read, decode, resize, encode or write).
     pub fn stop(&mut self) -> Result<()> {
         match &mut self.0 {
             Task::Process(p) => p.stop(),
             Task::Copy(c) => {
                 c.stop();
+                Ok(())
+            }
+            Task::Image(i) => {
+                i.stop();
                 Ok(())
             }
         }
@@ -522,6 +507,56 @@ impl Copy {
     }
 }
 
+/// Converts an image into its staging JPEG on a worker thread (`image_convert::convert`),
+/// so a large picture neither blocks the engine's command handling nor needs a process.
+struct ImageJob {
+    worker: Option<thread::JoinHandle<Result<image_convert::Outcome>>>,
+    cancel: Arc<AtomicBool>,
+    outcome: Option<image_convert::Outcome>,
+}
+
+impl ImageJob {
+    fn start(job: &Job, config: &Config) -> Result<Self> {
+        let (input, output) = (job.input.clone(), job.staging.clone());
+        let (quality, [width, height]) = (config.quality, config.resolution);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let stop = cancel.clone();
+        let worker = thread::Builder::new()
+            .name("image-convert".into())
+            .spawn(move || image_convert::convert(&input, &output, quality, (width, height), &stop))
+            .context("Cannot start the image conversion")?;
+        Ok(Self {
+            worker: Some(worker),
+            cancel,
+            outcome: None,
+        })
+    }
+    fn finish(&mut self) -> Result<()> {
+        let worker = self
+            .worker
+            .take()
+            .context("The image conversion was already collected")?;
+        // A panicking decoder fails this image only; the message says what went wrong.
+        let outcome = worker.join().map_err(|panic| {
+            let message = panic
+                .downcast_ref::<&str>()
+                .map(|s| s.to_string())
+                .or_else(|| panic.downcast_ref::<String>().cloned())
+                .unwrap_or_default();
+            anyhow::anyhow!("The image decoder failed unexpectedly: {message}")
+        })??;
+        self.outcome = Some(outcome);
+        Ok(())
+    }
+    /// Returns once the worker ended, so no file of the conversion is open any more.
+    fn stop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
 /// Add another process to a kill-on-close job object.
 #[cfg(windows)]
 fn assign(job: &std::os::windows::io::OwnedHandle, child: &Child) -> Result<()> {
@@ -692,6 +727,25 @@ impl Conversion {
         }
         Self(Task::Process(process))
     }
+    /// An image conversion that has written part of `staging` and runs until it is stopped,
+    /// like a large picture in the middle of a step.
+    pub(crate) fn unfinished_image_fixture(staging: &std::path::Path) -> Self {
+        let staging = staging.to_path_buf();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let stop = cancel.clone();
+        let worker = thread::spawn(move || {
+            let _partial = File::create_new(&staging).unwrap();
+            while !stop.load(Ordering::Relaxed) {
+                thread::sleep(std::time::Duration::from_millis(5));
+            }
+            anyhow::bail!(image_convert::STOPPED)
+        });
+        Self(Task::Image(ImageJob {
+            worker: Some(worker),
+            cancel,
+            outcome: None,
+        }))
+    }
     /// A copy into `staging` of `total` bytes that arrive slowly (about 6 MB/s), so a test
     /// can stop it halfway.
     pub(crate) fn slow_copy_fixture(staging: &std::path::Path, total: u64) -> Self {
@@ -819,7 +873,7 @@ mod tests {
     /// Tool paths that cannot run: a copy must not need any of them.
     fn no_tools(root: &std::path::Path) -> Config {
         serde_json::from_value(serde_json::json!({
-            "input":root,"output":root,"python":"","handbrake":"","ffprobe":"","ffmpeg":"",
+            "input":root,"output":root,"handbrake":"","ffprobe":"","ffmpeg":"",
             "preset":"","quality":0,"resolution":[0,0],"reorganize":false,"rename":false,
             "convert":false}))
         .unwrap()
@@ -839,7 +893,7 @@ mod tests {
         let mut copy = Conversion::spawn(&job, &no_tools(root.path())).unwrap();
         assert_eq!(copy.id(), None);
         wait(&mut copy);
-        copy.finish(Kind::Copy, job.id).unwrap();
+        copy.finish().unwrap();
         assert_eq!(
             std::fs::read(&job.staging).unwrap(),
             std::fs::read(&job.input).unwrap()
@@ -854,7 +908,7 @@ mod tests {
         let job = copy_job(empty.path(), 0);
         let mut copy = Conversion::spawn(&job, &no_tools(empty.path())).unwrap();
         wait(&mut copy);
-        copy.finish(Kind::Copy, job.id).unwrap();
+        copy.finish().unwrap();
         assert_eq!(std::fs::metadata(&job.staging).unwrap().len(), 0);
         assert_eq!(copy.progress(), None);
     }
@@ -865,7 +919,7 @@ mod tests {
         job.source_size = 11; // As if the file had changed since planning.
         let mut copy = Conversion::spawn(&job, &no_tools(root.path())).unwrap();
         wait(&mut copy);
-        let error = copy.finish(Kind::Copy, job.id).unwrap_err().to_string();
+        let error = copy.finish().unwrap_err().to_string();
         assert!(error.contains("changed while it was copied"), "{error}");
     }
     #[test]

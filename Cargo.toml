@@ -24,10 +24,21 @@ walkdir = "2"
 same-file = "1"
 fs2 = "0.4"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
+# Image conversion (docs/image-conversion.md). zune-jpeg is decoded directly and pinned with
+# zune-core: image_convert.rs works around a CMYK bug of exactly this version.
+image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "gif", "bmp"] }
+zune-jpeg = "=0.5.15"
+zune-core = "=0.5.3"
+fast_image_resize = { version = "6.2.0", default-features = false, features = ["std"] }
+jpeg-encoder = { version = "0.7.1", features = ["simd"] }
 
 [target.'cfg(windows)'.dependencies]
 winreg = "0.56"
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_System_SystemInformation", "Win32_Media_Audio"] }
+
+[dev-dependencies]
+# Writes the palette, tRNS and eXIf fixtures of the image conversion tests.
+png = "0.18"
 
 [[test]]
 name = "pipeline"

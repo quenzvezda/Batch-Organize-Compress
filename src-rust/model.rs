@@ -9,7 +9,8 @@ use uuid::Uuid;
 pub struct Config {
     pub input: PathBuf,
     pub output: PathBuf,
-    pub python: PathBuf,
+    // Sessions written while images were converted by Python with Pillow also hold a
+    // `python` path. Unknown fields are ignored, so they load without it.
     pub handbrake: PathBuf,
     /// Reads the source `creation_time`. Sessions written before metadata restoration load
     /// with the tool found on PATH.
@@ -371,6 +372,24 @@ mod tests {
         assert!(config.ffprobe.to_string_lossy().contains("ffprobe"));
         assert!(config.ffmpeg.to_string_lossy().contains("ffmpeg"));
         assert!(config.convert); // Older sessions always converted.
+    }
+    #[test]
+    fn sessions_from_the_pillow_worker_load_and_are_saved_without_python() {
+        // Written while images were converted by Python: the `python` path is ignored.
+        let session: Session = serde_json::from_value(serde_json::json!({
+            "version":2,"id":uuid::Uuid::nil(),"state":"Paused",
+            "jobs":[{"id":uuid::Uuid::nil(),"input":"C:/in/a.png","output":"C:/out/a.jpg",
+                "staging":"C:/temp/a.jpg","kind":"Image","state":"Pending",
+                "source_size":1,"source_modified":2}],
+            "config":{"input":"C:/in","output":"C:/out","handbrake":"HandBrakeCLI",
+                "python":"C:/Python312/python.exe","ffprobe":"ffprobe","ffmpeg":"ffmpeg",
+                "preset":"","quality":85,"resolution":[2000,2000],"reorganize":false,
+                "rename":false}}))
+        .unwrap();
+        assert_eq!(session.jobs[0].kind, Kind::Image);
+        let saved = serde_json::to_value(&session).unwrap();
+        assert!(saved["config"].get("python").is_none());
+        assert_eq!(saved["config"]["handbrake"], "HandBrakeCLI");
     }
     #[test]
     fn sessions_without_folders_load_and_copy_jobs_round_trip() {

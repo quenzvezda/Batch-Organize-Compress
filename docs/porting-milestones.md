@@ -3,8 +3,9 @@
 The legacy Python app (`src/`) still has features the Rust engine (`src-rust/`) lacks.
 This file orders the remaining port work. Behavior rules that already exist live in
 [legacy-parity.md](legacy-parity.md) and still apply. In particular: plan before work,
-never overwrite or auto-delete existing output, and keep Python only as the Pillow
-worker.
+and never overwrite or auto-delete existing output. Python is no longer used at runtime:
+images are converted in Rust (see [image-conversion.md](image-conversion.md)); Python
+remains a development dependency for the tests that compare against the legacy modules.
 
 Order is by value per effort. Milestone 6 landed in two rounds: extraction first, then
 the password vault.
@@ -32,10 +33,10 @@ Known issues to fix separately (not part of a milestone):
   **Video preset** field and the queue's **File details** (`\\?\E:\...\input\...`).
   The session config stores `input`, `output` and `preset` in that form. Display
   paths without the prefix; decide whether the stored form should change too.
-- HandBrakeCLI and Python are not validated at scan time. Only ffprobe and ffmpeg are,
-  and only when the batch has videos (milestone 3). Validate them the same way, by
-  running the tool before any folder is created, so a wrong path does not surface
-  only when the first job starts.
+- HandBrakeCLI is not validated at scan time. Only ffprobe and ffmpeg are, and only
+  when the batch has videos (milestone 3). Validate it the same way, by running the tool
+  before any folder is created, so a wrong path does not surface only when the first
+  job starts. (Images need no tool since the Rust converter replaced Pillow.)
 - After **Edit setup** the closed queue still lists its jobs as Pending, the footer says
   "Ready to scan", and **Restore queue** silently brings back the settings the queue was
   scanned with, even if the sidebar now differs. Mark the list as a previous scan and warn
@@ -45,8 +46,10 @@ Fixed outside a milestone:
 
 - The Pillow worker read its UTF-8 request through text-mode stdin, which Python decodes
   with the ANSI code page (cp1252 here), so images whose source path contained non-ASCII
-  characters (e.g. `魔女 1.png`) failed with "No such file". It now reads
-  `sys.stdin.buffer`; `tests-rust/test_pillow_worker.py` sends raw UTF-8 like serde_json.
+  characters (e.g. `魔女 1.png`) failed with "No such file". It then read
+  `sys.stdin.buffer`. The worker is gone since roadmap item 3; the in-process converter
+  takes the path directly, and `cjk_paths_convert_and_the_source_is_released` in
+  `src-rust/image_convert.rs` keeps the case covered.
 
 UI improvement after milestone 6:
 
@@ -70,16 +73,20 @@ Next: toward an installable app (agreed order):
 2. **Installer-ready default paths.** Move the vault and preset defaults (now under
    `<app>\config\`) and the checkpoint to `%LOCALAPPDATA%\BatchMover`, because an
    installed app folder is read-only.
-3. **Research a Rust replacement for the Pillow worker** (optional). The `image` crate
-   for resizing plus a JPEG encoder and EXIF copy would remove Python from the install.
-   Compare output quality and size against Pillow (resampling filter and quality scale
-   differ) before deciding.
-4. **First-run setup.** Detect 7-Zip, HandBrakeCLI, ffmpeg/ffprobe (and Python if still
-   needed), offer downloads from the official sources with SHA-256 verification, and
-   write the chosen paths into `settings.json`. 7-Zip may be bundled; HandBrakeCLI and
-   ffmpeg are GPL, so prefer downloading them.
+3. **Research a Rust replacement for the Pillow worker** — done. Images are
+   converted in the app by `src-rust/image_convert.rs` (`image` + zune-jpeg decoding,
+   Pillow `thumbnail` semantics on fast_image_resize, jpeg-encoder with a lossless Huffman
+   optimization pass); on the 32 benchmark samples the total size is +0.16 % against
+   Pillow (16-bit grey PNG excluded), with identical dimensions and EXIF. Python is no
+   longer needed at runtime. Research, results and the deliberate differences:
+   [image-conversion.md](image-conversion.md). Stage 2, not started: cheaper checkpoints
+   and adaptive parallel image conversion.
+4. **First-run setup.** Detect 7-Zip, HandBrakeCLI and ffmpeg/ffprobe (Python is no
+   longer needed), offer downloads from the official sources with SHA-256 verification,
+   and write the chosen paths into `settings.json`. 7-Zip may be bundled; HandBrakeCLI
+   and ffmpeg are GPL, so prefer downloading them.
 5. **Installer package.** Per-user install under `%LOCALAPPDATA%\Programs` without admin
-   rights (e.g. Inno Setup).
+   rights (e.g. Inno Setup). No Python runtime has to be installed or bundled.
 
 Candidate, not scheduled: pause a running encode in place through HandBrakeCLI's
 interactive `p`/`r` over a ConPTY (see
@@ -116,7 +123,7 @@ the app's exact command and a bundled preset, came out with the encode time at f
 level and on the video and audio streams. All bundled presets write `av_mp4` with the
 first audio track only, no subtitles and no web optimization (`Optimize: false`, or
 `Mp4HttpOptimize: false` in the two older exports). Images are already covered because
-the Pillow worker keeps EXIF.
+the image converter keeps EXIF.
 
 ### Settings
 
@@ -125,7 +132,7 @@ plus the Windows user/machine PATH entries) and editable under **Advanced · con
 tools**. Sessions without the fields load with the discovered tools. When a scan finds
 at least one video, the engine runs `<tool> -version` for both and refuses the scan if
 either fails, before any folder is created. A missing tool therefore shows up before
-hours of encoding, not after. HandBrakeCLI and Python are still not checked at scan time.
+hours of encoding, not after. HandBrakeCLI is still not checked at scan time.
 
 ### Behavior
 
@@ -325,7 +332,7 @@ dimensions are not validated while Convert is off.
   folder needs (new, and applied to conversions too), any existing output path (no
   overwrite), and a file where an empty folder goes.
 - No tool is needed. The scan runs no tool check, because a copy batch has no video job,
-  and no job starts Python, HandBrake, ffprobe or ffmpeg. Their paths may be empty or
+  and no job starts HandBrake, ffprobe or ffmpeg. Their paths may be empty or
   invalid.
 - Copies stage as `converted/<job UUID>.copy`.
 
@@ -787,7 +794,8 @@ are grouped by name only: Rar 7 no longer writes RAR4 volume names and 7-Zip can
   CJK names inside, a loose file, the Convert Off batch and its output tree byte for byte,
   plus that the fixture password appears in no log or checkpoint; encrypted fixtures
   failing within 5 s through the extraction step itself and extracting with the password on
-  stdin; Convert On extracting `相册.zip` and converting its PNGs with Pillow.
+  stdin; Convert On extracting `相册.zip` and converting its PNGs (with Pillow until
+  roadmap item 3, now in Rust).
 
 ### Known limitations
 

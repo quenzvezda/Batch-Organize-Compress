@@ -42,7 +42,20 @@ against power loss. Logs are not automatically deleted by legacy-folder cleanup.
 
 Important events include commands received/applied, checkpoint state and counts,
 converter PID/executable/input/staging/output, conversion result, publication,
-cleanup result and engine errors. Converter progress output is not dumped on every
+cleanup result and engine errors.
+
+Images are converted inside the app on a worker thread (no Python or other process), so
+their `job_started` has `kind` `Image` and null `converter_pid` and `executable`.
+`conversion_staged` carries an `image` object: `format` (container and decoded layout,
+e.g. `Jpeg/YCbCr`, `Png/Rgba8`, `Jpeg/CMYK`), `source_width`/`source_height`,
+`width`/`height`, `bytes`, `exif_bytes`, `huffman_optimized` (false means the standard
+Huffman tables were kept; expected never), and the step times `read_ms`, `decode_ms`,
+`resize_ms`, `encode_ms` and `write_ms`. A failed image logs `conversion_failed` with the
+message in `state` (e.g. `cannot identify image file '…'`, `image file is truncated (…)`,
+`unsupported JPEG layout (…)`) and no `image` object. Force stop during an image logs
+`converter_stop_requested` and `converter_reaped` with a null PID once the current step
+ended, then `partial_removed_requeued`. Filter with `-Event 'conversion_*' -Json`; see
+[image-conversion.md](image-conversion.md) for the steps and messages. Converter progress output is not dumped on every
 frame. Conversion errors include the existing bounded diagnostic tail. Passwords
 and credentials must never be added to diagnostic fields: vault passwords go to 7-Zip's
 stdin, so the logged 7-Zip arguments never hold one, and archive records carry only

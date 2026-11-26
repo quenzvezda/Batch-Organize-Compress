@@ -1146,13 +1146,14 @@ impl Actor {
         let job_id = job.id;
         self.record("ERROR", "metadata_remux_failed", Some(job_id), data)
     }
-    /// A finished HandBrake or Pillow run. A video whose source has a `creation_time` moves
-    /// straight on to the metadata remux, which still counts as the current file for Pause.
+    /// A finished HandBrake run, copy or image conversion. A video whose source has a
+    /// `creation_time` moves straight on to the metadata remux, which still counts as the
+    /// current file for Pause.
     fn finish_conversion(&mut self, index: usize, mut process: Conversion) -> Result<()> {
         let s = self.session.as_mut().context("Missing session")?;
         let job = &mut s.jobs[index];
         let converter_pid = process.id();
-        let result = process.finish(job.kind, job.id).and_then(|_| {
+        let result = process.finish().and_then(|_| {
             let size = fs::metadata(&job.staging)?.len();
             if job.kind == Kind::Copy {
                 // An empty source is a valid copy; a short one is not.
@@ -1191,8 +1192,12 @@ impl Actor {
                 Err(error) => self.fail_remux(index, &error, "")?,
             }
         } else {
-            let data = json!({"converter_pid":converter_pid,"state":job.state,"staging":job.staging,
+            let mut data = json!({"converter_pid":converter_pid,"state":job.state,"staging":job.staging,
                 "output":job.output,"creation_time":job.creation_time});
+            // Sizes and the time of each step of an image converted in the app.
+            if let Some(outcome) = process.image_outcome() {
+                data["image"] = json!(outcome);
+            }
             self.record(
                 if failed { "ERROR" } else { "INFO" },
                 if failed {
@@ -1219,7 +1224,7 @@ impl Actor {
         let creation_time = job.creation_time.clone().unwrap_or_default();
         let media = &mut self.media;
         let result = process
-            .finish(Kind::Video, job.id)
+            .finish()
             .and_then(|_| {
                 ensure!(
                     fs::metadata(&target)?.len() > 0,
@@ -1836,7 +1841,7 @@ impl Actor {
                     && job.step == Step::Convert
                 {
                     log.event("INFO","job_started",Some(s.id),Some(job.id),json!({"converter_pid":process.id(),"input":job.input,"staging":job.staging,"output":job.output,"kind":job.kind,
-                    "executable":match job.kind { Kind::Image => Some(&s.config.python), Kind::Video => Some(&s.config.handbrake), Kind::Copy | Kind::Archive => None },
+                    "executable":match job.kind { Kind::Video => Some(&s.config.handbrake), Kind::Image | Kind::Copy | Kind::Archive => None },
                     "bytes":job.source_size}))?;
                 }
                 job.state = JobState::Running;
@@ -2241,7 +2246,6 @@ mod tests {
         Config {
             input: root.join("in"),
             output: root.join("out"),
-            python: "does-not-exist".into(),
             handbrake: "does-not-exist".into(),
             ffprobe: "does-not-exist".into(),
             ffmpeg: "does-not-exist".into(),
@@ -2390,13 +2394,12 @@ mod tests {
         assert_eq!(a.session.as_ref().unwrap().state, BatchState::Paused);
         assert_eq!(a.session.as_ref().unwrap().jobs[0].state, JobState::Pending);
         a.command(Command::Resume).unwrap();
-        a.tick().unwrap();
+        settle(&mut a);
+        // The fixture is not an image; the conversion fails and the batch finishes.
         assert!(matches!(
-            a.session.as_ref().unwrap().jobs[0].state,
-            JobState::Failed(_)
+            &a.session.as_ref().unwrap().jobs[0].state,
+            JobState::Failed(error) if error.starts_with("cannot identify image file")
         ));
-        a.tick().unwrap();
-        a.tick().unwrap();
         assert_eq!(a.session.as_ref().unwrap().state, BatchState::Finished);
         a.command(Command::RetryFailed).unwrap();
         assert_eq!(a.session.as_ref().unwrap().jobs[0].state, JobState::Pending);
@@ -3351,6 +3354,132 @@ mod tests {
     const OLD: Duration = Duration::from_secs(1_000_000_000);
     /// A copy-only batch with tools that cannot run: files modified in 2001, one of them
     /// not media and one empty, plus an empty folder.
+    /// A batch of two real PNG images (`a.png` 300×200, `b.png` 40×20) converting to 100 px.
+    fn planned_images(root: &std::path::Path) -> Session {
+        let input = root.join("in");
+        fs::create_dir_all(&input).unwrap();
+        for (name, width, height) in [("a.png", 300, 200), ("b.png", 40, 20)] {
+            image::RgbImage::from_fn(width, height, |x, y| image::Rgb([x as u8, y as u8, 80]))
+                .save(input.join(name))
+                .unwrap();
+        }
+        fs::create_dir_all(root.join("out")).unwrap();
+        planner::plan(Config {
+            resolution: [100, 100],
+            ..config(root)
+        })
+        .unwrap()
+    }
+    #[test]
+    fn images_convert_in_the_app_and_log_their_steps() {
+        let root = tempfile::tempdir().unwrap();
+        let (mut a, _events) = media_actor(root.path(), &FakeMedia::default());
+        let config = planned_images(root.path()).config;
+        a.command(Command::Plan(config)).unwrap();
+        a.command(Command::Resume).unwrap();
+        settle(&mut a);
+        let s = a.session.as_ref().unwrap();
+        assert_eq!(
+            (s.state, s.completed(), s.failed()),
+            (BatchState::Finished, 2, 0)
+        );
+        let sizes: Vec<_> = s
+            .jobs
+            .iter()
+            .map(|j| image::image_dimensions(&j.output).unwrap())
+            .collect();
+        assert_eq!(sizes, [(100, 67), (40, 20)]);
+        let started = records(root.path(), "job_started");
+        assert!(started.iter().all(|r| r["data"]["converter_pid"].is_null()
+            && r["data"]["executable"].is_null()
+            && r["data"]["kind"] == "Image"));
+        let staged = records(root.path(), "conversion_staged");
+        let image = &staged[0]["data"]["image"];
+        assert_eq!(
+            (image["width"].as_u64(), image["height"].as_u64()),
+            (Some(100), Some(67))
+        );
+        assert_eq!(image["source_width"], 300);
+        assert_eq!(image["format"], "Png/Rgb8");
+        for step in ["read_ms", "decode_ms", "resize_ms", "encode_ms", "write_ms"] {
+            assert!(image[step].as_f64().is_some(), "{step}");
+        }
+    }
+    #[test]
+    fn pause_waits_for_an_image_and_force_stop_requeues_it() {
+        let root = tempfile::tempdir().unwrap();
+        let (mut a, _events) = media_actor(root.path(), &FakeMedia::default());
+        let config = planned_images(root.path()).config;
+        a.command(Command::Plan(config)).unwrap();
+        a.command(Command::Resume).unwrap();
+        a.tick().unwrap(); // The first image starts.
+        assert!(a.active.is_some());
+        a.command(Command::Pause).unwrap();
+        settle(&mut a);
+        let s = a.session.as_ref().unwrap();
+        assert_eq!(s.state, BatchState::Paused);
+        assert_eq!(
+            s.jobs.iter().map(|j| j.state.clone()).collect::<Vec<_>>(),
+            [JobState::Staged, JobState::Pending]
+        );
+        assert!(!s.jobs[0].output.exists()); // Published only when Finalizing.
+
+        // Force stop while the second image is in the middle of a step.
+        a.command(Command::Resume).unwrap();
+        let s = a.session.as_mut().unwrap();
+        s.jobs[1].state = JobState::Running;
+        let staging = s.jobs[1].staging.clone();
+        a.active = Some((1, Conversion::unfinished_image_fixture(&staging)));
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !staging.exists() {
+            assert!(std::time::Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(5));
+        }
+        a.command(Command::StopAndRequeue).unwrap();
+        assert!(a.active.is_none());
+        assert!(!staging.exists());
+        let restored = session::load(&a.checkpoint).unwrap();
+        assert_eq!(restored.state, BatchState::Paused);
+        assert_eq!(restored.jobs[1].state, JobState::Pending);
+        let stopped = records(root.path(), "converter_stop_requested");
+        assert!(stopped[0]["data"]["converter_pid"].is_null());
+        assert_eq!(records(root.path(), "partial_removed_requeued").len(), 1);
+        // Like after an app close: the restored queue converts the image from the start.
+        a.session = Some(restored);
+        a.command(Command::Resume).unwrap();
+        settle(&mut a);
+        let s = a.session.as_ref().unwrap();
+        assert_eq!((s.state, s.completed()), (BatchState::Finished, 2));
+        assert_eq!(
+            image::image_dimensions(&s.jobs[1].output).unwrap(),
+            (40, 20)
+        );
+    }
+    #[test]
+    fn a_damaged_image_fails_with_its_reason_and_keeps_no_staging_file() {
+        let root = tempfile::tempdir().unwrap();
+        let (mut a, _events) = media_actor(root.path(), &FakeMedia::default());
+        let mut config = planned_images(root.path()).config;
+        let source = config.input.join("a.png");
+        let bytes = fs::read(&source).unwrap();
+        fs::write(&source, &bytes[..bytes.len() / 2]).unwrap();
+        config.keep_modified_time = true;
+        a.command(Command::Plan(config)).unwrap();
+        a.command(Command::Resume).unwrap();
+        settle(&mut a);
+        let s = a.session.as_ref().unwrap();
+        assert_eq!((s.completed(), s.failed()), (1, 1));
+        let JobState::Failed(error) = &s.jobs[0].state else {
+            panic!("{:?}", s.jobs[0].state)
+        };
+        assert!(error.starts_with("image file is truncated"), "{error}");
+        assert!(!s.jobs[0].staging.exists() && !s.jobs[0].output.exists());
+        let failed = records(root.path(), "conversion_failed");
+        assert_eq!(failed.len(), 1);
+        assert!(failed[0]["data"]["image"].is_null());
+        // The other image got its source's modified time.
+        assert_eq!(modified(&s.jobs[1].output), modified(&s.jobs[1].input));
+    }
     fn planned_copy(root: &std::path::Path) -> Session {
         let input = root.join("in");
         for (name, bytes) in [

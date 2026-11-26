@@ -175,7 +175,6 @@ pub struct App {
     batch: Option<Session>,
     input: String,
     output: String,
-    python: String,
     handbrake: String,
     ffprobe: String,
     ffmpeg: String,
@@ -239,7 +238,6 @@ impl App {
             batch: None,
             input: locations.root.join("input").display().to_string(),
             output: locations.root.join("output").display().to_string(),
-            python: locations.python.display().to_string(),
             handbrake: locations.handbrake.display().to_string(),
             ffprobe: locations.ffprobe.display().to_string(),
             ffmpeg: locations.ffmpeg.display().to_string(),
@@ -289,7 +287,6 @@ impl App {
         Config {
             input: self.input.clone().into(),
             output: self.output.clone().into(),
-            python: self.python.clone().into(),
             handbrake: self.handbrake.clone().into(),
             ffprobe: self.ffprobe.clone().into(),
             ffmpeg: self.ffmpeg.clone().into(),
@@ -420,7 +417,6 @@ impl App {
                         self.input = batch.config.input.display().to_string();
                         self.output = batch.config.output.display().to_string();
                         self.preset = batch.config.preset.display().to_string();
-                        self.python = batch.config.python.display().to_string();
                         self.handbrake = batch.config.handbrake.display().to_string();
                         self.ffprobe = batch.config.ffprobe.display().to_string();
                         self.ffmpeg = batch.config.ffmpeg.display().to_string();
@@ -662,7 +658,7 @@ impl App {
                             full_card(ui, |ui| {
                                 section(ui, "Conversion", "Image and video output settings.");
                                 check(ui, &mut self.convert, "Convert")
-                                    .on_hover_text("Convert images to JPEG and videos to MP4; other files are skipped. Off copies every source file unchanged, including non-media files, without Python, HandBrake or ffmpeg.");
+                                    .on_hover_text("Convert images to JPEG and videos to MP4; other files are skipped. Off copies every source file unchanged, including non-media files, without HandBrake or ffmpeg.");
                                 check_hint(
                                     ui,
                                     if self.convert {
@@ -810,12 +806,6 @@ impl App {
                             egui::CollapsingHeader::new("Advanced · conversion tools").show(
                                 ui,
                                 |ui| {
-                                    path_field(
-                                        ui,
-                                        "Python executable",
-                                        &mut self.python,
-                                        PathPicker::Executable,
-                                    );
                                     path_field(
                                         ui,
                                         "HandBrakeCLI executable",
@@ -2946,7 +2936,6 @@ mod tests {
             config: Config {
                 input: "C:/in".into(),
                 output: "C:/out".into(),
-                python: "".into(),
                 handbrake: "".into(),
                 ffprobe: "".into(),
                 ffmpeg: "".into(),

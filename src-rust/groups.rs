@@ -524,7 +524,6 @@ mod tests {
         Config {
             input: "C:/in".into(),
             output: "C:/out".into(),
-            python: "".into(),
             handbrake: "".into(),
             ffprobe: "".into(),
             ffmpeg: "".into(),

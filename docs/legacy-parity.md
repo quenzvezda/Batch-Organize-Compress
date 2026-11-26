@@ -41,7 +41,7 @@ Additional legacy details to lock down with fixtures:
 - Convert Off copies all input files before organization/renaming, including
   non-media files, which then share the Re-organize and Rename counters. Empty
   folders are copied too; Re-organize keeps only empty first-level folders. It is not
-  a no-op and does not require Pillow, HandBrake, ffprobe or ffmpeg. Done, with a
+  a no-op and does not require HandBrake, ffprobe or ffmpeg. Done, with a
   deliberate divergence: the system files `desktop.ini`, `Thumbs.db`, `ehthumbs.db` and
   `.DS_Store` are skipped and take no counter number; a folder left with only them is
   created empty. File attributes are not copied, and a source with only empty folders
@@ -65,7 +65,9 @@ The current, ordered port plan with sub-milestones is in
    restored finished session, or merely submitted control command.
 3. Port archive extraction and its password/retry flow. Rust should own staging,
    queue and subprocesses; expose CLI paths for `7z.exe` and `UnRAR.exe` (and assess
-   `WinRAR.exe` as an alternative). Python remains a Pillow conversion worker.
+   `WinRAR.exe` as an alternative). Python remained a Pillow conversion worker until
+   images moved into Rust (see [image-conversion.md](image-conversion.md)); Python is no
+   longer needed at runtime.
    Validate those settings through actual extraction jobs, not inactive fields.
    Done (milestone 6). Round 1: 7-Zip alone handles every format including RAR5, so UnRAR
    is not used; 7-Zip is validated by extracting a test archive at scan time. Extracted

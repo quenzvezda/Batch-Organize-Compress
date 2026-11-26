@@ -107,7 +107,6 @@ mod tests {
         let s = crate::planner::plan(Config {
             input,
             output: dir.path().join("out"),
-            python: "python".into(),
             handbrake: "HandBrakeCLI".into(),
             ffprobe: "ffprobe".into(),
             ffmpeg: "ffmpeg".into(),

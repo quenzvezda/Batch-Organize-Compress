@@ -11,7 +11,6 @@ pub struct Locations {
     pub root: PathBuf,
     pub checkpoint: PathBuf,
     pub preset: PathBuf,
-    pub python: PathBuf,
     pub handbrake: PathBuf,
     pub ffprobe: PathBuf,
     pub ffmpeg: PathBuf,
@@ -66,7 +65,6 @@ pub fn discover() -> Result<Locations> {
         root,
         checkpoint,
         preset,
-        python: find_tool("python", &paths),
         handbrake: find_tool("HandBrakeCLI", &paths),
         ffprobe: find_tool("ffprobe", &paths),
         ffmpeg: find_tool("ffmpeg", &paths),
@@ -224,13 +222,13 @@ mod tests {
     fn executable_lookup_preserves_spaces() {
         let temp = tempfile::tempdir().unwrap();
         let name = if cfg!(windows) {
-            "python.exe"
+            "HandBrakeCLI.exe"
         } else {
-            "python"
+            "HandBrakeCLI"
         };
         fs::write(temp.path().join(name), b"fixture").unwrap();
         assert_eq!(
-            find_tool("python", &[temp.path().to_path_buf()]),
+            find_tool("HandBrakeCLI", &[temp.path().to_path_buf()]),
             temp.path().join(name)
         );
     }

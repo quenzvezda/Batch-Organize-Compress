@@ -11,9 +11,10 @@ documented in [debugging.md](debugging.md). Use Open logs in the GUI and
 ## Run the compiled application
 
 Open `Batch Mover.exe` beside the README. Normal launches require no Cargo, Rust
-compiler, terminal or batch file. Python with Pillow, HandBrakeCLI, ffprobe and ffmpeg
-are still external conversion dependencies, and 7-Zip (`7z.exe`) extracts archives when
-Auto-extract is on. Executable discovery checks the inherited PATH
+compiler, terminal or batch file, and no Python: images are converted inside the app
+(see [image-conversion.md](image-conversion.md)). HandBrakeCLI, ffprobe and ffmpeg are
+still external conversion dependencies for videos, and 7-Zip (`7z.exe`) extracts
+archives when Auto-extract is on. Executable discovery checks the inherited PATH
 and Windows user/machine PATH registry entries without changing the environment.
 
 To rebuild the executable after source changes, use `start-rust.bat --build`
@@ -48,9 +49,9 @@ subfolder ancestors and linked output subfolders escaping the destination are re
 
 Defaults are relative to the running executable. Cargo development builds detect
 their checkout at runtime. If no adjacent preset exists, an embedded default is
-written to `%LOCALAPPDATA%\BatchMover`. The Pillow worker is embedded as well;
-Python with Pillow, HandBrakeCLI, ffprobe and ffmpeg must be installed separately. This
-is a compiled application, not yet an installer bundling all external media tools.
+written to `%LOCALAPPDATA%\BatchMover`. HandBrakeCLI, ffprobe and ffmpeg must be
+installed separately. This is a compiled application, not yet an installer bundling all
+external media tools.
 
 ## Ownership and recovery
 
@@ -61,9 +62,11 @@ is a compiled application, not yet an installer bundling all external media tool
   Sources are preserved. Natural order follows natsort's default key, as the legacy
   modules sort. All eight Convert/Re-organize/Rename combinations are compared against
   the actual legacy Python Re-organize/Rename functions using disposable fixtures.
-- Pillow receives one versioned JSON request on stdin, writes only the supplied
-  staging file, returns a job-identified result, and exits. Its script is embedded
-  in the Rust binary. Python owns no queue, GUI or pause controller.
+- Images are converted in the app by `image_convert::convert` on a worker thread in
+  the converter slot, like a copy: decode, Pillow-compatible RGB conversion and
+  `thumbnail` resize, JPEG with the source's EXIF, written only to the supplied staging
+  file and flushed. Details and the measured parity with the former Pillow worker are in
+  [image-conversion.md](image-conversion.md).
 - Rust invokes HandBrakeCLI directly with the supplied input, staging path and
   named preset. Separate threads continuously drain its stdout and stderr into a
   bounded diagnostic buffer so a full pipe does not block encoding.
@@ -71,7 +74,8 @@ is a compiled application, not yet an installer bundling all external media tool
   remux), writes its checkpoint, then enters Paused. No new job is scheduled in that
   state. Nothing is lost.
 - **Force stop** (engine command `StopAndRequeue`, logged as `stop_requeue`) asks for
-  confirmation, then terminates/reaps the process, removes its partial staging file and
+  confirmation, then terminates/reaps the process (or, for an image or a copy, stops the
+  worker thread after its current step or buffer), removes its partial staging file and
   requeues the job; the batch becomes Paused. Normal window close performs the same
   cleanup and saves.
 - Windows converters are assigned to a kill-on-close Job Object. This closes the
@@ -249,8 +253,8 @@ queue exists), the scan plans every file below the source, media or not, as a co
 keeps its name and extension. System files (`desktop.ini`, `Thumbs.db`, `ehthumbs.db`,
 `.DS_Store`) are skipped and the queue says how many. Re-organize and Rename apply as with conversion, and
 non-media files share their counters, as in the legacy app. Empty folders are created
-too; with Re-organize only empty first-level folders remain. No Python, HandBrake,
-ffprobe or ffmpeg is needed or checked. A copy runs on a worker thread in the engine's
+too; with Re-organize only empty first-level folders remain. No HandBrake, ffprobe or
+ffmpeg is needed or checked. A copy runs on a worker thread in the engine's
 converter slot, stages as `<job UUID>.copy`, keeps the source's modified time whatever
 **Keep original modified time** says, and is published by the same hard link after
 Finalizing. Pause waits for the current copy; Force stop ends it within one 1 MiB
@@ -324,10 +328,16 @@ yet.
 cargo fmt --all -- --check
 cargo clippy --all-targets -- -D warnings
 cargo test --all-targets
-python tests-rust/test_pillow_worker.py
+python tests-rust/test_launcher.py
+python tests-rust/test_log_query.py
 ```
 
-Rust integration and process-lifecycle tests require `python` on PATH and Pillow.
+The tests that compare plans and output trees with the legacy Python modules, and the
+process-lifecycle fixtures (which stand in for external tools with small Python
+processes), require `python` on PATH with natsort, Pillow and rich; the app itself does
+not. Image conversion is tested in Rust (`src-rust/image_convert.rs`). An opt-in parity
+check against Pillow is described in
+[image-conversion.md](image-conversion.md#re-checking-parity-with-pillow).
 All conversion fixtures use temporary folders; no real input/output collection is
 used. HandBrake runtime tests are separate from these checks. They need HandBrakeCLI,
 ffprobe and ffmpeg on PATH and cover encode progress and `creation_time` restoration:

@@ -248,7 +248,6 @@ mod tests {
         Config {
             input: root.join("input"),
             output: root.join("new/deep/output"),
-            python: "python".into(),
             handbrake: "HandBrakeCLI".into(),
             ffprobe: "ffprobe".into(),
             ffmpeg: "ffmpeg".into(),

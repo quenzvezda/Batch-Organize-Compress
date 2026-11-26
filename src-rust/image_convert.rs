@@ -1,0 +1,1501 @@
+//! In-process image conversion, replacing the former Pillow worker
+//! (`Image.open` → keep `info["exif"]` → `convert("RGB")` → `thumbnail(max)` →
+//! `save(JPEG, quality, optimize=True, exif=…)`). Method, measurements against Pillow 10.3
+//! and the deliberate differences are in `docs/image-conversion.md`.
+//!
+//! [`convert`] is a plain function: no global state, owned inputs and a `Send` result, so it
+//! can run on any worker thread. It checks `cancel` between its steps (read, decode, resize,
+//! encode, write); a step itself is not interrupted.
+mod huffman;
+
+use anyhow::{Context, Result, anyhow, bail, ensure};
+use serde::Serialize;
+use std::{
+    fs::{self, File},
+    io::Write,
+    path::Path,
+    sync::atomic::{AtomicBool, Ordering},
+    time::Instant,
+};
+
+/// Pillow refuses an image above twice `Image.MAX_IMAGE_PIXELS` as a decompression bomb;
+/// the same limit applies here, checked from the header before any pixel is decoded.
+pub const MAX_PIXELS: u64 = 2 * 89_478_485;
+
+/// The error of a conversion that `cancel` stopped. No output file is left behind.
+pub const STOPPED: &str = "The image conversion was stopped";
+
+/// What one conversion produced, with the time of each step in milliseconds.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Outcome {
+    /// Container and decoded pixel layout, e.g. `Jpeg/YCbCr` or `Png/Rgba8`.
+    pub format: String,
+    pub source_width: u32,
+    pub source_height: u32,
+    pub width: u32,
+    pub height: u32,
+    /// Size of the written JPEG.
+    pub bytes: u64,
+    /// Length of the EXIF block copied into the JPEG (0 without one).
+    pub exif_bytes: usize,
+    /// False when the Huffman optimization failed and the standard tables were kept (a
+    /// valid, somewhat larger JPEG). Expected to be always true.
+    pub huffman_optimized: bool,
+    pub read_ms: f64,
+    pub decode_ms: f64,
+    pub resize_ms: f64,
+    pub encode_ms: f64,
+    pub write_ms: f64,
+}
+
+/// Convert `input` into a new JPEG at `output` that fits in `max` (width, height), keeping
+/// the aspect ratio and never enlarging. The source is read into memory and closed before
+/// decoding, so it can be moved or deleted while the conversion still runs. `output` must
+/// not exist; it is flushed to disk before this returns, and an error or a stop leaves none.
+pub fn convert(
+    input: &Path,
+    output: &Path,
+    quality: u8,
+    max: (u32, u32),
+    cancel: &AtomicBool,
+) -> Result<Outcome> {
+    ensure!(
+        max.0 > 0 && max.1 > 0,
+        "The maximum image size must be at least 1×1"
+    );
+    let stopped = || -> Result<()> {
+        ensure!(!cancel.load(Ordering::Relaxed), STOPPED);
+        Ok(())
+    };
+    stopped()?;
+    let started = Instant::now();
+    let data = fs::read(input).context("Cannot read the source file")?;
+    let read_ms = elapsed(started);
+    stopped()?;
+
+    let started = Instant::now();
+    let decoded = decode(&data, input)?;
+    drop(data);
+    let decode_ms = elapsed(started);
+    let (source_width, source_height) = (decoded.pixels.width, decoded.pixels.height);
+    stopped()?;
+
+    let started = Instant::now();
+    let pixels = thumbnail(decoded.pixels, max)?;
+    let resize_ms = elapsed(started);
+    stopped()?;
+
+    let started = Instant::now();
+    let exif = decoded.exif.filter(|exif| !exif.is_empty());
+    let (jpeg, huffman_optimized) = encode(&pixels, exif.as_deref(), quality)?;
+    let encode_ms = elapsed(started);
+    stopped()?;
+
+    let started = Instant::now();
+    write(output, &jpeg)?;
+    Ok(Outcome {
+        format: decoded.format,
+        source_width,
+        source_height,
+        width: pixels.width,
+        height: pixels.height,
+        bytes: jpeg.len() as u64,
+        exif_bytes: exif.map_or(0, |exif| exif.len()),
+        huffman_optimized,
+        read_ms,
+        decode_ms,
+        resize_ms,
+        encode_ms,
+        write_ms: elapsed(started),
+    })
+}
+
+fn elapsed(started: Instant) -> f64 {
+    (started.elapsed().as_secs_f64() * 10_000.0).round() / 10.0
+}
+
+fn write(output: &Path, jpeg: &[u8]) -> Result<()> {
+    let mut file = File::create_new(output).context("Cannot create the staging file")?;
+    if let Err(error) = file.write_all(jpeg).and_then(|_| file.sync_all()) {
+        drop(file);
+        let _ = fs::remove_file(output);
+        return Err(error).context("Cannot write the staging file");
+    }
+    Ok(())
+}
+
+/// 8-bit pixels with four bytes each: R, G, B and a fourth byte that nothing reads. Keeping
+/// four bytes lets an RGBA source go through without a copy and fast_image_resize use its
+/// U8x4 kernels; the fourth byte never influences R, G or B (see `resize`).
+struct Pixels {
+    width: u32,
+    height: u32,
+    data: Vec<u8>,
+}
+
+struct Decoded {
+    pixels: Pixels,
+    /// The EXIF block without the `Exif\0\0` prefix, as found before the image data.
+    exif: Option<Vec<u8>>,
+    format: String,
+}
+
+fn check_size(width: u32, height: u32) -> Result<()> {
+    let pixels = width as u64 * height as u64;
+    ensure!(
+        pixels <= MAX_PIXELS,
+        "Image size ({pixels} pixels) exceeds limit of {MAX_PIXELS} pixels, could be decompression bomb DOS attack."
+    );
+    Ok(())
+}
+
+fn decode(data: &[u8], path: &Path) -> Result<Decoded> {
+    use image::ImageFormat;
+    // Like Pillow, identify by content, not by extension: a JPEG named `.png` converts.
+    let unidentified = || anyhow!("cannot identify image file '{}'", path.display());
+    match image::guess_format(data).map_err(|_| unidentified())? {
+        ImageFormat::Jpeg => decode_jpeg(data),
+        format @ (ImageFormat::Png | ImageFormat::Gif | ImageFormat::Bmp) => {
+            decode_other(data, format)
+        }
+        // Formats outside the accepted extensions (TIFF, WebP, …) are not built in.
+        _ => Err(unidentified()),
+    }
+}
+
+/// zune-jpeg directly rather than through `image`, which always decodes leniently. Pillow
+/// (libjpeg) fails when the data runs out ("image file is truncated") but only warns about
+/// stray bytes, an unexpected marker or junk after the end. zune's strict mode rejects all
+/// of these and its lenient mode accepts all of them (filling missing data with grey), so:
+/// strict first, and lenient again unless the strict error was running out of data.
+fn decode_jpeg(data: &[u8]) -> Result<Decoded> {
+    ensure!(
+        !separate_subsampled_scans(data),
+        "unsupported JPEG layout (colour components in separate scans with 4:2:0 chroma), \
+         which this converter would decode into wrong colours. Save the image again with \
+         another program to convert it"
+    );
+    match decode_jpeg_with(data, true) {
+        Err(error) if !is_truncation(&error) => decode_jpeg_with(data, false),
+        result => result,
+    }
+    .map_err(|error| {
+        if is_truncation(&error) {
+            anyhow!("image file is truncated ({error})")
+        } else {
+            anyhow!("broken data stream when reading image file ({error})")
+        }
+    })
+}
+
+/// A sequential (baseline or extended) colour JPEG whose first scan holds fewer components
+/// than the frame, with vertically subsampled chroma (4:2:0 or 4:4:0). zune-jpeg 0.5.15
+/// decodes these into wrong colours without an error (4:4:4 and 4:2:2 decode correctly).
+/// libjpeg writes one interleaved scan, but jpeg-encoder with optimized Huffman tables
+/// writes this layout.
+fn separate_subsampled_scans(data: &[u8]) -> bool {
+    let mut vertical = None;
+    let mut at = 2;
+    while at + 4 <= data.len() {
+        if data[at] != 0xFF {
+            return false;
+        }
+        let marker = data[at + 1];
+        if marker == 0xFF {
+            at += 1; // Fill byte.
+            continue;
+        }
+        if matches!(marker, 0x01 | 0xD0..=0xD7) {
+            at += 2; // No length.
+            continue;
+        }
+        let length = u16::from_be_bytes([data[at + 2], data[at + 3]]) as usize;
+        let segment = &data[(at + 4).min(data.len())..(at + 2 + length).min(data.len())];
+        match marker {
+            0xC0 | 0xC1 if segment.len() >= 6 => {
+                let components = segment[5] as usize;
+                let factors: Vec<u8> = segment[6..]
+                    .as_chunks::<3>()
+                    .0
+                    .iter()
+                    .take(components)
+                    .map(|c| c[1] & 0x0F)
+                    .collect();
+                vertical = Some((components, factors.windows(2).any(|w| w[0] != w[1])));
+            }
+            0xDA => {
+                return match (vertical, segment.first()) {
+                    (Some((components, true)), Some(&scan)) => (scan as usize) < components,
+                    _ => false,
+                };
+            }
+            0xC2..=0xCF if marker != 0xC4 && marker != 0xC8 && marker != 0xCC => return false,
+            _ => {}
+        }
+        at += 2 + length;
+    }
+    false
+}
+
+fn is_truncation(error: &anyhow::Error) -> bool {
+    let message = format!("{error:#}");
+    [
+        "Exhausted data",
+        "ExhaustedData",
+        "Premature end",
+        "No more bytes",
+    ]
+    .iter()
+    .any(|text| message.contains(text))
+}
+
+fn decode_jpeg_with(data: &[u8], strict: bool) -> Result<Decoded> {
+    use zune_core::{bytestream::ZCursor, colorspace::ColorSpace, options::DecoderOptions};
+    let options = DecoderOptions::default()
+        .set_strict_mode(strict)
+        .set_max_width(usize::from(u16::MAX))
+        .set_max_height(usize::from(u16::MAX))
+        .jpeg_set_out_colorspace(ColorSpace::RGBA);
+    let mut decoder = zune_jpeg::JpegDecoder::new_with_options(ZCursor::new(data), options);
+    decoder.decode_headers().map_err(|e| anyhow!("{e:?}"))?;
+    let (width, height) = decoder.dimensions().context("No image dimensions")?;
+    let (width, height) = (width as u32, height as u32);
+    check_size(width, height)?;
+    let input = decoder.input_colorspace();
+    // zune-jpeg 0.5.15 writes 3-byte pixels into a 4-byte stride when converting CMYK or
+    // YCCK to RGBA (`color_convert_cymk_to_rgb::<4>` uses `chunks_exact_mut(3)`), so those
+    // are decoded as RGB and widened here. zune-jpeg is pinned for this reason.
+    let cmyk = matches!(input, Some(ColorSpace::CMYK | ColorSpace::YCCK));
+    if cmyk {
+        decoder.set_options(decoder.options().jpeg_set_out_colorspace(ColorSpace::RGB));
+    }
+    let mut pixels = decoder.decode().map_err(|e| anyhow!("{e:?}"))?;
+    if cmyk {
+        pixels = widen(&pixels);
+    }
+    ensure!(
+        pixels.len() == width as usize * height as usize * 4,
+        "Unexpected decoded size"
+    );
+    Ok(Decoded {
+        pixels: Pixels {
+            width,
+            height,
+            data: pixels,
+        },
+        // Without the `Exif\0\0` prefix, which the encoder adds back.
+        exif: decoder.exif().cloned(),
+        format: format!("Jpeg/{}", input.map_or("?".into(), |c| format!("{c:?}"))),
+    })
+}
+
+/// The IEND chunk that closes every PNG.
+const PNG_END: [u8; 12] = [0, 0, 0, 0, b'I', b'E', b'N', b'D', 0xAE, 0x42, 0x60, 0x82];
+
+fn decode_other(data: &[u8], format: image::ImageFormat) -> Result<Decoded> {
+    use image::ImageDecoder;
+    // Pillow converts a PNG whose IEND chunk is missing; the png crate wants it, so it is
+    // added. Image data that is cut short still fails as truncated.
+    let completed;
+    let data = if format == image::ImageFormat::Png && !data.ends_with(&PNG_END) {
+        completed = [data, &PNG_END[..]].concat();
+        &completed[..]
+    } else {
+        data
+    };
+    let mut reader = image::ImageReader::with_format(std::io::Cursor::new(data), format);
+    // The pixel limit below governs; this only has to admit a 16-bit RGBA image at it.
+    let mut limits = image::Limits::default();
+    limits.max_alloc = Some(MAX_PIXELS * 8 + (64 << 20));
+    reader.limits(limits);
+    let mut decoder = reader.into_decoder().map_err(decode_error)?;
+    let (width, height) = decoder.dimensions();
+    check_size(width, height)?;
+    // An EXIF block after the image data is not seen, as Pillow did not see it before
+    // loading the pixels (the worker read `info["exif"]` right after opening).
+    let exif = decoder.exif_metadata().map_err(decode_error)?;
+    let color = decoder.color_type();
+    // A GIF yields its first frame, composed on its canvas.
+    let image = image::DynamicImage::from_decoder(decoder).map_err(decode_error)?;
+    Ok(Decoded {
+        pixels: Pixels {
+            width,
+            height,
+            data: to_rgbx(image),
+        },
+        exif,
+        format: format!("{format:?}/{color:?}"),
+    })
+}
+
+/// Pillow's messages for the same failures, with the decoder's detail.
+fn decode_error(error: image::ImageError) -> anyhow::Error {
+    use image::ImageError;
+    let truncated = match &error {
+        ImageError::IoError(io) => io.kind() == std::io::ErrorKind::UnexpectedEof,
+        other => {
+            let message = other.to_string().to_lowercase();
+            [
+                "unexpected end",
+                "unexpected eof",
+                "end of file",
+                "truncated",
+                "no more data",
+            ]
+            .iter()
+            .any(|text| message.contains(text))
+        }
+    };
+    match error {
+        _ if truncated => anyhow!("image file is truncated ({error})"),
+        ImageError::Unsupported(error) => anyhow!("unsupported image file ({error})"),
+        ImageError::Limits(error) => anyhow!("image is too large to decode ({error})"),
+        error => anyhow!("broken data stream when reading image file ({error})"),
+    }
+}
+
+/// Pillow's `convert("RGB")`, into four bytes per pixel. Alpha is dropped, never composited
+/// on a background: an RGBA buffer is kept as it is, because nothing reads its fourth byte.
+/// Grey is replicated into R, G and B; a palette (with or without transparency) gives its
+/// colours. Pillow reads 16-bit RGB(A) PNG by the high byte, as here. 16-bit grey is the
+/// deliberate exception: Pillow 10.3 opens it as `I;16` and `convert("RGB")` clips each
+/// value to 255 (a nearly white picture); here it is scaled by its high byte too.
+fn to_rgbx(image: image::DynamicImage) -> Vec<u8> {
+    use image::DynamicImage::*;
+    let high = |v: u16| (v >> 8) as u8;
+    match image {
+        ImageRgba8(buffer) => buffer.into_raw(),
+        ImageRgb8(buffer) => widen(buffer.as_raw()),
+        ImageLuma8(buffer) => buffer
+            .as_raw()
+            .iter()
+            .flat_map(|&v| [v, v, v, 255])
+            .collect(),
+        ImageLumaA8(buffer) => buffer
+            .as_raw()
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .flat_map(|p| [p[0], p[0], p[0], 255])
+            .collect(),
+        ImageRgb16(buffer) => buffer
+            .as_raw()
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .flat_map(|p| [high(p[0]), high(p[1]), high(p[2]), 255])
+            .collect(),
+        ImageRgba16(buffer) => buffer
+            .as_raw()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .flat_map(|p| [high(p[0]), high(p[1]), high(p[2]), 255])
+            .collect(),
+        ImageLuma16(buffer) => buffer
+            .as_raw()
+            .iter()
+            .flat_map(|&v| [high(v), high(v), high(v), 255])
+            .collect(),
+        ImageLumaA16(buffer) => buffer
+            .as_raw()
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .flat_map(|p| [high(p[0]), high(p[0]), high(p[0]), 255])
+            .collect(),
+        // Not produced by the enabled decoders; `image` drops alpha the same way.
+        other => widen(other.into_rgb8().as_raw()),
+    }
+}
+
+/// RGB to RGBX.
+fn widen(rgb: &[u8]) -> Vec<u8> {
+    rgb.as_chunks::<3>()
+        .0
+        .iter()
+        .flat_map(|p| [p[0], p[1], p[2], 255])
+        .collect()
+}
+
+/// Pillow 10.3 `thumbnail()` size: aspect ratio kept, with its rounding rule (of floor and
+/// ceil, the one whose aspect ratio is closer, floor on a tie, at least 1). `None` when the
+/// image already fits.
+pub fn thumbnail_size(width: u32, height: u32, max: (u32, u32)) -> Option<(u32, u32)> {
+    let (mut x, mut y) = max;
+    if x >= width && y >= height {
+        return None;
+    }
+    let aspect = width as f64 / height as f64;
+    let pick = |value: f64, key: &dyn Fn(f64) -> f64| {
+        let (floor, ceil) = (value.floor(), value.ceil());
+        (if key(ceil) < key(floor) { ceil } else { floor }).max(1.0) as u32
+    };
+    if x as f64 / y as f64 >= aspect {
+        x = pick(y as f64 * aspect, &|n| (aspect - n / y as f64).abs());
+    } else {
+        y = pick(x as f64 / aspect, &|n| {
+            if n == 0.0 {
+                0.0
+            } else {
+                (aspect - x as f64 / n).abs()
+            }
+        });
+    }
+    Some((x, y))
+}
+
+/// Pillow 10.3 `thumbnail(max)`: `resize(size, BICUBIC, reducing_gap=2.0)`, i.e. first
+/// `reduce()` by the integer factor that keeps at least twice the target size, then bicubic
+/// (a = -0.5, which is Catmull-Rom) from the reduced image's matching box to the target.
+/// `draft()` has no effect there because the worker converted (loaded) the image first.
+fn thumbnail(source: Pixels, max: (u32, u32)) -> Result<Pixels> {
+    let Some((width, height)) = thumbnail_size(source.width, source.height, max) else {
+        return Ok(source);
+    };
+    if (width, height) == (source.width, source.height) {
+        return Ok(source);
+    }
+    let fx = ((source.width as f64 / width as f64 / 2.0) as u32).max(1);
+    let fy = ((source.height as f64 / height as f64 / 2.0) as u32).max(1);
+    if fx == 1 && fy == 1 {
+        return resize(&source, width, height, None);
+    }
+    let reduced = reduce(&source, fx as usize, fy as usize);
+    let crop = (
+        source.width as f64 / fx as f64,
+        source.height as f64 / fy as f64,
+    );
+    drop(source);
+    resize(&reduced, width, height, Some(crop))
+}
+
+/// Catmull-Rom convolution with fast_image_resize, from `crop` (width, height at the top
+/// left corner, fractional like Pillow's box) or the whole image.
+fn resize(source: &Pixels, width: u32, height: u32, crop: Option<(f64, f64)>) -> Result<Pixels> {
+    use fast_image_resize::{
+        FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer,
+        images::{Image, ImageRef},
+    };
+    let from = ImageRef::new(source.width, source.height, &source.data, PixelType::U8x4)?;
+    let mut to = Image::new(width, height, PixelType::U8x4);
+    // `use_alpha(false)`: no premultiplication, every channel is filtered on its own, so the
+    // unread fourth byte (an RGBA source's alpha) cannot change R, G or B.
+    let mut options = ResizeOptions::new()
+        .use_alpha(false)
+        .resize_alg(ResizeAlg::Convolution(FilterType::CatmullRom));
+    if let Some((w, h)) = crop {
+        options = options.crop(0.0, 0.0, w, h);
+    }
+    Resizer::new().resize(&from, &mut to, &options)?;
+    Ok(Pixels {
+        width,
+        height,
+        data: to.into_vec(),
+    })
+}
+
+/// Pillow's `reduce()` (Reduce.c): the average of each `fx`×`fy` block with its fixed-point
+/// rounding, `((sum + n/2) * floor((2^32-1) / (256 n))) >> 24`; blocks at the right and
+/// bottom edges average the pixels they hold. The result is ceil(w/fx) × ceil(h/fy).
+fn reduce(source: &Pixels, fx: usize, fy: usize) -> Pixels {
+    const C: usize = 4;
+    let (w, h) = (source.width as usize, source.height as usize);
+    let (ow, oh) = (w.div_ceil(fx), h.div_ceil(fy));
+    let mut out = vec![0u8; ow * oh * C];
+    // Column sums over the rows of one output row. u32 rather than Pillow's per-pixel sums
+    // so any factor fits; the totals are the same.
+    let mut columns = vec![0u32; w * C];
+    let multiplier = |n: usize| (4_294_967_295.0f32 / (256 * n) as f32) as u64;
+    let full = w / fx;
+    for oy in 0..oh {
+        let (y0, y1) = (oy * fy, (oy * fy + fy).min(h));
+        columns.fill(0);
+        for y in y0..y1 {
+            for (sum, &v) in columns
+                .iter_mut()
+                .zip(&source.data[y * w * C..(y + 1) * w * C])
+            {
+                *sum += v as u32;
+            }
+        }
+        let rows = y1 - y0;
+        let row = &mut out[oy * ow * C..(oy + 1) * ow * C];
+        let average = |pixel: &mut [u8], block: &[u32], n: usize| {
+            let (m, amend) = (multiplier(n), (n / 2) as u64);
+            let mut sums = [0u64; C];
+            for p in block.as_chunks::<C>().0 {
+                for (sum, &v) in sums.iter_mut().zip(p) {
+                    *sum += v as u64;
+                }
+            }
+            for (o, sum) in pixel.iter_mut().zip(sums) {
+                *o = (((sum + amend) * m) >> 24) as u8;
+            }
+        };
+        for (pixel, block) in row[..full * C]
+            .as_chunks_mut::<C>()
+            .0
+            .iter_mut()
+            .zip(columns.chunks_exact(C * fx))
+        {
+            average(pixel, block, rows * fx);
+        }
+        if full < ow {
+            // The partial block at the right edge (Pillow's ImagingReduceCorners).
+            average(
+                &mut row[full * C..],
+                &columns[full * fx * C..],
+                rows * (w - full * fx),
+            );
+        }
+    }
+    Pixels {
+        width: ow as u32,
+        height: oh as u32,
+        data: out,
+    }
+}
+
+/// libjpeg as Pillow drives it: Annex K quantization tables scaled by `quality` (1–100),
+/// 4:2:0 at every quality with averaged chroma (h2v2_downsample), baseline, JFIF, one
+/// interleaved scan, optimized Huffman tables (`optimize=True`) and the EXIF block as
+/// APP1. No ICC profile, as the worker passed none. Also returns whether the tables were
+/// optimized.
+///
+/// jpeg-encoder's own table optimization writes each colour component in its own scan,
+/// which zune-jpeg 0.5.15 (the decoder of the `image` crate, and of this module) decodes
+/// into wrong colours for 4:2:0. So jpeg-encoder writes its interleaved scan with the
+/// standard tables and `huffman::optimize` recodes it losslessly with optimal ones, as
+/// `jpegtran -optimize` would. See docs/image-conversion.md.
+fn encode(pixels: &Pixels, exif: Option<&[u8]>, quality: u8) -> Result<(Vec<u8>, bool)> {
+    use jpeg_encoder::{ChromaSubsamplingMethod, ColorType, Encoder, SamplingFactor};
+    let (Ok(width), Ok(height)) = (u16::try_from(pixels.width), u16::try_from(pixels.height))
+    else {
+        bail!(
+            "A JPEG holds at most 65535×65535 pixels; this image is {}×{}",
+            pixels.width,
+            pixels.height
+        );
+    };
+    if let Some(exif) = exif {
+        // Pillow: `len(b"Exif\0\0" + exif) > 65533` raises this ValueError.
+        ensure!(exif.len() + 6 <= 65533, "EXIF data is too long");
+    }
+    let mut jpeg = Vec::with_capacity(pixels.data.len() / 8);
+    let mut encoder = Encoder::new(&mut jpeg, quality);
+    // jpeg-encoder would switch to 4:4:4 from quality 90; libjpeg's default does not.
+    encoder.set_sampling_factor(SamplingFactor::F_2_2);
+    encoder.set_chroma_subsampling_method(ChromaSubsamplingMethod::Average);
+    encoder.set_optimized_huffman_tables(false);
+    if let Some(exif) = exif {
+        encoder.add_exif_metadata(exif)?;
+    }
+    // `Rgba` ignores the fourth byte, which drops an RGBA source's alpha.
+    encoder.encode(&pixels.data, width, height, ColorType::Rgba)?;
+    Ok(match huffman::optimize(&jpeg) {
+        Ok(optimized) => (optimized, true),
+        Err(_) => (jpeg, false),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use image::{ImageEncoder, Rgb, RgbImage, Rgba, RgbaImage};
+    use std::path::PathBuf;
+
+    const MAX: (u32, u32) = (2000, 2000);
+
+    fn run(input: &Path, max: (u32, u32)) -> Result<(Outcome, PathBuf)> {
+        let output = input.with_file_name(format!(
+            "{}.out.jpg",
+            input.file_name().unwrap().to_string_lossy()
+        ));
+        convert(input, &output, 85, max, &AtomicBool::new(false)).map(|o| (o, output))
+    }
+    /// The decoded output JPEG.
+    fn decoded(path: &Path) -> RgbImage {
+        let bytes = fs::read(path).unwrap();
+        assert_eq!(
+            image::guess_format(&bytes).unwrap(),
+            image::ImageFormat::Jpeg
+        );
+        image::load_from_memory(&bytes).unwrap().into_rgb8()
+    }
+    fn assert_near(actual: &Rgb<u8>, expected: [u8; 3]) {
+        assert!(
+            actual
+                .0
+                .iter()
+                .zip(expected)
+                .all(|(&a, e)| a.abs_diff(e) <= 4),
+            "{actual:?} is not {expected:?}"
+        );
+    }
+    /// The APP1 EXIF block of a JPEG, without `Exif\0\0`.
+    fn jpeg_exif(path: &Path) -> Option<Vec<u8>> {
+        let bytes = fs::read(path).unwrap();
+        let mut decoder = zune_jpeg::JpegDecoder::new(zune_core::bytestream::ZCursor::new(&bytes));
+        decoder.decode_headers().unwrap();
+        decoder.exif().cloned()
+    }
+    /// Markers of a JPEG up to its first scan, with their payloads.
+    fn segments(path: &Path) -> Vec<(u8, Vec<u8>)> {
+        let bytes = fs::read(path).unwrap();
+        let mut found = Vec::new();
+        let mut at = 2;
+        while at + 4 <= bytes.len() && bytes[at] == 0xFF {
+            let marker = bytes[at + 1];
+            let length = u16::from_be_bytes([bytes[at + 2], bytes[at + 3]]) as usize;
+            found.push((marker, bytes[at + 4..at + 2 + length].to_vec()));
+            if marker == 0xDA {
+                break;
+            }
+            at += 2 + length;
+        }
+        found
+    }
+    /// A little-endian TIFF block with one IFD0 entry: Orientation = `orientation`.
+    fn exif_orientation(orientation: u8) -> Vec<u8> {
+        vec![
+            b'I',
+            b'I',
+            0x2A,
+            0,
+            8,
+            0,
+            0,
+            0,
+            1,
+            0,
+            0x12,
+            0x01,
+            3,
+            0,
+            1,
+            0,
+            0,
+            0,
+            orientation,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ]
+    }
+    fn save_png(
+        path: &Path,
+        width: u32,
+        height: u32,
+        data: &[u8],
+        color: image::ExtendedColorType,
+    ) {
+        image::codecs::png::PngEncoder::new(File::create(path).unwrap())
+            .write_image(data, width, height, color)
+            .unwrap();
+    }
+    /// A JPEG written by jpeg-encoder, which also writes CMYK, progressive and EXIF.
+    fn save_jpeg(
+        path: &Path,
+        (width, height): (u16, u16),
+        data: &[u8],
+        color: jpeg_encoder::ColorType,
+        setup: impl FnOnce(&mut jpeg_encoder::Encoder<&mut Vec<u8>>),
+    ) {
+        let mut bytes = Vec::new();
+        let mut encoder = jpeg_encoder::Encoder::new(&mut bytes, 95);
+        setup(&mut encoder);
+        encoder.encode(data, width, height, color).unwrap();
+        fs::write(path, bytes).unwrap();
+    }
+    /// Left half `left`, right half `right`.
+    fn halves(width: u32, height: u32, left: [u8; 3], right: [u8; 3]) -> RgbImage {
+        RgbImage::from_fn(width, height, |x, _| {
+            Rgb(if x < width / 2 { left } else { right })
+        })
+    }
+
+    #[test]
+    fn thumbnail_size_matches_pillow() {
+        // Source sizes of the benchmark samples and Pillow 10.3 `thumbnail((2000, 2000))`.
+        for (source, expected) in [
+            ((8256, 6192), (2000, 1500)),
+            ((3072, 4096), (1500, 2000)),
+            ((3000, 2000), (2000, 1333)),
+            ((4000, 2667), (2000, 1334)),
+            ((4032, 3024), (2000, 1500)),
+            ((5472, 3648), (2000, 1333)),
+            ((300, 8000), (75, 2000)),
+            ((8000, 300), (2000, 75)),
+            ((8000, 3), (2000, 1)),
+            ((3, 8000), (1, 2000)),
+        ] {
+            assert_eq!(
+                thumbnail_size(source.0, source.1, MAX),
+                Some(expected),
+                "{source:?}"
+            );
+        }
+        assert_eq!(thumbnail_size(2000, 2000, MAX), None);
+        assert_eq!(thumbnail_size(640, 427, MAX), None);
+        assert_eq!(thumbnail_size(80, 40, (20, 20)), Some((20, 10)));
+    }
+    #[test]
+    fn reduce_averages_blocks_with_pillows_rounding() {
+        let row = |values: &[u8]| {
+            values
+                .iter()
+                .flat_map(|&v| [v, v, v, 9])
+                .collect::<Vec<_>>()
+        };
+        let source = Pixels {
+            width: 5,
+            height: 1,
+            data: row(&[0, 1, 10, 13, 255]),
+        };
+        let reduced = reduce(&source, 2, 1);
+        assert_eq!((reduced.width, reduced.height), (3, 1));
+        // (0+1)/2 and (10+13)/2 round up; the edge block holds one pixel.
+        assert_eq!(reduced.data, row(&[1, 12, 255]));
+    }
+    #[test]
+    fn transparent_and_grey_pngs_drop_alpha_like_pillow() {
+        let root = tempfile::tempdir().unwrap();
+        // RGBA: opaque red beside fully transparent green. Alpha is dropped, never
+        // composited on a background, so the transparent half stays green.
+        let rgba = RgbaImage::from_fn(64, 32, |x, _| {
+            Rgba(if x < 32 {
+                [255, 0, 0, 255]
+            } else {
+                [0, 255, 0, 0]
+            })
+        });
+        let path = root.path().join("rgba.png");
+        save_png(
+            &path,
+            64,
+            32,
+            rgba.as_raw(),
+            image::ExtendedColorType::Rgba8,
+        );
+        let (outcome, output) = run(&path, MAX).unwrap();
+        assert_eq!(outcome.format, "Png/Rgba8");
+        let image = decoded(&output);
+        assert_near(image.get_pixel(4, 16), [255, 0, 0]);
+        assert_near(image.get_pixel(60, 16), [0, 255, 0]);
+        // LA: grey replicated, alpha dropped.
+        let la: Vec<u8> = (0..32 * 32).flat_map(|_| [100, 0]).collect();
+        let path = root.path().join("la.png");
+        save_png(&path, 32, 32, &la, image::ExtendedColorType::La8);
+        let (_, output) = run(&path, MAX).unwrap();
+        assert_near(decoded(&output).get_pixel(16, 16), [100, 100, 100]);
+    }
+    #[test]
+    fn palette_with_transparency_gives_its_palette_colours() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("palette.png");
+        let mut encoder = png::Encoder::new(File::create(&path).unwrap(), 32, 16);
+        encoder.set_color(png::ColorType::Indexed);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder.set_palette(vec![0, 0, 255, 250, 200, 0]);
+        encoder.set_trns(vec![0]); // Index 0 (blue) is fully transparent.
+        let mut writer = encoder.write_header().unwrap();
+        let indices: Vec<u8> = (0..32 * 16).map(|i| u8::from(i % 32 >= 16)).collect();
+        writer.write_image_data(&indices).unwrap();
+        writer.finish().unwrap();
+        let (_, output) = run(&path, MAX).unwrap();
+        let image = decoded(&output);
+        assert_near(image.get_pixel(2, 8), [0, 0, 255]);
+        assert_near(image.get_pixel(30, 8), [250, 200, 0]);
+    }
+    #[test]
+    fn sixteen_bit_pngs_use_the_high_byte_and_grey_is_not_clipped() {
+        let root = tempfile::tempdir().unwrap();
+        let rgb: Vec<u8> = (0..16 * 16)
+            .flat_map(|_| [0x0080u16, 0x40ff, 0xC000])
+            .flat_map(u16::to_ne_bytes)
+            .collect();
+        let path = root.path().join("rgb16.png");
+        save_png(&path, 16, 16, &rgb, image::ExtendedColorType::Rgb16);
+        let (outcome, output) = run(&path, MAX).unwrap();
+        assert_eq!(outcome.format, "Png/Rgb16");
+        assert_near(decoded(&output).get_pixel(8, 8), [0x00, 0x40, 0xC0]);
+        // Pillow 10.3 clips 16-bit grey to 255 (white); the high byte is kept here.
+        let grey: Vec<u8> = (0..16 * 16).flat_map(|_| 0x5A00u16.to_ne_bytes()).collect();
+        let path = root.path().join("gray16.png");
+        save_png(&path, 16, 16, &grey, image::ExtendedColorType::L16);
+        let (_, output) = run(&path, MAX).unwrap();
+        assert_near(decoded(&output).get_pixel(8, 8), [0x5A, 0x5A, 0x5A]);
+    }
+    #[test]
+    fn png_exif_before_the_image_data_is_kept() {
+        let root = tempfile::tempdir().unwrap();
+        let exif = exif_orientation(3);
+        let path = root.path().join("exif.png");
+        let mut encoder = png::Encoder::new(File::create(&path).unwrap(), 8, 8);
+        encoder.set_color(png::ColorType::Rgb);
+        let mut writer = encoder.write_header().unwrap();
+        writer
+            .write_chunk(png::chunk::ChunkType(*b"eXIf"), &exif)
+            .unwrap();
+        writer.write_image_data(&[7; 8 * 8 * 3]).unwrap();
+        writer.finish().unwrap();
+        let (outcome, output) = run(&path, MAX).unwrap();
+        assert_eq!(outcome.exif_bytes, exif.len());
+        assert_eq!(jpeg_exif(&output), Some(exif));
+    }
+    #[test]
+    fn bmp_24_and_32_bit_convert() {
+        let root = tempfile::tempdir().unwrap();
+        let rgb = halves(40, 20, [10, 200, 30], [220, 20, 140]);
+        let path = root.path().join("24.bmp");
+        image::codecs::bmp::BmpEncoder::new(&mut File::create(&path).unwrap())
+            .write_image(rgb.as_raw(), 40, 20, image::ExtendedColorType::Rgb8)
+            .unwrap();
+        let (outcome, output) = run(&path, MAX).unwrap();
+        assert_eq!((outcome.format.as_str(), outcome.width), ("Bmp/Rgb8", 40));
+        assert_near(decoded(&output).get_pixel(3, 10), [10, 200, 30]);
+        let rgba: Vec<u8> = rgb.pixels().flat_map(|p| [p[0], p[1], p[2], 128]).collect();
+        let path = root.path().join("32.bmp");
+        image::codecs::bmp::BmpEncoder::new(&mut File::create(&path).unwrap())
+            .write_image(&rgba, 40, 20, image::ExtendedColorType::Rgba8)
+            .unwrap();
+        let (_, output) = run(&path, MAX).unwrap();
+        assert_near(decoded(&output).get_pixel(36, 10), [220, 20, 140]);
+    }
+    #[test]
+    fn an_animated_gif_gives_its_first_frame() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("animated.gif");
+        let frame =
+            |colour: [u8; 4]| image::Frame::new(RgbaImage::from_pixel(24, 16, Rgba(colour)));
+        let mut encoder = image::codecs::gif::GifEncoder::new(File::create(&path).unwrap());
+        encoder
+            .encode_frames([frame([255, 0, 0, 255]), frame([0, 0, 255, 255])])
+            .unwrap();
+        drop(encoder);
+        let (outcome, output) = run(&path, MAX).unwrap();
+        assert_eq!((outcome.width, outcome.height), (24, 16));
+        assert_near(decoded(&output).get_pixel(12, 8), [255, 0, 0]);
+    }
+    #[test]
+    fn cmyk_progressive_and_grey_jpegs_convert() {
+        let root = tempfile::tempdir().unwrap();
+        // No ink is white, full black ink is black.
+        let cmyk: Vec<u8> = (0..32 * 16)
+            .flat_map(|i| {
+                if i % 32 < 16 {
+                    [0, 0, 0, 0]
+                } else {
+                    [0, 0, 0, 255]
+                }
+            })
+            .collect();
+        let path = root.path().join("cmyk.jpg");
+        save_jpeg(
+            &path,
+            (32, 16),
+            &cmyk,
+            jpeg_encoder::ColorType::Cmyk,
+            |_| {},
+        );
+        let (outcome, output) = run(&path, MAX).unwrap();
+        assert_eq!(outcome.format, "Jpeg/CMYK");
+        let image = decoded(&output);
+        assert_near(image.get_pixel(4, 8), [255, 255, 255]);
+        assert_near(image.get_pixel(28, 8), [0, 0, 0]);
+
+        let rgb = halves(64, 48, [200, 30, 30], [30, 30, 200]);
+        let path = root.path().join("progressive.jpg");
+        save_jpeg(
+            &path,
+            (64, 48),
+            rgb.as_raw(),
+            jpeg_encoder::ColorType::Rgb,
+            |e| e.set_progressive(true),
+        );
+        assert!(segments(&path).iter().any(|(m, _)| *m == 0xC2));
+        let (_, output) = run(&path, (32, 32)).unwrap();
+        let image = decoded(&output);
+        assert_eq!(image.dimensions(), (32, 24));
+        assert_near(image.get_pixel(2, 12), [200, 30, 30]);
+        // The output is baseline whatever the source was.
+        assert!(segments(&output).iter().any(|(m, _)| *m == 0xC0));
+
+        let path = root.path().join("grey.jpg");
+        save_jpeg(
+            &path,
+            (16, 16),
+            &[90; 256],
+            jpeg_encoder::ColorType::Luma,
+            |_| {},
+        );
+        let (_, output) = run(&path, MAX).unwrap();
+        assert_near(decoded(&output).get_pixel(8, 8), [90, 90, 90]);
+    }
+    #[test]
+    fn exif_orientation_is_copied_and_pixels_are_not_rotated() {
+        let root = tempfile::tempdir().unwrap();
+        let exif = exif_orientation(6);
+        let rgb = halves(64, 32, [250, 250, 0], [0, 0, 120]);
+        let path = root.path().join("phone.jpg");
+        save_jpeg(
+            &path,
+            (64, 32),
+            rgb.as_raw(),
+            jpeg_encoder::ColorType::Rgb,
+            |e| e.add_exif_metadata(&exif).unwrap(),
+        );
+        let (outcome, output) = run(&path, (32, 32)).unwrap();
+        assert_eq!(jpeg_exif(&output), Some(exif.clone()));
+        assert_eq!(outcome.exif_bytes, exif.len());
+        let image = decoded(&output);
+        assert_eq!(image.dimensions(), (32, 16)); // Landscape, as stored.
+        assert_near(image.get_pixel(2, 8), [250, 250, 0]);
+        assert_near(image.get_pixel(30, 8), [0, 0, 120]);
+        // One APP1, right after JFIF, as Pillow writes them.
+        let markers: Vec<u8> = segments(&output).iter().map(|(m, _)| *m).collect();
+        assert_eq!(&markers[..2], [0xE0, 0xE1]);
+        assert_eq!(markers.iter().filter(|m| **m == 0xE1).count(), 1);
+    }
+    #[test]
+    fn sizes_follow_thumbnail_without_upscaling() {
+        let root = tempfile::tempdir().unwrap();
+        for (size, max, expected) in [
+            ((10, 10), MAX, (10, 10)),            // Small images are never enlarged.
+            ((200, 100), (200, 200), (200, 100)), // Exactly at the limit.
+            ((200, 200), (200, 200), (200, 200)),
+            ((201, 100), (200, 200), (200, 100)),
+            ((800, 3), (200, 200), (200, 1)), // Extreme aspect ratios keep at least 1 px.
+            ((3, 800), (200, 200), (1, 200)),
+            ((300, 200), (100, 400), (100, 67)),
+        ] {
+            let path = root.path().join(format!("{}x{}.png", size.0, size.1));
+            let image = RgbImage::from_fn(size.0, size.1, |x, y| Rgb([x as u8, y as u8, 99]));
+            save_png(
+                &path,
+                size.0,
+                size.1,
+                image.as_raw(),
+                image::ExtendedColorType::Rgb8,
+            );
+            let (outcome, output) = run(&path, max).unwrap();
+            assert_eq!((outcome.width, outcome.height), expected, "{size:?}");
+            assert_eq!((outcome.source_width, outcome.source_height), size);
+            assert_eq!(decoded(&output).dimensions(), expected);
+            assert_eq!(outcome.bytes, fs::metadata(&output).unwrap().len());
+        }
+    }
+    #[test]
+    fn libjpeg_layout_at_every_quality() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("source.png");
+        let image = RgbImage::from_fn(48, 32, |x, y| Rgb([x as u8 * 5, y as u8 * 7, 50]));
+        save_png(
+            &path,
+            48,
+            32,
+            image.as_raw(),
+            image::ExtendedColorType::Rgb8,
+        );
+        let mut sizes = Vec::new();
+        for quality in [1, 50, 95, 100] {
+            let output = root.path().join(format!("q{quality}.jpg"));
+            convert(&path, &output, quality, MAX, &AtomicBool::new(false)).unwrap();
+            let segments = segments(&output);
+            let frame = &segments.iter().find(|(m, _)| *m == 0xC0).unwrap().1;
+            // Three components: Y sampled 2×2, Cb and Cr 1×1, so 4:2:0 at 95 and 100 too.
+            assert_eq!(
+                (frame[5], frame[7], frame[10], frame[13]),
+                (3, 0x22, 0x11, 0x11)
+            );
+            sizes.push(fs::metadata(&output).unwrap().len());
+        }
+        assert!(sizes.windows(2).all(|w| w[0] < w[1]), "{sizes:?}");
+    }
+    /// jpeg-encoder's interleaved output with the standard tables, as `encode` starts.
+    fn standard_tables(image: &RgbImage, quality: u8) -> Vec<u8> {
+        let mut jpeg = Vec::new();
+        let mut encoder = jpeg_encoder::Encoder::new(&mut jpeg, quality);
+        encoder.set_sampling_factor(jpeg_encoder::SamplingFactor::F_2_2);
+        encoder.set_chroma_subsampling_method(jpeg_encoder::ChromaSubsamplingMethod::Average);
+        let (w, h) = (image.width() as u16, image.height() as u16);
+        encoder
+            .encode(image.as_raw(), w, h, jpeg_encoder::ColorType::Rgb)
+            .unwrap();
+        jpeg
+    }
+    #[test]
+    fn huffman_optimization_is_lossless_and_smaller() {
+        let flat = halves(64, 32, [255, 0, 0], [0, 255, 0]);
+        let noise = RgbImage::from_fn(97, 61, |x, y| {
+            let v = x.wrapping_mul(2_654_435_761) ^ y.wrapping_mul(40_503);
+            Rgb([(v >> 3) as u8, (v >> 11) as u8, (v >> 19) as u8])
+        });
+        let gradient = RgbImage::from_fn(333, 17, |x, y| Rgb([x as u8, (y * 15) as u8, 128]));
+        for (name, image) in [
+            ("flat", flat),
+            ("noise", noise),
+            ("gradient", gradient),
+            ("one pixel", RgbImage::from_pixel(1, 1, Rgb([9, 99, 199]))),
+            (
+                "odd",
+                RgbImage::from_fn(17, 9, |x, y| Rgb([(x * y) as u8, 0, 255])),
+            ),
+            (
+                "strip",
+                RgbImage::from_fn(900, 2, |x, _| Rgb([x as u8, 50, 9])),
+            ),
+        ] {
+            for quality in [10, 85, 100] {
+                let standard = standard_tables(&image, quality);
+                let optimized = huffman::optimize(&standard).unwrap();
+                assert!(optimized.len() < standard.len(), "{name} q{quality}");
+                let decode = |bytes: &[u8]| image::load_from_memory(bytes).unwrap().into_rgb8();
+                assert_eq!(decode(&optimized), decode(&standard), "{name} q{quality}");
+                // Recoding an optimized file again changes nothing.
+                assert_eq!(huffman::optimize(&optimized).unwrap(), optimized, "{name}");
+            }
+        }
+        // What it does not handle is an error, so `encode` keeps its input.
+        let mut progressive = Vec::new();
+        let mut encoder = jpeg_encoder::Encoder::new(&mut progressive, 85);
+        encoder.set_progressive(true);
+        encoder
+            .encode(&[1; 48], 4, 4, jpeg_encoder::ColorType::Rgb)
+            .unwrap();
+        assert!(huffman::optimize(&progressive).is_err());
+        assert!(huffman::optimize(b"not a jpeg").is_err());
+    }
+    #[test]
+    fn output_is_one_interleaved_scan_that_the_jpeg_decoder_reads_back() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("source.png");
+        let image = halves(64, 32, [255, 0, 0], [0, 255, 0]);
+        save_png(
+            &path,
+            64,
+            32,
+            image.as_raw(),
+            image::ExtendedColorType::Rgb8,
+        );
+        let (outcome, output) = run(&path, MAX).unwrap();
+        assert!(outcome.huffman_optimized);
+        let bytes = fs::read(&output).unwrap();
+        // Byte stuffing keeps FF DA out of the entropy-coded data.
+        let scans = bytes.windows(2).filter(|w| w == &[0xFF, 0xDA]).count();
+        assert_eq!(scans, 1);
+        assert_eq!(segments(&output).last().unwrap().1[0], 3); // All three components.
+        // Converting the output again gives the same colours.
+        let (_, again) = run(&output, MAX).unwrap();
+        let image = decoded(&again);
+        assert_near(image.get_pixel(4, 16), [255, 0, 0]);
+        assert_near(image.get_pixel(60, 16), [0, 255, 0]);
+    }
+    #[test]
+    fn separate_scans_with_420_chroma_are_refused_instead_of_miscoloured() {
+        let root = tempfile::tempdir().unwrap();
+        let rgb = halves(64, 32, [255, 0, 0], [0, 255, 0]);
+        for (factor, refused) in [
+            (jpeg_encoder::SamplingFactor::F_2_2, true),
+            (jpeg_encoder::SamplingFactor::F_2_1, false),
+            (jpeg_encoder::SamplingFactor::F_1_1, false),
+        ] {
+            // jpeg-encoder writes one scan per component when it optimizes its tables.
+            let path = root.path().join(format!("{factor:?}.jpg"));
+            save_jpeg(
+                &path,
+                (64, 32),
+                rgb.as_raw(),
+                jpeg_encoder::ColorType::Rgb,
+                |e| {
+                    e.set_sampling_factor(factor);
+                    e.set_optimized_huffman_tables(true);
+                },
+            );
+            match run(&path, MAX) {
+                Ok((_, output)) => {
+                    assert!(!refused, "{factor:?}");
+                    assert_near(decoded(&output).get_pixel(4, 16), [255, 0, 0]);
+                }
+                Err(error) => {
+                    assert!(refused, "{factor:?}: {error}");
+                    assert!(error.to_string().starts_with("unsupported JPEG layout"));
+                }
+            }
+        }
+    }
+    #[test]
+    fn content_decides_the_format_and_damaged_files_fail_like_pillow() {
+        let root = tempfile::tempdir().unwrap();
+        let rgb = halves(256, 128, [10, 120, 230], [240, 100, 20]);
+        let mut jpeg = Vec::new();
+        jpeg_encoder::Encoder::new(&mut jpeg, 90)
+            .encode(rgb.as_raw(), 256, 128, jpeg_encoder::ColorType::Rgb)
+            .unwrap();
+        let mut png = Vec::new();
+        image::codecs::png::PngEncoder::new(&mut png)
+            .write_image(rgb.as_raw(), 256, 128, image::ExtendedColorType::Rgb8)
+            .unwrap();
+        let mut bmp = Vec::new();
+        image::codecs::bmp::BmpEncoder::new(&mut bmp)
+            .write_image(rgb.as_raw(), 256, 128, image::ExtendedColorType::Rgb8)
+            .unwrap();
+        let mut gif = Vec::new();
+        image::codecs::gif::GifEncoder::new(&mut gif)
+            .encode(rgb.as_raw(), 256, 128, image::ExtendedColorType::Rgb8)
+            .unwrap();
+        let mut junk_after_end = jpeg.clone();
+        junk_after_end.extend_from_slice(b"trailing junk");
+        // A JPEG named .png, junk after the end of a JPEG and a PNG without its IEND chunk
+        // convert, as with Pillow.
+        let no_end = png[..png.len() - 12].to_vec();
+        assert!(png.ends_with(&PNG_END));
+        for (name, bytes) in [
+            ("jpeg named.png", &jpeg),
+            ("junk after end.jpg", &junk_after_end),
+            ("no end.png", &no_end),
+        ] {
+            let path = root.path().join(name);
+            fs::write(&path, bytes).unwrap();
+            assert_eq!(run(&path, MAX).unwrap().0.width, 256, "{name}");
+        }
+        let failed = |name: &str, bytes: &[u8]| {
+            let path = root.path().join(name);
+            fs::write(&path, bytes).unwrap();
+            let error = run(&path, MAX).unwrap_err().to_string();
+            assert!(!path.with_file_name(format!("{name}.out.jpg")).exists());
+            error
+        };
+        let error = failed("not an image.png", b"plain text, not an image");
+        assert!(error.starts_with("cannot identify image file '"), "{error}");
+        assert!(error.contains("not an image.png"), "{error}");
+        let error = failed("empty.jpg", b"");
+        assert!(error.starts_with("cannot identify image file"), "{error}");
+        for (name, bytes) in [
+            ("truncated.jpg", &jpeg[..jpeg.len() / 2]),
+            ("truncated.png", &png[..png.len() / 2]),
+            ("truncated.bmp", &bmp[..bmp.len() / 2]),
+            ("truncated.gif", &gif[..gif.len() / 2]),
+        ] {
+            let error = failed(name, bytes);
+            assert!(
+                error.starts_with("image file is truncated"),
+                "{name}: {error}"
+            );
+        }
+    }
+    #[test]
+    fn a_decompression_bomb_is_refused_from_its_header() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("bomb.png");
+        let mut encoder = png::Encoder::new(File::create(&path).unwrap(), 20_000, 20_000);
+        encoder.set_color(png::ColorType::Grayscale);
+        // The header and a few bytes of data: the size alone must refuse it.
+        let mut writer = encoder.write_header().unwrap();
+        writer
+            .write_chunk(png::chunk::ChunkType(*b"IDAT"), &[0x78, 0x9C, 0x03, 0x00])
+            .unwrap();
+        drop(writer);
+        let error = run(&path, MAX).unwrap_err().to_string();
+        assert!(
+            error.starts_with("Image size (400000000 pixels) exceeds limit of 178956970"),
+            "{error}"
+        );
+    }
+    #[test]
+    fn a_stop_leaves_no_output_and_an_existing_output_is_never_replaced() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("source.png");
+        save_png(&path, 4, 4, &[1; 48], image::ExtendedColorType::Rgb8);
+        let output = root.path().join("out.jpg");
+        let error = convert(&path, &output, 85, MAX, &AtomicBool::new(true)).unwrap_err();
+        assert_eq!(error.to_string(), STOPPED);
+        assert!(!output.exists());
+        fs::write(&output, b"keep me").unwrap();
+        assert!(convert(&path, &output, 85, MAX, &AtomicBool::new(false)).is_err());
+        assert_eq!(fs::read(&output).unwrap(), b"keep me");
+        let unused = root.path().join("unused.jpg");
+        assert!(convert(&path, &unused, 85, (0, 10), &AtomicBool::new(false)).is_err());
+        assert!(!unused.exists());
+    }
+    #[test]
+    fn cjk_paths_convert_and_the_source_is_released() {
+        let root = tempfile::tempdir().unwrap();
+        let folder = root.path().join("魔女");
+        fs::create_dir(&folder).unwrap();
+        let source = folder.join("魔女 1.png");
+        save_png(
+            &source,
+            80,
+            40,
+            &[200; 80 * 40 * 4],
+            image::ExtendedColorType::Rgba8,
+        );
+        let output = folder.join("魔女 1.jpg");
+        let outcome = convert(&source, &output, 85, (20, 20), &AtomicBool::new(false)).unwrap();
+        assert_eq!((outcome.width, outcome.height), (20, 10));
+        assert_eq!(decoded(&output).dimensions(), (20, 10));
+        // Nothing holds the source open: it can be deleted at once, the output too.
+        fs::remove_file(&source).unwrap();
+        fs::remove_file(&output).unwrap();
+    }
+
+    /// What the former Pillow worker did with one request, as a script.
+    const PILLOW: &str = r#"
+import sys
+from PIL import Image
+source, output, quality, width, height = sys.argv[1:6]
+with Image.open(source) as image:
+    exif = image.info.get("exif")
+    image = image.convert("RGB")
+    image.thumbnail((int(width), int(height)))
+    args = {"format": "JPEG", "quality": int(quality), "optimize": True}
+    if exif:
+        args["exif"] = exif
+    image.save(output, **args)
+"#;
+
+    /// Smooth gradients with texture and a little noise, so sizes behave like a photo's.
+    fn photo(width: u32, height: u32) -> RgbImage {
+        RgbImage::from_fn(width, height, |x, y| {
+            let (fx, fy) = (x as f64, y as f64);
+            let noise = ((x.wrapping_mul(73_856_093) ^ y.wrapping_mul(19_349_663)) % 21) as f64;
+            let channel = |phase: f64| {
+                let v = 128.0
+                    + 60.0 * (fx / 37.0 + phase).sin() * (fy / 23.0).cos()
+                    + 30.0 * ((fx + fy) / 11.0 + phase).sin()
+                    + noise
+                    - 10.0;
+                v.clamp(0.0, 255.0) as u8
+            };
+            Rgb([channel(0.0), channel(1.3), channel(2.6)])
+        })
+    }
+
+    /// Fixtures for every source kind the converter handles, at 1200×800 so the parity run
+    /// at 250×250 exercises Pillow's reduce step.
+    fn parity_fixtures(folder: &Path) -> Vec<PathBuf> {
+        let (w, h) = (1200u32, 800u32);
+        let rgb = photo(w, h);
+        let mut files = Vec::new();
+        let mut add = |name: &str| {
+            files.push(folder.join(name));
+            folder.join(name)
+        };
+        save_png(
+            &add("rgb.png"),
+            w,
+            h,
+            rgb.as_raw(),
+            image::ExtendedColorType::Rgb8,
+        );
+        let rgba: Vec<u8> = rgb
+            .enumerate_pixels()
+            .flat_map(|(x, _, p)| [p[0], p[1], p[2], (x % 256) as u8])
+            .collect();
+        save_png(
+            &add("rgba.png"),
+            w,
+            h,
+            &rgba,
+            image::ExtendedColorType::Rgba8,
+        );
+        let la: Vec<u8> = rgb.pixels().flat_map(|p| [p[1], p[0]]).collect();
+        save_png(&add("la.png"), w, h, &la, image::ExtendedColorType::La8);
+        let rgb16: Vec<u8> = rgb
+            .as_raw()
+            .iter()
+            .flat_map(|&v| (v as u16 * 257).to_be_bytes())
+            .collect();
+        let path = add("rgb16.png");
+        let mut encoder = png::Encoder::new(File::create(&path).unwrap(), w, h);
+        encoder.set_color(png::ColorType::Rgb);
+        encoder.set_depth(png::BitDepth::Sixteen);
+        let mut writer = encoder.write_header().unwrap();
+        writer.write_image_data(&rgb16).unwrap();
+        writer.finish().unwrap();
+        let grey16: Vec<u8> = rgb
+            .pixels()
+            .flat_map(|p| (p[1] as u16 * 257).to_be_bytes())
+            .collect();
+        let path = add("gray16.png");
+        let mut encoder = png::Encoder::new(File::create(&path).unwrap(), w, h);
+        encoder.set_color(png::ColorType::Grayscale);
+        encoder.set_depth(png::BitDepth::Sixteen);
+        let mut writer = encoder.write_header().unwrap();
+        writer.write_image_data(&grey16).unwrap();
+        writer.finish().unwrap();
+        // A palette of 64 colours with transparent entries, and an eXIf chunk.
+        let path = add("palette_trns_exif.png");
+        let mut encoder = png::Encoder::new(File::create(&path).unwrap(), w, h);
+        encoder.set_color(png::ColorType::Indexed);
+        encoder.set_palette(
+            (0..64u8)
+                .flat_map(|i| [i * 4, 255 - i * 4, (i as u16 * 37 % 255) as u8])
+                .collect::<Vec<_>>(),
+        );
+        encoder.set_trns((0..64u8).map(|i| i * 4).collect::<Vec<_>>());
+        let mut writer = encoder.write_header().unwrap();
+        writer
+            .write_chunk(png::chunk::ChunkType(*b"eXIf"), &exif_orientation(8))
+            .unwrap();
+        let indices: Vec<u8> = rgb.pixels().map(|p| p[0] / 4).collect();
+        writer.write_image_data(&indices).unwrap();
+        writer.finish().unwrap();
+        let size = (w as u16, h as u16);
+        let path = add("orientation6.jpg");
+        save_jpeg(
+            &path,
+            size,
+            rgb.as_raw(),
+            jpeg_encoder::ColorType::Rgb,
+            |e| {
+                e.add_exif_metadata(&exif_orientation(6)).unwrap();
+                e.set_sampling_factor(jpeg_encoder::SamplingFactor::F_2_2);
+            },
+        );
+        let path = add("progressive.jpg");
+        save_jpeg(
+            &path,
+            size,
+            rgb.as_raw(),
+            jpeg_encoder::ColorType::Rgb,
+            |e| e.set_progressive(true),
+        );
+        let grey: Vec<u8> = rgb.pixels().map(|p| p[2]).collect();
+        let path = add("grey.jpg");
+        save_jpeg(&path, size, &grey, jpeg_encoder::ColorType::Luma, |_| {});
+        let cmyk: Vec<u8> = rgb
+            .pixels()
+            .flat_map(|p| [255 - p[0], 255 - p[1], 255 - p[2], p[0] / 4])
+            .collect();
+        let path = add("cmyk.jpg");
+        save_jpeg(&path, size, &cmyk, jpeg_encoder::ColorType::Cmyk, |_| {});
+        image::codecs::bmp::BmpEncoder::new(&mut File::create(add("rgb24.bmp")).unwrap())
+            .write_image(rgb.as_raw(), w, h, image::ExtendedColorType::Rgb8)
+            .unwrap();
+        image::codecs::bmp::BmpEncoder::new(&mut File::create(add("rgb32.bmp")).unwrap())
+            .write_image(&rgba, w, h, image::ExtendedColorType::Rgba8)
+            .unwrap();
+        let first = RgbaImage::from_fn(w, h, |x, y| {
+            let p = rgb.get_pixel(x, y);
+            Rgba([p[0] & 0xE0, p[1] & 0xE0, p[2] & 0xC0, 255])
+        });
+        let mut encoder =
+            image::codecs::gif::GifEncoder::new(File::create(add("animated.gif")).unwrap());
+        encoder
+            .encode_frames([
+                image::Frame::new(first),
+                image::Frame::new(RgbaImage::from_pixel(w, h, Rgba([0, 0, 255, 255]))),
+            ])
+            .unwrap();
+        drop(encoder);
+        files
+    }
+
+    fn psnr(a: &RgbImage, b: &RgbImage) -> f64 {
+        let squares: f64 = a
+            .as_raw()
+            .iter()
+            .zip(b.as_raw())
+            .map(|(&x, &y)| (x as f64 - y as f64).powi(2))
+            .sum();
+        let mse = squares / a.as_raw().len() as f64;
+        if mse == 0.0 {
+            f64::INFINITY
+        } else {
+            10.0 * (255.0 * 255.0 / mse).log10()
+        }
+    }
+
+    /// Opt-in: converts generated fixtures of every kind (and the files of the folder in
+    /// `BATCH_MOVER_PARITY_SAMPLES`, if set) with this converter and with the former Pillow
+    /// worker's steps, then compares: both succeed or both fail, identical dimensions and
+    /// EXIF, file sizes within ±10 % and a PSNR of at least 30 dB between the two outputs.
+    /// 16-bit grey PNG is the documented difference (Pillow clips it to near white): only
+    /// its dimensions and EXIF are compared. Needs `python` with Pillow; skips without.
+    /// `cargo test --lib -- --ignored parity_with_pillow --nocapture`
+    #[test]
+    #[ignore]
+    fn parity_with_pillow() {
+        let python = std::env::var("BATCH_MOVER_PYTHON").unwrap_or_else(|_| "python".into());
+        let available = std::process::Command::new(&python)
+            .args(["-I", "-c", "import PIL"])
+            .status()
+            .is_ok_and(|s| s.success());
+        if !available {
+            eprintln!("parity_with_pillow skipped: {python} with Pillow is not available");
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let mut sources = parity_fixtures(root.path());
+        let mut max = vec![(250, 250); sources.len()];
+        if let Some(folder) = std::env::var_os("BATCH_MOVER_PARITY_SAMPLES") {
+            let mut samples: Vec<PathBuf> = fs::read_dir(folder)
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .filter(|p| crate::model::media_kind(p) == Some(crate::model::Kind::Image))
+                .collect();
+            samples.sort();
+            max.extend(samples.iter().map(|_| (2000, 2000)));
+            sources.extend(samples);
+        }
+        let (mut total_rust, mut total_pillow) = (0u64, 0u64);
+        for (index, (source, max)) in sources.iter().zip(max).enumerate() {
+            let name = source.file_name().unwrap().to_string_lossy().into_owned();
+            let ours = root.path().join(format!("{index}.rust.jpg"));
+            let theirs = root.path().join(format!("{index}.pillow.jpg"));
+            let rust = convert(source, &ours, 85, max, &AtomicBool::new(false));
+            let pillow = std::process::Command::new(&python)
+                .args(["-I", "-c", PILLOW])
+                .arg(source)
+                .arg(&theirs)
+                .args(["85", &max.0.to_string(), &max.1.to_string()])
+                .output()
+                .unwrap();
+            match (&rust, pillow.status.success()) {
+                (Err(error), false) => {
+                    eprintln!("{name}: both fail ({error:#})");
+                    continue;
+                }
+                (Ok(_), true) => {}
+                _ => panic!(
+                    "{name}: Rust {:?}, Pillow {}",
+                    rust.as_ref().map(|_| "ok").map_err(|e| e.to_string()),
+                    String::from_utf8_lossy(&pillow.stderr)
+                ),
+            }
+            let (a, b) = (decoded(&ours), decoded(&theirs));
+            assert_eq!(a.dimensions(), b.dimensions(), "{name}");
+            assert_eq!(jpeg_exif(&ours), jpeg_exif(&theirs), "{name}");
+            let (x, y) = (
+                fs::metadata(&ours).unwrap().len(),
+                fs::metadata(&theirs).unwrap().len(),
+            );
+            let ratio = x as f64 / y as f64 - 1.0;
+            let quality = psnr(&a, &b);
+            eprintln!(
+                "{name}: {}x{} rust {x} B, pillow {y} B ({:+.2} %), PSNR {quality:.1} dB",
+                a.width(),
+                a.height(),
+                ratio * 100.0
+            );
+            if name == "gray16.png" {
+                continue;
+            }
+            total_rust += x;
+            total_pillow += y;
+            assert!(ratio.abs() <= 0.10, "{name}: size {:+.2} %", ratio * 100.0);
+            assert!(quality >= 30.0, "{name}: PSNR {quality:.1} dB");
+        }
+        eprintln!(
+            "total without gray16.png: rust {total_rust} B, pillow {total_pillow} B ({:+.2} %)",
+            (total_rust as f64 / total_pillow as f64 - 1.0) * 100.0
+        );
+    }
+}

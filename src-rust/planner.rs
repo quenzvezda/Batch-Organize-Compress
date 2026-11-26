@@ -507,7 +507,6 @@ mod tests {
         Config {
             input: root.join("in"),
             output: root.join("out"),
-            python: "python".into(),
             handbrake: "HandBrakeCLI".into(),
             ffprobe: "ffprobe".into(),
             ffmpeg: "ffmpeg".into(),
@@ -636,7 +635,6 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let mut c = Config {
             convert: false,
-            python: "".into(),
             handbrake: "".into(),
             ffprobe: "".into(),
             ffmpeg: "".into(),
