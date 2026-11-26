@@ -67,14 +67,15 @@ The current, ordered port plan with sub-milestones is in
    queue and subprocesses; expose CLI paths for `7z.exe` and `UnRAR.exe` (and assess
    `WinRAR.exe` as an alternative). Python remains a Pillow conversion worker.
    Validate those settings through actual extraction jobs, not inactive fields.
-   Round 1 done (milestone 6): 7-Zip alone handles every format including RAR5, so UnRAR
+   Done (milestone 6). Round 1: 7-Zip alone handles every format including RAR5, so UnRAR
    is not used; 7-Zip is validated by extracting a test archive at scan time. Extracted
    folders are first-level parents as in legacy, checked against the legacy modules for
    all eight Convert × Re-organize × Rename combinations. Deliberate divergences: a folder
    name that would merge is refused, archives outside the source root are copied rather
-   than dropped in Convert Off, and volume sets are one archive. The password vault is
-   round 2. Details in
-   [porting-milestones.md](porting-milestones.md#6-auto-extract-archives-and-password-vault--round-1-done).
+   than dropped in Convert Off, and volume sets are one archive. Round 2: the legacy vault
+   file and its order (none, then each password), passwords passed on 7-Zip's stdin, and
+   Retry failed for archives also after Start. Details in
+   [porting-milestones.md](porting-milestones.md#6-auto-extract-archives-and-password-vault--done).
 4. Complete video runtime verification, progress/ETA, metadata restoration, and
    Windows native HandBrake pause transport. Keep persistent recovery separate
    from pausing a live encoder.

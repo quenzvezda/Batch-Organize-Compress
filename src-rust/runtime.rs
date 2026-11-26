@@ -16,6 +16,8 @@ pub struct Locations {
     pub ffprobe: PathBuf,
     pub ffmpeg: PathBuf,
     pub sevenzip: PathBuf,
+    /// The default archive password vault, `config/archive_passwords.json` beside the app.
+    pub vault: PathBuf,
 }
 
 fn root_for(executable: &Path) -> PathBuf {
@@ -59,6 +61,7 @@ pub fn discover() -> Result<Locations> {
     };
     let paths = search_paths();
     let sevenzip = find_sevenzip(&root, &paths);
+    let vault = crate::vault::default_path(&root);
     Ok(Locations {
         root,
         checkpoint,
@@ -68,6 +71,7 @@ pub fn discover() -> Result<Locations> {
         ffprobe: find_tool("ffprobe", &paths),
         ffmpeg: find_tool("ffmpeg", &paths),
         sevenzip,
+        vault,
     })
 }
 
@@ -88,6 +92,15 @@ pub fn sevenzip() -> PathBuf {
         .map(|exe| root_for(&exe))
         .unwrap_or_else(|_| PathBuf::from("."));
     find_sevenzip(&root, &search_paths())
+}
+
+/// The default password vault, as `discover` places it. Also the serde default for sessions
+/// written before the vault.
+pub fn vault() -> PathBuf {
+    let root = env::current_exe()
+        .map(|exe| root_for(&exe))
+        .unwrap_or_else(|_| PathBuf::from("."));
+    crate::vault::default_path(&root)
 }
 
 /// 7-Zip's console `7z.exe`: a copy bundled in `bin`, then the standard 7-Zip installs under

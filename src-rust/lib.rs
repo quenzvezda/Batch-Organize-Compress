@@ -9,5 +9,6 @@ pub mod power;
 pub mod runtime;
 pub mod session;
 pub mod sound;
+pub mod vault;
 pub mod worker;
 pub mod workspace;

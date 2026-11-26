@@ -22,6 +22,10 @@ pub struct Config {
     /// support load with the tool found by discovery.
     #[serde(default = "crate::runtime::sevenzip")]
     pub sevenzip: PathBuf,
+    /// The archive password vault (`vault`), read when an archive needs a password. Not a
+    /// secret itself. Sessions written before the vault load with the default beside the app.
+    #[serde(default = "crate::runtime::vault")]
+    pub vault: PathBuf,
     pub preset: PathBuf,
     /// Convert media to JPEG/MP4. Off copies every input file unchanged, as legacy Convert
     /// Off did. Sessions written before copy-only support load with it on.
@@ -133,8 +137,8 @@ pub enum Kind {
     Archive,
 }
 
-/// Why an archive could not be extracted. Round 2 retries `PasswordRequired` with the
-/// passwords of the vault; the other classes are final until the cause is fixed.
+/// Why an archive could not be extracted. `PasswordRequired` moves on to the next vault
+/// password; the other classes end the attempts until the cause is fixed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ArchiveFailure {
     /// Encrypted, and no password or only wrong ones were given.
@@ -233,6 +237,13 @@ pub struct Job {
     /// it and neither copied nor extracted on their own.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub volumes: Vec<PathBuf>,
+    /// For an archive: how many extractions its last run tried, without a password and with
+    /// each vault password. Only the count; which password worked is never stored.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub attempts: u32,
+}
+fn is_zero(value: &u32) -> bool {
+    *value == 0
 }
 impl Job {
     /// The source's modified time recorded at planning.
@@ -321,22 +332,25 @@ impl Session {
         self.jobs.iter().filter(|j| j.kind == Kind::Archive)
     }
     /// True while no file has been converted, copied or attempted, so the files can be
-    /// planned again from scratch. Retrying a failed archive requires it: its files would
-    /// otherwise join a queue whose numbering and outputs are already in use.
+    /// planned again from scratch. Retry failed then re-extracts the failed archives and plans
+    /// the whole queue anew; later, an archive extracted again only appends its own files.
     pub fn replannable(&self) -> bool {
         self.jobs
             .iter()
             .filter(|j| j.kind != Kind::Archive)
             .all(|j| j.state == JobState::Pending && j.step == Step::Convert)
     }
-    /// Failed jobs that Retry failed would queue again: failed files, and failed archives
-    /// while the files can still be planned again.
+    /// Failed jobs that Retry failed would queue again: every failed file and archive. An
+    /// archive can be extracted again at any time, also after Start (`planner::plan_archive`).
     pub fn retryable(&self) -> usize {
-        let replannable = self.replannable();
-        self.jobs
-            .iter()
+        self.failed()
+    }
+    /// Failed archives that need a password, for the hint after one is added to the vault.
+    pub fn need_password(&self) -> usize {
+        self.archives()
             .filter(|j| {
-                matches!(j.state, JobState::Failed(_)) && (j.kind != Kind::Archive || replannable)
+                matches!(j.state, JobState::Failed(_))
+                    && j.failure == Some(ArchiveFailure::PasswordRequired)
             })
             .count()
     }
@@ -410,12 +424,18 @@ mod tests {
         assert!(!session.extracting);
         assert!(!session.config.auto_extract); // Keeps its meaning: no extraction.
         assert!(session.config.sevenzip.to_string_lossy().contains("7z"));
+        assert!(
+            session
+                .config
+                .vault
+                .ends_with("config/archive_passwords.json")
+        );
         let job = &session.jobs[0];
-        assert_eq!((job.archive, job.failure), (None, None));
+        assert_eq!((job.archive, job.failure, job.attempts), (None, None, 0));
         assert!(job.volumes.is_empty());
         // Files written for jobs without archives leave the new fields out.
         let written = serde_json::to_value(job).unwrap();
-        for field in ["archive", "failure", "volumes"] {
+        for field in ["archive", "failure", "volumes", "attempts"] {
             assert!(written.get(field).is_none(), "{field}");
         }
         assert_eq!(serde_json::to_value(Kind::Archive).unwrap(), "Archive");

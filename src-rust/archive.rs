@@ -2,10 +2,10 @@
 //! 7-Zip into the batch workspace before the files are planned. 7-Zip handles every format
 //! (zip, 7z, rar including RAR5, tar and compressed tars); UnRAR is not used.
 //!
-//! Round 1 extracts without passwords. An encrypted archive fails at once as
-//! `ArchiveFailure::PasswordRequired`: 7-Zip always gets an explicit empty `-p`, so it never
-//! waits at a password prompt. Round 2 (the password vault) passes a `Secret` on stdin; it
-//! never reaches a command line, a log record, a checkpoint or an error message.
+//! Each archive is tried without a password first (an explicit empty `-p`, so 7-Zip never
+//! waits at a prompt), then with each password of the vault in order (`Attempts`), as legacy
+//! `try_extract_archive` did. A password is a `Secret` written to 7-Zip's stdin: it never
+//! reaches a command line, a log record, a checkpoint or an error message.
 use crate::{
     model::ArchiveFailure,
     worker::{self, Captured, Conversion},
@@ -98,6 +98,11 @@ impl Format {
     /// Whether 7-Zip can list the entries without decompressing everything. For a
     /// compressed tar, a listing only shows the inner tar.
     pub fn lists_entries(self) -> bool {
+        self.outer().is_none()
+    }
+    /// Whether a password can open it. gzip, bzip2 and xz have no encryption, and the tar
+    /// pipe always gets an empty `-p`, so compressed tars are tried once, without one.
+    pub fn takes_password(self) -> bool {
         self.outer().is_none()
     }
 }
@@ -380,22 +385,102 @@ pub fn check_names(input: &Path, found: &[Found]) -> Result<()> {
     Ok(())
 }
 
-/// A password for an encrypted archive (round 2). Never printed, serialized or put on a
-/// command line: `Debug` hides it and 7-Zip reads it from stdin.
+/// A password for an encrypted archive, from the vault. Never printed, serialized or put on
+/// a command line: `Debug` hides it, there is no `Display` or `Serialize`, and 7-Zip reads it
+/// from stdin. Only the vault file holds it in plain text, as legacy stored it.
+#[derive(Clone, PartialEq, Eq)]
 pub struct Secret(String);
 impl Secret {
     pub fn new(password: impl Into<String>) -> Self {
         Self(password.into())
     }
+    /// The password itself, for the vault file only.
+    pub(crate) fn expose(&self) -> &str {
+        &self.0
+    }
     /// What 7-Zip reads at its password prompt.
     fn input(&self) -> Vec<u8> {
         format!("{}\n", self.0).into_bytes()
+    }
+    /// Whether 7-Zip's prompt can take it: not empty (the attempt without a password covers
+    /// that) and on one line, since a line break ends the answer.
+    pub fn usable(&self) -> bool {
+        !self.0.is_empty() && !self.0.contains(['\r', '\n'])
     }
 }
 impl std::fmt::Debug for Secret {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("Secret(***)")
     }
+}
+
+/// The passwords one archive is extracted with, in order: none, then each usable vault
+/// password once, as legacy `try_extract_archive` tried them. A password that already worked
+/// for this archive in this app session goes first, while it is still in the vault. Only
+/// `PasswordRequired` moves on to the next one (`retries`).
+pub struct Attempts {
+    order: Vec<Option<Secret>>,
+    made: usize,
+}
+impl Attempts {
+    pub fn new(format: Format, vault: &[Secret], remembered: Option<&Secret>) -> Self {
+        let mut order: Vec<Option<Secret>> = vec![None];
+        if format.takes_password() {
+            for password in vault.iter().filter(|p| p.usable()) {
+                if !order.iter().flatten().any(|p| p == password) {
+                    order.push(Some(password.clone()));
+                }
+            }
+            if let Some(remembered) = remembered
+                && let Some(at) = order.iter().position(|p| p.as_ref() == Some(remembered))
+            {
+                let first = order.remove(at);
+                order.insert(0, first);
+            }
+        }
+        Self { order, made: 0 }
+    }
+    /// The next password to try, `Some(None)` for none, or `None` once all were tried.
+    pub fn next_password(&mut self) -> Option<Option<Secret>> {
+        let next = self.order.get(self.made).cloned()?;
+        self.made += 1;
+        Some(next)
+    }
+    /// Attempts made so far.
+    pub fn made(&self) -> usize {
+        self.made
+    }
+    /// All attempts: one without a password plus the vault passwords.
+    pub fn total(&self) -> usize {
+        self.order.len()
+    }
+    /// The password of the latest attempt.
+    pub fn current(&self) -> Option<&Secret> {
+        self.made
+            .checked_sub(1)
+            .and_then(|i| self.order[i].as_ref())
+    }
+}
+
+/// Whether a failed attempt lets the next password be tried. A damaged archive, a missing
+/// 7-Zip or a stop fails the same way with any password, so it ends the attempts.
+pub fn retries(class: ArchiveFailure) -> bool {
+    class == ArchiveFailure::PasswordRequired
+}
+
+/// The message of an archive that every attempt failed with Password required.
+pub fn passwords_failed(vault: usize, vault_error: Option<&str>) -> Failure {
+    let message = match (vault_error, vault) {
+        (Some(error), _) => format!(
+            "Password required. The archive is encrypted, and the password vault could not be read: {error}"
+        ),
+        (None, 0) => "Password required. The archive is encrypted and the password vault is empty: add its password under Archives · Archive passwords, then use Retry failed.".to_owned(),
+        (None, 1) => "Password required — the one vault password did not work. Add the right password under Archives · Archive passwords, then use Retry failed.".to_owned(),
+        (None, n) => format!(
+            "Password required — none of {n} vault passwords worked. Add the right password under Archives · Archive passwords, then use Retry failed."
+        ),
+    };
+    Failure::new(ArchiveFailure::PasswordRequired, message)
 }
 
 /// One extraction of `archive` into the empty folder `target`.
@@ -581,6 +666,13 @@ fn summary(output: &str) -> String {
 /// 2 fatal error, 7 command line error, 8 out of memory, 255 stopped. The text decides
 /// between a missing password and a damaged archive, because both exit with 2.
 pub fn classify(code: Option<i32>, output: &str) -> Failure {
+    // 7-Zip prints its prompt before reading a password from stdin; it says nothing about
+    // the outcome, so a damaged archive opened with a password stays Corrupt.
+    let output: String = output
+        .split_inclusive(['\r', '\n'])
+        .filter(|line| !line.trim_start().starts_with("Enter password"))
+        .collect();
+    let output = output.as_str();
     let lower = output.to_lowercase();
     let detail = summary(output);
     let with = |text: &str| {
@@ -590,13 +682,13 @@ pub fn classify(code: Option<i32>, output: &str) -> Failure {
             format!("{text} 7-Zip: {detail}")
         }
     };
-    if ["wrong password", "encrypted archive", "enter password"]
+    if ["wrong password", "encrypted archive"]
         .iter()
         .any(|m| lower.contains(m))
     {
         return Failure::new(
             ArchiveFailure::PasswordRequired,
-            "The archive is encrypted and needs a password. This version does not try passwords yet.",
+            "Password required. The archive is encrypted and the password is missing or wrong.",
         );
     }
     if code == Some(255) {
@@ -1319,5 +1411,106 @@ mod tests {
         .unwrap_err();
         assert!(tool_missing(&error), "{error:#}");
         assert!(!tool_missing(&anyhow::anyhow!("other")));
+    }
+    fn order(attempts: &mut Attempts) -> Vec<Option<String>> {
+        let mut order = Vec::new();
+        while let Some(password) = attempts.next_password() {
+            order.push(password.map(|p| p.expose().to_owned()));
+        }
+        order
+    }
+    #[test]
+    fn attempts_follow_the_legacy_order_and_a_password_that_worked_goes_first() {
+        let vault: Vec<Secret> = ["one", "two", "one", "", "two\nlines", "three"]
+            .map(Secret::new)
+            .into();
+        let some = |s: &str| Some(s.to_owned());
+        let mut attempts = Attempts::new(Format::Zip, &vault, None);
+        assert_eq!((attempts.made(), attempts.total()), (0, 4));
+        assert!(attempts.current().is_none());
+        assert_eq!(attempts.next_password(), Some(None));
+        assert!(attempts.current().is_none()); // The attempt without a password.
+        assert_eq!(attempts.next_password(), Some(Some(Secret::new("one"))));
+        assert_eq!(attempts.current().map(Secret::expose), Some("one"));
+        // Legacy order: none, then the vault in order; duplicates, empty entries and entries
+        // 7-Zip's prompt cannot take are left out.
+        assert_eq!(
+            order(&mut Attempts::new(Format::SevenZip, &vault, None)),
+            [None, some("one"), some("two"), some("three")]
+        );
+        let worked = Secret::new("three");
+        assert_eq!(
+            order(&mut Attempts::new(Format::Rar, &vault, Some(&worked))),
+            [some("three"), None, some("one"), some("two")]
+        );
+        // Removed from the vault since: not tried.
+        let gone = Secret::new("gone");
+        assert_eq!(
+            order(&mut Attempts::new(Format::Zip, &vault, Some(&gone))).len(),
+            4
+        );
+        // gzip, bzip2 and xz have no encryption.
+        assert_eq!(
+            order(&mut Attempts::new(Format::TarXz, &vault, None)),
+            [None]
+        );
+        assert_eq!(Attempts::new(Format::Tar, &vault, None).total(), 4);
+        // Only a missing or wrong password moves on to the next one.
+        assert!(retries(ArchiveFailure::PasswordRequired));
+        for class in [
+            ArchiveFailure::Corrupt,
+            ArchiveFailure::ToolMissing,
+            ArchiveFailure::Stopped,
+            ArchiveFailure::Other,
+        ] {
+            assert!(!retries(class), "{class:?}");
+        }
+        for (count, error, expected) in [
+            (3, None, "none of 3 vault passwords worked"),
+            (1, None, "the one vault password did not work"),
+            (0, None, "password vault is empty"),
+            (0, Some("broken vault"), "could not be read: broken vault"),
+        ] {
+            let failure = passwords_failed(count, error);
+            assert_eq!(failure.class, ArchiveFailure::PasswordRequired);
+            assert!(failure.message.contains(expected), "{}", failure.message);
+            assert!(failure.message.contains("Retry failed") || error.is_some());
+        }
+    }
+    #[test]
+    fn secrets_never_print() {
+        let secret = Secret::new("hunter2");
+        let nested = (vec![secret.clone()], Some(&secret));
+        assert_eq!(format!("{nested:?}"), "([Secret(***)], Some(Secret(***)))");
+        assert!(!format!("{nested:#?}").contains("hunter2"));
+        let extract = Extract {
+            archive: Path::new("a.zip"),
+            target: Path::new("out"),
+            format: Format::Zip,
+            password: Some(&secret),
+        };
+        assert!(!format!("{extract:?} {extract:#?}").contains("hunter2"));
+        // A panic that formats it carries only the mask.
+        let payload =
+            std::panic::catch_unwind(|| panic!("{:?}", Secret::new("hunter2"))).unwrap_err();
+        assert_eq!(payload.downcast_ref::<String>().unwrap(), "Secret(***)");
+        assert!(Secret::new("x").usable() && !Secret::new("").usable());
+        assert!(!Secret::new("a\rb").usable());
+    }
+    #[test]
+    fn the_password_prompt_does_not_turn_a_damaged_archive_into_a_password_case() {
+        let prompt = "Enter password (will not be echoed):";
+        let damaged = classify(
+            Some(2),
+            &format!("{prompt}\r\nERRORS:\r\nUnexpected end of archive\r\n"),
+        );
+        assert_eq!(damaged.class, ArchiveFailure::Corrupt);
+        let wrong = classify(
+            Some(2),
+            &format!("{prompt}\r\nERROR: Wrong password : a.txt\r\n"),
+        );
+        assert_eq!(wrong.class, ArchiveFailure::PasswordRequired);
+        let stopped = classify(Some(255), &format!("{prompt}\r\nBreak signaled"));
+        assert_eq!(stopped.class, ArchiveFailure::Stopped);
     }
 }

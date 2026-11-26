@@ -5,7 +5,7 @@ use batch_mover::{
     model::*,
     planner,
     power::{Abort, Power},
-    session,
+    session, vault,
     worker::{Captured, Conversion},
 };
 use std::{
@@ -52,6 +52,7 @@ fn real_pillow_pipeline_publishes_and_restores_completed_job() {
         ffprobe: "ffprobe".into(),
         ffmpeg: "ffmpeg".into(),
         sevenzip: "7z".into(),
+        vault: "unused-vault.json".into(),
         preset: "".into(),
         convert: true,
         quality: 85,
@@ -247,6 +248,7 @@ fn encode_clip(
         ffprobe: "ffprobe".into(),
         ffmpeg: "ffmpeg".into(),
         sevenzip: "7z".into(),
+        vault: "unused-vault.json".into(),
         preset,
         convert: true,
         quality: 85,
@@ -439,6 +441,7 @@ fn real_handbrake_pipeline_reports_encode_progress() {
         ffprobe: "ffprobe".into(),
         ffmpeg: "ffmpeg".into(),
         sevenzip: "7z".into(),
+        vault: "unused-vault.json".into(),
         preset: std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("config/NVENC 1080p30 35Q.json"),
         convert: true,
@@ -538,6 +541,7 @@ if sys.argv[5]=='true': rename_files(str(target))
                 ffprobe: "ffprobe".into(),
                 ffmpeg: "ffmpeg".into(),
                 sevenzip: "7z".into(),
+                vault: "unused-vault.json".into(),
                 preset,
                 convert: true,
                 quality: 85,
@@ -710,6 +714,8 @@ fn matrix_config(
     reorganize: bool,
     rename: bool,
 ) -> Config {
+    // A vault of the test's own; a missing file is an empty vault.
+    let vault = output.with_file_name("vault.json");
     Config {
         input,
         output,
@@ -719,6 +725,7 @@ fn matrix_config(
         ffprobe: "missing-ffprobe.exe".into(),
         ffmpeg: "missing-ffmpeg.exe".into(),
         sevenzip: "7z".into(),
+        vault,
         preset,
         convert,
         quality: 85,
@@ -1475,6 +1482,19 @@ fn real_7zip_never_waits_for_a_password_and_takes_one_on_stdin() {
             b"not really a png"
         );
         assert!(!output.contains(FIXTURE_PASSWORD));
+        // The listing takes the password on stdin too, which opens encrypted headers; with
+        // a wrong one those fail there already, as Password required.
+        let path = root.path().join(name);
+        let listed = archive::SevenZip.list(&tool, &path, Some(&secret)).unwrap();
+        assert_eq!(archive::read_listing(&listed).unwrap().files, 3, "{name}");
+        let wrong = archive::Secret::new("wrong");
+        let listed = archive::SevenZip.list(&tool, &path, Some(&wrong)).unwrap();
+        if name.starts_with("enchead") {
+            let failure = archive::read_listing(&listed).unwrap_err();
+            assert_eq!(failure.class, ArchiveFailure::PasswordRequired, "{name}");
+        } else {
+            assert!(archive::read_listing(&listed).unwrap().encrypted, "{name}");
+        }
     }
 }
 
@@ -1544,4 +1564,312 @@ fn real_7zip_convert_on_extracts_then_converts() {
     }
     assert!(!output.join("相册/notes.txt").exists());
     assert!(!output.join("相册.zip").exists());
+}
+
+/// A second fixture password with CJK letters and a space: 7-Zip reads it from stdin as
+/// UTF-8 (`-sccUTF-8`). 7-Zip cannot create a ZipCrypto or AES zip with it, so only 7z and
+/// rar fixtures use it.
+const CJK_PASSWORD: &str = "女巫 pw-2";
+/// In no vault: an archive with it fails after every attempt.
+const UNKNOWN_PASSWORD: &str = "Not-in-vault-9";
+
+/// Every file below `root` except `skip`, read as bytes, must not contain any of `secrets`
+/// (as UTF-8 or as JSON-escaped text).
+fn assert_never_written(root: &Path, skip: &[&Path], secrets: &[&str]) {
+    let holds = |path: &Path| {
+        let bytes = fs::read(path).unwrap();
+        secrets.iter().any(|secret| {
+            let escaped = serde_json::to_string(secret).unwrap();
+            [secret.as_bytes(), escaped.trim_matches('"').as_bytes()]
+                .iter()
+                .any(|needle| bytes.windows(needle.len()).any(|w| w == *needle))
+        })
+    };
+    // The scan finds them where they are meant to be: the vault file.
+    assert!(
+        skip.iter().any(|s| s.is_file() && holds(s)),
+        "the scan finds nothing"
+    );
+    let mut checked = Vec::new();
+    for entry in walkdir::WalkDir::new(root) {
+        let entry = entry.unwrap();
+        if !entry.file_type().is_file() || skip.iter().any(|s| entry.path().starts_with(s)) {
+            continue;
+        }
+        assert!(
+            !holds(entry.path()),
+            "a password is in {}",
+            entry.path().display()
+        );
+        checked.push(entry.into_path());
+    }
+    // Logs, the checkpoint and its lock at least.
+    for written in ["logs", "session.json", "session.lock"] {
+        assert!(
+            checked.iter().any(|p| p.starts_with(root.join(written))),
+            "{written} not checked"
+        );
+    }
+}
+
+/// Every entry below `root` with the bytes of each file, for trees with binary files.
+fn bytes_tree(root: &Path) -> BTreeMap<String, Option<Vec<u8>>> {
+    walkdir::WalkDir::new(root)
+        .min_depth(1)
+        .into_iter()
+        .map(Result::unwrap)
+        .map(|e| {
+            let relative = e.path().strip_prefix(root).unwrap();
+            let content = e.file_type().is_file().then(|| fs::read(e.path()).unwrap());
+            (relative.to_string_lossy().replace('\\', "/"), content)
+        })
+        .collect()
+}
+
+/// Encrypted zip (ZipCrypto and AES), 7z, 7z with encrypted headers, rar and rar with
+/// encrypted headers, with the right password second in the vault: each is extracted at
+/// attempt 3 (none, the wrong one, the right one). A CJK password third works through stdin
+/// too, a password the vault lacks fails with the count, and a damaged zip stops after its
+/// first attempt. Then the Convert Off batch publishes every extracted file byte for byte,
+/// and no password is in any log, the checkpoint or another file the app wrote.
+#[test]
+#[ignore]
+fn real_7zip_tries_the_vault_passwords_in_order() {
+    let root = tempfile::tempdir().unwrap();
+    let tool = seven_zip();
+    let (content, files) = archive_content(root.path());
+    let input = root.path().join("input");
+    fs::create_dir(&input).unwrap();
+    let pw = format!("-p{FIXTURE_PASSWORD}");
+    let cjk = format!("-p{CJK_PASSWORD}");
+    let unknown = format!("-p{UNKNOWN_PASSWORD}");
+    let mut extracted = vec![
+        ("enc-zip.zip", 3),
+        ("enc-aes.zip", 3),
+        ("enc-7z.7z", 3),
+        ("enchead-7z.7z", 3),
+        ("cjk-7z.7z", 4),
+    ];
+    for (name, args) in [
+        ("enc-zip.zip", vec!["a", "-tzip", &pw]),
+        ("enc-aes.zip", vec!["a", "-tzip", "-mem=AES256", &pw]),
+        ("enc-7z.7z", vec!["a", "-t7z", &pw]),
+        ("enchead-7z.7z", vec!["a", "-t7z", &pw, "-mhe=on"]),
+        ("cjk-7z.7z", vec!["a", "-t7z", &cjk, "-mhe=on"]),
+        ("unknown.7z", vec!["a", "-t7z", &unknown, "-mhe=on"]),
+        ("plain.zip", vec!["a", "-tzip"]),
+    ] {
+        let mut args = args;
+        args.extend(["-sccUTF-8", "-bso0", "-bsp0"]);
+        pack(&tool, &args, &input.join(name), &content);
+    }
+    let whole = fs::read(input.join("plain.zip")).unwrap();
+    fs::write(input.join("truncated.zip"), &whole[..whole.len() / 2]).unwrap();
+    if let Some(rar) = rar_exe() {
+        let hp = format!("-hp{FIXTURE_PASSWORD}");
+        let hp_cjk = format!("-hp{CJK_PASSWORD}");
+        for (name, args) in [
+            ("enc-rar.rar", vec!["a", "-r", "-idq", &pw]),
+            ("enchead-rar.rar", vec!["a", "-r", "-idq", &hp]),
+            ("cjk-rar.rar", vec!["a", "-r", "-idq", &hp_cjk]),
+        ] {
+            pack(&rar, &args, &input.join(name), &content);
+        }
+        extracted.extend([
+            ("enc-rar.rar", 3),
+            ("enchead-rar.rar", 3),
+            ("cjk-rar.rar", 4),
+        ]);
+    } else {
+        eprintln!("Rar.exe not found: RAR fixtures skipped");
+    }
+    let output = root.path().join("output");
+    fs::create_dir(&output).unwrap();
+    let config = Config {
+        auto_extract: true,
+        sevenzip: tool,
+        ..matrix_config(
+            input.clone(),
+            output.clone(),
+            "".into(),
+            false,
+            false,
+            false,
+        )
+    };
+    vault::save(
+        &config.vault,
+        &["Wrong-pw-1", FIXTURE_PASSWORD, CJK_PASSWORD].map(archive::Secret::new),
+    )
+    .unwrap();
+    let vault_file = config.vault.clone();
+    let checkpoint = root.path().join("session.json");
+    let engine = Engine::with_power(checkpoint.clone(), Box::new(RecordedPower::default()));
+    engine.commands.send(Command::Plan(config)).unwrap();
+    let ready = wait_for(&engine, |s| s.state == BatchState::Ready);
+    let job = |name: &str| {
+        ready
+            .archives()
+            .find(|j| j.input.file_name().unwrap().to_string_lossy() == name)
+            .unwrap_or_else(|| panic!("no archive job for {name}"))
+            .clone()
+    };
+    for (name, attempts) in &extracted {
+        let job = job(name);
+        assert_eq!(
+            (&job.state, job.attempts),
+            (&JobState::Completed, *attempts as u32),
+            "{name}"
+        );
+    }
+    assert_eq!(job("plain.zip").attempts, 1);
+    let unknown = job("unknown.7z");
+    assert_eq!(unknown.failure, Some(ArchiveFailure::PasswordRequired));
+    assert_eq!(unknown.attempts, 4);
+    let JobState::Failed(message) = &unknown.state else {
+        panic!("unknown.7z: {:?}", unknown.state)
+    };
+    assert!(
+        message.contains("none of 3 vault passwords worked"),
+        "{message}"
+    );
+    let truncated = job("truncated.zip");
+    assert_eq!(
+        (truncated.failure, truncated.attempts),
+        (Some(ArchiveFailure::Corrupt), 1)
+    );
+    engine.commands.send(Command::Resume).unwrap();
+    let finished = wait_for(&engine, |s| s.state == BatchState::Finished);
+    assert_eq!(finished.failed(), 2);
+    assert!(!format!("{finished:?}").contains(FIXTURE_PASSWORD));
+    drop(engine);
+    for (name, _) in &extracted {
+        let folder = archive::folder_name(name);
+        for (relative, bytes) in &files {
+            assert_eq!(
+                &fs::read(output.join(&folder).join(relative)).unwrap(),
+                bytes,
+                "{folder}/{relative}"
+            );
+        }
+    }
+    let logs = fs::read_dir(root.path().join("logs")).unwrap().count();
+    assert!(logs > 0);
+    assert_never_written(
+        root.path(),
+        &[&vault_file, &input, &content],
+        &[
+            FIXTURE_PASSWORD,
+            CJK_PASSWORD,
+            UNKNOWN_PASSWORD,
+            "Wrong-pw-1",
+        ],
+    );
+    let text = fs::read_to_string(&checkpoint).unwrap();
+    assert!(
+        text.contains("\"attempts\": 3"),
+        "attempt counts are checkpointed"
+    );
+}
+
+/// The whole workflow after Start: a batch finishes with an archive that needs a password
+/// the vault lacks; adding it retries nothing by itself; Retry failed and Resume extract it
+/// and publish its files into the folder reserved for it, while the files published before
+/// stay as they were.
+#[test]
+#[ignore]
+fn real_7zip_retry_failed_after_the_batch_finished_extracts_with_a_new_password() {
+    let root = tempfile::tempdir().unwrap();
+    let tool = seven_zip();
+    let (content, files) = archive_content(root.path());
+    let input = root.path().join("input");
+    fs::create_dir_all(input.join("Album")).unwrap();
+    fs::write(input.join("loose.txt"), b"loose").unwrap();
+    fs::write(input.join("Album/a 2.txt"), b"a2").unwrap();
+    fs::write(input.join("Album/a 10.txt"), b"a10").unwrap();
+    let pw = format!("-p{FIXTURE_PASSWORD}");
+    pack(
+        &tool,
+        &["a", "-t7z", &pw, "-mhe=on", "-bso0", "-bsp0"],
+        &input.join("locked.7z"),
+        &content,
+    );
+    pack(
+        &tool,
+        &["a", "-tzip", "-bso0", "-bsp0"],
+        &input.join("open.zip"),
+        &content,
+    );
+    let output = root.path().join("output");
+    fs::create_dir(&output).unwrap();
+    let config = Config {
+        auto_extract: true,
+        sevenzip: tool,
+        rename: true,
+        ..matrix_config(
+            input.clone(),
+            output.clone(),
+            "".into(),
+            false,
+            false,
+            false,
+        )
+    };
+    let vault_file = config.vault.clone();
+    let checkpoint = root.path().join("session.json");
+    let engine = Engine::with_power(checkpoint.clone(), Box::new(RecordedPower::default()));
+    engine.commands.send(Command::Plan(config)).unwrap();
+    wait_for(&engine, |s| s.state == BatchState::Ready);
+    engine.commands.send(Command::Resume).unwrap();
+    let finished = wait_for(&engine, |s| s.state == BatchState::Finished);
+    assert_eq!(finished.failed(), 1);
+    let before = bytes_tree(&output);
+    assert!(before.contains_key("Album/Album 1.txt") && before.contains_key("open/open 1.png"));
+    assert!(!output.join("locked").exists());
+    // Adding the password changes the vault only.
+    assert_eq!(
+        vault::add(&vault_file, FIXTURE_PASSWORD).unwrap(),
+        vault::Added::Added(1)
+    );
+    std::thread::sleep(Duration::from_millis(500));
+    for event in engine.events.try_iter() {
+        if let Event::Snapshot(s) = event {
+            assert_eq!(s.state, BatchState::Finished);
+            assert_eq!(s.failed(), 1);
+        }
+    }
+    engine.commands.send(Command::RetryFailed).unwrap();
+    let paused = wait_for(&engine, |s| s.state == BatchState::Paused);
+    assert_eq!(paused.jobs.len(), finished.jobs.len());
+    engine.commands.send(Command::Resume).unwrap();
+    let done = wait_for(&engine, |s| s.state == BatchState::Finished);
+    assert_eq!(done.failed(), 0, "{:?}", done.jobs);
+    assert_eq!(done.jobs.len(), finished.jobs.len() + files.len());
+    let locked = done
+        .archives()
+        .find(|j| j.input.ends_with("locked.7z"))
+        .unwrap();
+    assert_eq!(locked.attempts, 2);
+    drop(engine);
+    // The earlier outputs are untouched; the new ones fill locked/, renamed per parent.
+    let after = bytes_tree(&output);
+    for (path, value) in &before {
+        assert_eq!(after.get(path), Some(value), "{path}");
+    }
+    for (relative, bytes) in &files {
+        let published = match relative.as_str() {
+            "photo.png" => "locked 1.png".to_owned(),
+            other => other.to_owned(),
+        };
+        assert_eq!(
+            &fs::read(output.join("locked").join(&published)).unwrap(),
+            bytes,
+            "{published}"
+        );
+    }
+    assert_never_written(
+        root.path(),
+        &[&vault_file, &input, &content],
+        &[FIXTURE_PASSWORD],
+    );
 }

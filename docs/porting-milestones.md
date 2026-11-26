@@ -6,7 +6,7 @@ This file orders the remaining port work. Behavior rules that already exist live
 never overwrite or auto-delete existing output, and keep Python only as the Pillow
 worker.
 
-Order is by value per effort. Milestone 6 lands in two rounds: extraction first, then
+Order is by value per effort. Milestone 6 landed in two rounds: extraction first, then
 the password vault.
 
 | # | Milestone | Size | Status |
@@ -16,7 +16,7 @@ the password vault.
 | 3 | Restore video `creation_time` metadata | Medium | Done (`6078ca8`) |
 | 4 | Shut down when the batch finishes | Medium | Done (`6c58d46`) |
 | 5 | Convert Off (copy-only) | Large | Done (`1908755`) |
-| 6 | Auto-extract archives and password vault | Largest | Round 1 done; round 2 (vault) next |
+| 6 | Auto-extract archives and password vault | Largest | Done (round 1 `cf24cb7`, round 2 vault) |
 
 Features deliberately not ported:
 
@@ -37,7 +37,7 @@ Known issues to fix separately (not part of a milestone):
   running the tool before any folder is created, so a wrong path does not surface
   only when the first job starts.
 
-Planned UI improvement (after milestone 6 round 2):
+Planned UI improvement (next, after milestone 6):
 
 - **Queue grouped by first-level parent.** The overview lists one row per first-level
   parent: each folder, each archive (its extraction and conversion merged into one row)
@@ -433,12 +433,13 @@ Known limitations:
   read or write returns.
 - The queue lists files only; empty folders appear as a count.
 
-## 6. Auto-extract archives and password vault — round 1 done
+## 6. Auto-extract archives and password vault — done
 
-Milestone 6 lands in two rounds. Round 1 (this section) extracts archives without
-passwords: an encrypted archive is a visible failed item classified as
-**Password required**. Round 2 adds the password vault, password retries and the vault UI;
-its open work is listed at the end. Legacy behavior is described in
+Milestone 6 landed in two rounds. Round 1 extracts the archives of the source root with
+7-Zip before planning; the subsections up to Known limitations describe it, updated where
+round 2 changed it. Round 2 ([Round 2: password vault and retries](#round-2-password-vault-and-retries))
+adds the password vault, the password attempts per archive, the vault UI and Retry failed
+for archives after Start. Legacy behavior is described in
 [auto-extract.md](auto-extract.md) (`src/extract.py`, `src/main.py`).
 
 ### Setting and tool
@@ -481,8 +482,8 @@ so plan before work still holds for the output.
    other; nothing is written into the source or the output.
 3. **Dispatch**, one archive at a time in the converter slot: the archive must still have
    its scan size and modified time; a partial folder from a stop or crash is removed; then
-   `7z l -slt` (synchronous, 120 s timeout). Encrypted entries fail the archive as Password
-   required without extracting; entries that are links fail it as Corrupt; an unpacked size
+   `7z l -slt` (synchronous, 120 s timeout). Encrypted entries or headers start the
+   password attempts (round 2); entries that are links fail it as Corrupt; an unpacked size
    that does not fit fails it before extraction. Then 7-Zip extracts.
 4. **Finish.** Exit code 0: the folder is verified (Safety below) and the archive is
    `Completed` ("Extracted"). Otherwise the failure is classified, the folder removed and
@@ -536,11 +537,11 @@ batch keeps it only while Retry failed can still do something.
 - Progress is the newest `NN%` in 7-Zip's progress output (`-bsp1`, or `-bsp2` of the
   decompressing side), sent as `Event::Progress` (never checkpointed). A safety net stops
   an extraction whose output has not grown for 30 minutes and fails it as Other.
-- Round 2 seam: `Extract.password` and `Archiver::list(…, password)` take an
-  `archive::Secret`. Its `Debug` prints `Secret(***)`; with a password the `-p` switch is
-  left out and the password is written to 7-Zip's stdin, which is then closed
-  (`Conversion::start_with_input`, `worker::capture(…, input, …)`). The arguments, which are
-  logged, never contain it. An opt-in test extracts each encrypted fixture that way.
+- With a vault password (round 2), `Extract.password` and `Archiver::list(…, password)`
+  take an `archive::Secret`: the `-p` switch is left out and the password is written to
+  7-Zip's stdin, which is then closed (`Conversion::start_with_input`,
+  `worker::capture(…, input, …)`). The arguments, which are logged, never contain it. See
+  [Password transport: stdin](#password-transport-stdin).
 
 ### Verified 7-Zip results (7-Zip 26.06 x64, generated fixtures)
 
@@ -565,7 +566,7 @@ when it is missing.
 
 | Class | Label | When |
 | --- | --- | --- |
-| `PasswordRequired` | Password required | Listing shows encrypted entries, or the text has `Wrong password`, `encrypted archive` or `Enter password` (checked first: `Data Error in encrypted file` is a password case) |
+| `PasswordRequired` | Password required | Listing shows encrypted entries, or the text has `Wrong password` or `encrypted archive` (checked first: `Data Error in encrypted file` is a password case). 7-Zip's `Enter password` prompt line is ignored. The only class that tries the next vault password |
 | `Corrupt` | Corrupt or unsupported | `Can't open as archive`, `Cannot open the file as`, `Is not archive`, `Unexpected end`, `Missing volume`, `Headers Error`, `Data Error`, `CRC Failed`, `Unsupported`, `Unconfirmed start`; a missing first volume; links in the archive; a path written outside its folder |
 | `ToolMissing` | 7-Zip missing | 7-Zip cannot be started (`NotFound` when listing or extracting) |
 | `Stopped` | Stopped | Exit code 255 not caused by this app (Force stop requeues instead) |
@@ -576,18 +577,18 @@ lines; the log has the last 2000 characters of its output (`stderr_tail`).
 
 ### Retry
 
-**Retry failed** extracts failed archives again only while no file has been converted,
-copied or attempted (`Session::replannable`: every file job Pending at its first step).
-That is the safety condition, so it holds in Ready, in a paused extraction, after a restore
-of a never-started queue, and after Force stop of the very first file. The failed archives
+While no file has been converted, copied or attempted (`Session::replannable`: every file
+job Pending at its first step), **Retry failed** extracts the failed archives again and
+plans the whole queue anew. That holds in Ready, in a paused extraction, after a restore of
+a never-started queue, and after Force stop of the very first file. The failed archives
 become Pending, all file jobs are dropped and the files are planned again once the archives
 are done. In Ready the extraction starts at once (the queue returns to Ready); in a paused
 extraction it waits for Resume. Archives that were extracted are not extracted again.
 
-Once a file has been attempted, Retry failed only retries files; failed archives stay
-failed and a notice says to Edit setup and scan again. When failed archives are the only
-failures, the button is shown disabled with that explanation, and a finished batch removes
-its workspace because nothing can be retried.
+Round 1 stopped there: after the first file, failed archives stayed failed. Round 2
+extracts them again at any time and appends only their files; see
+[Retry failed after Start](#retry-failed-after-start). Each extraction again tries no
+password first, then the vault.
 
 ### Collisions and folder names
 
@@ -661,7 +662,8 @@ are grouped by name only: Rar 7 no longer writes RAR4 volume names and 7-Zip can
 
 ### UI
 
-- Archives card with the checkbox and a tooltip; 7-Zip path under Advanced.
+- Archives card with the checkbox and a tooltip, and the Archive passwords section
+  (round 2, [Vault UI](#vault-ui)); 7-Zip and vault paths under Advanced.
 - Queue: archive rows with a violet **ARC** badge, "into folder <name>", and the labels
   Pending, **Extracting 42%**, **Extracted**, or the failure label (**Password required**,
   **Corrupt or unsupported**, **7-Zip missing**, **Stopped**, **Failed**). Details show the
@@ -692,8 +694,18 @@ are grouped by name only: Rar 7 no longer writes RAR4 volume names and 7-Zip can
 - Legacy `tarfile.extractall` (Python 3.12, no filter) created the links of a tar archive,
   and both it and `zipfile` wrote a case-only duplicate over the earlier file. Rust refuses
   archives with links and renames duplicates (`-aou`).
-- Legacy tried the vault passwords; round 1 tries none. Legacy needed UnRAR for rar; Rust
-  uses 7-Zip.
+- Legacy tried the vault passwords on every failure and reported the last error; Rust
+  tries them only after Password required, stops on any other failure class, and reports
+  only the count. Legacy needed UnRAR for rar; Rust uses 7-Zip.
+- Legacy loaded a broken vault as empty without a word and stringified non-text entries;
+  Rust reports the problem (without the contents) and fails archives that need a password
+  with that reason. Legacy tried duplicates and empty entries; Rust skips them.
+- Legacy masked each vault entry with one dot per character (up to 12), which shows the
+  length; Rust shows the same `••••••` for every entry and asks before removing one.
+- Legacy passed rar passwords on UnRAR's command line (`-p<password>`); Rust passes every
+  password on 7-Zip's stdin.
+- A password that worked is tried first for the same archive while the app runs; legacy
+  started from the beginning each time.
 - An archive named only `.tar.gz` (empty folder name) extracted into the staging root in
   legacy; Rust refuses it. `.tgz` is not an archive in either (legacy list).
 - Like legacy, an archive without files fails ("contains no files") and a failed archive is
@@ -716,8 +728,8 @@ are grouped by name only: Rar 7 no longer writes RAR4 volume names and 7-Zip can
 - Engine, with a fake `archive::Archiver` (the 7-Zip seam, like `metadata::Media`): scan →
   extraction → plan → Ready → Start → output, with the tool check only for archives;
   encrypted (listing and headers) and damaged archives as failed items while the rest
-  completes; retry before Start re-extracting only the failed archive and planning anew, and
-  the notice after Start; progress events, Pause waiting, Force stop removing the folder and
+  completes; retry before Start re-extracting only the failed archive and planning anew
+  (round 1's notice after Start is gone, see round 2); progress events, Pause waiting, Force stop removing the folder and
   a restore extracting again; a crash with a partial folder; the scan refused when 7-Zip
   fails its check (nothing created); a missing tool, links, a path escape and a full disk;
   the stall safety net; volumes consumed; a plan error after extraction discarding the
@@ -754,25 +766,246 @@ are grouped by name only: Rar 7 no longer writes RAR4 volume names and 7-Zip can
   means extracting again.
 - Progress is 7-Zip's percent for the current archive; no ETA.
 
-### Round 2
+### Round 2: password vault and retries
 
-- **Vault file**: read and write legacy `config/archive_passwords.json`
-  (`{"passwords": [...]}`, atomic save, created from `config/archive_passwords.example.json`
-  when missing), so both apps share one vault during the migration.
-- **Retries**: for an archive classified Password required, try each vault entry in order
-  with `Secret` on stdin, listing with the password first for header-encrypted archives;
-  stop on Corrupt; remove the folder between attempts; log only "attempt N of M".
-- **Vault UI**: a collapsible **Archive passwords** section under the Archives card when
-  Auto-extract is on: masked entries, add, remove.
-- **No password in logs, checkpoints, error messages or process listings**: the seam already
-  keeps it off command lines and out of `Debug`; round 2 must also keep it out of `JobState`
-  messages and of the vault's own diagnostics.
-- **Retry after Start**: every file of an archive lands below `<output>/<folder>/`, a name
-  reserved at the scan, and Re-organize and Rename count per first-level folder, so a late
-  archive could be planned on its own and appended without renumbering anything. Needed:
-  extraction while a batch is Paused or Finished, planning one archive's files against the
-  outputs already published, and keeping failed archives' workspace after finish. Open
-  question: offer it, or keep "before Start" and ask to rescan.
-- Open questions: should a vault password that worked be remembered per archive in the
-  session (it must not be written to the checkpoint)? Should Password required archives be
-  retried automatically after adding a password, or only through Retry failed?
+Round 2 adds the password vault, the password attempts per archive, the vault UI and
+Retry failed for archives after Start. Decisions taken with the user are marked
+*(decision)*.
+
+#### Vault file and location
+
+- Same format as legacy `src/password_vault.py` *(decision)*: a JSON object
+  `{"passwords": ["…", …]}`, passwords in plain text, in the order they are tried. Saved
+  atomically (`vault::save`: a `.tmp` file in the same folder, flushed and synced, then
+  renamed over the vault), written as `json.dump(…, indent=2, ensure_ascii=False)` writes
+  it, so both apps can read and write one file. Other keys are dropped on save, as legacy
+  does.
+- Created when a password is added and the file is missing, from
+  `archive_passwords.example.json` beside it (legacy `<name>.example<ext>`), else the
+  skeleton `{"passwords": []}` (`vault::ensure`). A broken template is refused instead of
+  becoming the vault. Reading never creates the file: a missing vault is an empty vault.
+- Location: `Config.vault`, **Archive password vault (JSON)** under **Advanced ·
+  conversion tools**, locked with the setup like the other paths *(decision)*. The default
+  is `<app root>\config\archive_passwords.json` (for the Rust worktree its own `config/`,
+  which `.gitignore` already covers). Sessions written before round 2 load with that
+  default. During the migration, point it at the Python app's vault to share it, for
+  example `E:\Batch Rename - Mover\config\archive_passwords.json`; the field's note says so.
+- Validation (`vault::load`): a folder, an unreadable file, text that is not UTF-8, JSON
+  that does not parse, a value that is not an object with a `"passwords"` list, or an entry
+  that is not text is an error naming the file and the problem ("not valid JSON (line 1,
+  column 27)", "Entry 2 of \"passwords\" … is not text"), never its contents. serde's own
+  messages are not used because they can quote values. A UTF-8 byte order mark is
+  accepted. The field and the Archive passwords section show the error inline.
+- Adding trims leading and trailing spaces and skips a password already in the vault, as
+  legacy `_add_vault_password` did, and refuses one with a line break (7-Zip reads the
+  password as one line). Removing names the entry by position and is refused when the
+  file changed on disk since the list was shown, so the wrong entry is never removed.
+
+#### Attempts per archive
+
+`archive::Attempts` sets the order; `Actor::start_archive` and `next_attempt` run it.
+
+1. When an archive is dispatched, the vault is read again (so a password added since the
+   scan is tried). An unreadable vault matters only if the archive turns out to need a
+   password.
+2. The order is the legacy `try_extract_archive` order *(decision)*: without a password
+   first, then each vault password in list order. Empty entries, entries with a line break
+   and duplicates are left out. Compressed tars (`.tar.gz/.bz2/.xz`) have no encryption and
+   run once, without a password.
+3. Each attempt starts from an empty folder (the previous attempt's partial files are
+   removed), lists the archive with that password, then extracts with it:
+   - The listing without a password shows encrypted entries: that attempt is Password
+     required at once, without extracting.
+   - Encrypted headers (7z `-mhe`, rar `-hp`): the listing itself fails as Password
+     required for every wrong password, so a wrong password costs one short `7z l` run, and a
+     listing that succeeds proves the password before anything is extracted.
+   - Encrypted entries: 7-Zip cannot check the password in the listing, so the extraction
+     runs and fails with `Wrong password` (zip, rar) or `Data Error in encrypted file.
+     Wrong password?` (7z).
+4. Only `PasswordRequired` moves on to the next password (`archive::retries`). Corrupt,
+   ToolMissing, Stopped and Other end the attempts *(decision)*: a damaged archive is not
+   tried with every password. 7-Zip prints `Enter password (will not be echoed):` before
+   it reads the password from stdin; `classify` drops that line, so a damaged archive opened
+   with the right password stays Corrupt.
+5. The first success ends the attempts. When every attempt failed as Password required,
+   the archive fails with the count only *(decision)*: "Password required — none of N vault
+   passwords worked. Add the right password under Archives · Archive passwords, then use
+   Retry failed." (N counts the vault passwords tried; an empty vault and an unreadable one
+   have their own sentence.) `Job.attempts` keeps the number of attempts of the last run,
+   also for a success; it is checkpointed, the password is not.
+6. Pause waits for the whole archive, its attempts included, like any current file. Force
+   stop ends the running attempt, removes the folder and requeues the archive; its attempts
+   start again on Resume. A crash does the same through the checkpoint.
+
+#### A password that worked
+
+Kept per archive in memory only, `Actor::remembered`, keyed by the archive's path, size
+and modified time *(decision)*. An extraction of the same archive again in this app
+session tries it first, then the usual order without it: after Force stop or a crash
+restore while the app runs, after Edit setup, after a plan error, after a new scan. It is
+remembered when an extraction with it succeeds, and already when the listing of an archive
+with encrypted headers succeeds with it (that proves it), so a Force stop during that
+extraction still finds it. A password removed from the vault is not tried, even when
+remembered. It never reaches the checkpoint, the logs, a message or the UI, and an app
+restart forgets it: the full order runs again.
+
+#### Password transport: stdin
+
+The password is written to 7-Zip's stdin (`Conversion::start_with_input` for the
+extraction, `worker::capture(…, input, …)` for the listing), followed by a line break, and
+stdin is then closed. The command line has no `-p` switch then; without a password it has
+an explicit empty `-p`, so 7-Zip never waits at a prompt. So the password is not in the
+process list, in the logged `args`, or in Windows' process-creation auditing. The
+alternative, `-p<password>`, was not needed.
+
+Evidence (7-Zip 26.06 x64, WinRAR 7 `Rar.exe`, generated fixtures): extraction with the
+password on stdin exits 0 and writes the files for zip (ZipCrypto and AES-256), 7z, 7z
+`-mhe=on`, rar and rar `-hp`; `7z l -slt` with the password on stdin lists 7z `-mhe` and
+rar `-hp` archives, and fails with exit code 2 and "Cannot open encrypted archive. Wrong
+password?" for a wrong one; a wrong password on stdin fails every format with exit code 2.
+Passwords with CJK letters (`女巫 pw-2`, 7z and rar; 7-Zip cannot create a zip with a
+non-ASCII password), spaces, a leading or trailing space and `%PATH%` work, with
+`-sccUTF-8`. The compressed tar pipe never needs a password: gzip, bzip2 and xz cannot be
+encrypted, and both sides keep the empty `-p`. The opt-in tests
+`real_7zip_never_waits_for_a_password_and_takes_one_on_stdin` and
+`real_7zip_tries_the_vault_passwords_in_order` repeat this.
+
+Remaining exposure: the password is in this app's memory while it runs (vault entries are
+read per archive, and the remembered one is kept; the memory is not wiped), in the pipe to
+7-Zip, and in plain text in the vault file, as legacy stored it.
+
+#### Secrecy
+
+- `archive::Secret` has a redacting `Debug` (`Secret(***)`, also inside `Vec`, `Option`,
+  `Extract` and panic messages) and no `Display` or `Serialize`; only the vault module reads
+  its text (`expose` is crate-private).
+- Logs record "attempt k of N" and the outcome only: `archive_attempt_failed` (`attempt`,
+  `attempts`, `class`, `stage` listing or extraction, `exit_code`), `attempt`/`attempts` on
+  `archive_extraction_started` and `archive_extraction_finished`, and `attempts`, `vault`
+  (the path), `vault_passwords` (the count) and `vault_error` on
+  `archive_extraction_failed`. The GUI logs `archive_vault_changed` with the action and the
+  count.
+- The UI shows each vault entry as `••••••` and `#n`, the same mask whatever the length
+  (legacy showed one dot per character, up to 12). The Add password dialog masks the text
+  unless the 👁 toggle shows it; the text is dropped when the dialog closes.
+- The opt-in tests grep every file the app wrote (logs, checkpoint, its lock, output,
+  workspace) for the fixture passwords, as text and as JSON-escaped text, after real
+  extractions; a positive control finds them in the vault file.
+
+#### Retry failed after Start
+
+**Retry failed** now extracts a failed archive again at any time *(decision)*, also after
+files were converted or published and after the batch finished:
+
+- Before any file was attempted (`Session::replannable`), round 1's behavior stays: the
+  failed archives become Pending, the file jobs are dropped and the whole queue is planned
+  again once the archives are done; Ready returns to Ready.
+- Later, the failed archives and files become Pending and the batch is Paused; Resume runs
+  them. Archive jobs come first in the queue, so a pending archive extracts before the
+  remaining files. When it is extracted, `planner::plan_archive` plans only its files and
+  `Planned::append` adds them, with their empty folders and skipped system files, at the end
+  of the session (`archive_files_appended`). They are converted or copied, then Finalizing
+  publishes them like any other staged file. A Finished batch therefore runs the
+  extraction, the new files and the finalization of that group; a Paused one continues
+  with everything that was pending.
+- Why numbering stays correct: every file of an archive lands below `<output>/<folder>/`,
+  and that first-level name was reserved at the scan (no source entry and no other
+  archive may have it, case-insensitively). Re-organize counts per directory below a
+  first-level folder and Rename per first-level folder, and natural order is decided within
+  that folder. So the group planned alone gets exactly the names a plan of the whole source
+  would give it, and no other job's output or number changes. The planner test
+  `an_archive_planned_alone_gets_the_outputs_of_a_whole_plan` checks this for all four
+  Re-organize × Rename combinations, and the engine test compares a retried batch with a
+  batch where the archive extracted at once.
+- The appended group still gets every check a whole plan gets: name collisions inside the
+  group, against the outputs and empty folders of the session's other jobs, and against
+  what exists in the output now (`paths::check_destination`), including files published
+  since the scan. A group that fails these checks (or whose videos lack ffprobe/ffmpeg)
+  fails the archive as Other ("Extracted, but its files could not be added to the queue, so
+  they were discarded: …"), removes its folder and changes no other job. An archive without
+  files to plan appends nothing.
+- The session grows only by appending, so the indexes of running and finished jobs stay
+  valid. The checkpoint is saved once the archive is Completed and its files are appended,
+  in one save, so a crash never leaves an extracted archive without its files. Pause, Force
+  stop, close and restore work on the grown session like on any other; a Force stop or crash
+  during the extraction requeues the archive, which then plans its files again.
+- A Finished batch with a failed archive keeps its workspace, since Retry failed can still
+  use it (`Session::retryable` counts every failed job). Round 1's notice "Edit setup and
+  scan again" and its disabled Retry button are gone.
+
+#### No automatic retry
+
+Adding a password changes only the vault file; nothing is extracted until **Retry failed**
+*(decision)*. After adding, the section says "Password #3 added. Use Retry failed to try it
+on 1 archive that needs a password." when the queue has such archives
+(`Session::need_password`).
+
+#### Vault UI
+
+- **🔑 Archive passwords · N** in the Archives card, a collapsible section shown while
+  Auto-extract is on, with the count in its title. Unlike the rest of the setup it stays
+  editable while a queue exists (like the shutdown setting), because adding a password and
+  then Retry failed is the main workflow. The UI holds only the count: it reads the file
+  when its path, size or modified time changes, and drops the passwords after counting.
+- Each entry is `••••••  #n` with a 🗑 button; removing asks first ("Remove password #2
+  from the vault?", **Keep** / **🗑 Remove**). **➕ Add password** opens a dialog with a
+  masked field, a 👁 show/hide toggle, **Add** (also Enter) and **Cancel** (also Escape).
+  Errors (an unreadable vault, a duplicate, a failed save) appear inline in the section or
+  the dialog.
+- A failed archive's details show the class and the attempts, e.g. "Password required · 3
+  attempts: without a password, then 2 vault passwords", above the message. An archive
+  extracted with a vault password says "Extracted with a vault password (attempt 4)". The
+  Retry failed tooltip says that failed archives are extracted first, without a password and
+  then with each vault password, and that their files join the queue in their own folder.
+- Screenshots with temporary data (scratch harness driving the real `ui::App` with
+  scripted input): the section, the Add dialog, the hint and the Retry tooltip, and a
+  Finished batch after the retry with the archive's files appended.
+
+#### Round 2 tests
+
+- `vault.rs`: the legacy format round-trips and saves like `json.dump`; atomic save leaves
+  no temporary file and keeps the old file when the rename cannot happen; creation from the
+  example or the skeleton and refusal of a broken template; invalid JSON, wrong shapes,
+  non-text entries, a non-UTF-8 file and a folder are reported without the contents; add
+  trims, skips duplicates and line breaks; remove refuses when the file changed.
+- `archive.rs`: the attempt order (none, vault order, duplicates and unusable entries left
+  out, a remembered password first only while in the vault, compressed tars once); only
+  Password required retries; the count-only messages; `Secret` redaction in nested
+  `Debug`, `Extract` and a panic; the password prompt does not hide a damaged archive.
+- `planner.rs`: an archive planned alone gets the outputs, empty folders and skipped files
+  of a whole plan in all Re-organize × Rename combinations, without moving earlier jobs;
+  collisions with another job's output and with a file in the output now; an empty group;
+  only an extracted archive can be planned.
+- Engine, with the fake 7-Zip that now knows passwords (encrypted entries or headers):
+  the legacy order and stop at the first success, the exact list/extract calls, no `-p`
+  beside a password, attempt records and nothing written that contains a password; all
+  wrong, an empty vault and an unreadable vault; a damaged archive and a damaged archive
+  opened with the right password end the attempts; the remembered password first after Edit
+  setup and restore, the full order in a new engine, not after it was removed from the
+  vault; Force stop during a password attempt (entries: full order again; headers: the
+  proven password first); adding a password retries nothing until Retry failed; retry after
+  the batch finished appends only that archive's files with the outputs of a whole plan,
+  keeps the earlier jobs, publishes, cleans up and checkpoints the grown queue; a retried
+  archive in a paused batch extracts before the remaining files, and Force stop plus
+  restore of the grown queue finishes it; an appended group never overwrites a file that
+  appeared in the output meanwhile.
+- Opt-in, real 7-Zip: `real_7zip_tries_the_vault_passwords_in_order` (zip ZipCrypto and
+  AES, 7z, 7z `-mhe`, rar, rar `-hp` with the password second in the vault → attempt 3; a
+  CJK password third → attempt 4; a password the vault lacks → Password required after 4
+  attempts; a truncated zip → Corrupt after 1; the extracted files published byte for byte;
+  the password grep); `real_7zip_retry_failed_after_the_batch_finished_extracts_with_a_new_password`
+  (a batch finishes with a header-encrypted 7z failed, the password is added through
+  `vault::add`, nothing happens until Retry failed, Resume extracts it into its reserved
+  folder with Rename numbering, the earlier outputs are unchanged byte for byte, the
+  password grep); the stdin test also lists with the password on stdin.
+
+#### Round 2 limitations
+
+- Listing per attempt runs on the engine thread like round 1's listing; with encrypted
+  headers every wrong password is one short listing. Commands wait meanwhile.
+- A wrong password for encrypted entries costs an extraction attempt. For 7z, 7-Zip notices
+  it only while decompressing ("Data Error in encrypted file"), so with a large archive and
+  many vault passwords this can take a while (not measured beyond the small fixtures).
+- Passwords are plain text in the vault file and are not wiped from memory.
+- Retry failed is only offered in Ready, Paused and Finished, as before; a running batch
+  is paused first.

@@ -3,7 +3,7 @@ use batch_mover::{
     model::*,
     power::PendingShutdown,
     runtime::Locations,
-    session,
+    session, vault,
 };
 use eframe::egui::{self, Color32, RichText, Vec2};
 use std::{
@@ -102,6 +102,72 @@ impl ShutdownBanner {
     }
 }
 
+/// How every vault entry is shown: the same mask whatever the password's length.
+const MASK: &str = "••••••";
+
+/// The vault file as the setup shows it: how many passwords it holds, or why it cannot be
+/// read. Read again when the path, the file's size or its modified time changes; the
+/// passwords themselves are dropped right after counting.
+struct VaultView {
+    path: String,
+    stamp: Option<(Option<SystemTime>, u64)>,
+    checked: bool,
+    exists: bool,
+    loaded: Result<usize, String>,
+}
+impl Default for VaultView {
+    fn default() -> Self {
+        Self {
+            path: String::new(),
+            stamp: None,
+            checked: false,
+            exists: false,
+            loaded: Ok(0),
+        }
+    }
+}
+impl VaultView {
+    fn refresh(&mut self, path: &str) {
+        let path = path.trim();
+        let stamp = std::fs::metadata(path)
+            .ok()
+            .map(|m| (m.modified().ok(), m.len()));
+        if self.checked && self.path == path && self.stamp == stamp {
+            return;
+        }
+        self.path = path.to_owned();
+        self.stamp = stamp;
+        self.checked = true;
+        self.exists = Path::new(path).is_file();
+        self.loaded = if path.is_empty() {
+            Err("Choose the password vault file under Advanced · conversion tools.".to_owned())
+        } else {
+            vault::load(Path::new(path))
+                .map(|passwords| passwords.len())
+                .map_err(|error| format!("{error:#}"))
+        };
+    }
+    /// Read the file again on the next frame, also when its time and size did not change.
+    fn invalidate(&mut self) {
+        self.checked = false;
+    }
+}
+
+/// The text typed into the Add password dialog, dropped when the dialog closes.
+#[derive(Default)]
+struct AddPassword {
+    text: String,
+    /// Shows the typed text instead of dots.
+    show: bool,
+    focused: bool,
+    error: Option<String>,
+}
+
+/// `1 password`, `3 passwords`.
+fn passwords(count: usize) -> String {
+    format!("{count} password{}", if count == 1 { "" } else { "s" })
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Filter {
     All,
@@ -121,6 +187,15 @@ pub struct App {
     ffprobe: String,
     ffmpeg: String,
     sevenzip: String,
+    /// The archive password vault file. Only its path and password count live in the UI.
+    vault: String,
+    vault_view: VaultView,
+    /// The open Add password dialog.
+    vault_add: Option<AddPassword>,
+    /// The vault entry (0-based) whose removal waits for confirmation, and the count shown.
+    vault_remove: Option<(usize, usize)>,
+    /// The last vault change or error, shown in the Archive passwords section.
+    vault_hint: Option<(String, bool)>,
     preset: String,
     /// Preset path and the `PresetName` read from it, cached so the file is parsed once per change.
     preset_name: (String, Option<String>),
@@ -168,6 +243,11 @@ impl App {
             ffprobe: locations.ffprobe.display().to_string(),
             ffmpeg: locations.ffmpeg.display().to_string(),
             sevenzip: locations.sevenzip.display().to_string(),
+            vault: locations.vault.display().to_string(),
+            vault_view: VaultView::default(),
+            vault_add: None,
+            vault_remove: None,
+            vault_hint: None,
             preset: locations.preset.display().to_string(),
             preset_name: (String::new(), None),
             convert: true,
@@ -209,6 +289,7 @@ impl App {
             ffprobe: self.ffprobe.clone().into(),
             ffmpeg: self.ffmpeg.clone().into(),
             sevenzip: self.sevenzip.clone().into(),
+            vault: self.vault.trim().into(),
             preset: self.preset.clone().into(),
             convert: self.convert,
             quality: self.quality,
@@ -323,6 +404,8 @@ impl App {
                         self.ffprobe = batch.config.ffprobe.display().to_string();
                         self.ffmpeg = batch.config.ffmpeg.display().to_string();
                         self.sevenzip = batch.config.sevenzip.display().to_string();
+                        self.vault = batch.config.vault.display().to_string();
+                        self.vault_hint = None;
                         self.convert = batch.config.convert;
                         self.auto_extract = batch.config.auto_extract;
                         self.quality = batch.config.quality;
@@ -526,8 +609,10 @@ impl App {
                                         .color(GREEN),
                                 );
                             });
-                            ui.add_space(4.0);
-                            full_card(ui, |ui| {
+                        });
+                        ui.add_space(4.0);
+                        full_card(ui, |ui| {
+                            ui.add_enabled_ui(enabled, |ui| {
                                 section(ui, "Archives", "zip, 7z, rar and tar archives in the source.");
                                 check(ui, &mut self.auto_extract, "Auto-extract archives")
                                     .on_hover_text(AUTO_EXTRACT_TIP);
@@ -540,7 +625,13 @@ impl App {
                                     },
                                 );
                             });
-                            ui.add_space(4.0);
+                            // Editable while a queue exists: add a password, then Retry failed.
+                            if self.auto_extract {
+                                self.vault_section(ui);
+                            }
+                        });
+                        ui.add_space(4.0);
+                        ui.add_enabled_ui(enabled, |ui| {
                             full_card(ui, |ui| {
                                 section(ui, "Conversion", "Image and video output settings.");
                                 check(ui, &mut self.convert, "Convert")
@@ -724,6 +815,19 @@ impl App {
                                         &mut self.sevenzip,
                                         PathPicker::Executable,
                                     );
+                                    path_field(
+                                        ui,
+                                        "Archive password vault (JSON)",
+                                        &mut self.vault,
+                                        PathPicker::Vault,
+                                    );
+                                    self.vault_view.refresh(&self.vault);
+                                    let (text, color) = match &self.vault_view.loaded {
+                                        Err(error) => (error.clone(), RED),
+                                        Ok(_) if !self.vault_view.exists => (VAULT_NEW_HINT.to_owned(), MUTED),
+                                        Ok(count) => (format!("{} · {VAULT_SHARE_HINT}", passwords(*count)), MUTED),
+                                    };
+                                    ui.label(RichText::new(text).size(12.0).color(color));
                                 },
                             );
                         });
@@ -786,6 +890,233 @@ impl App {
                     self.send(Command::SetShutdown(self.shutdown));
                 }
             });
+    }
+    /// The password vault under the Auto-extract checkbox. Unlike the rest of the setup it is
+    /// editable while a queue exists, because adding a password and then Retry failed is how
+    /// an encrypted archive gets extracted. The passwords never reach the UI: it shows a mask
+    /// and a position per entry, read from the file each time it changes.
+    fn vault_section(&mut self, ui: &mut egui::Ui) {
+        self.vault_view.refresh(&self.vault);
+        let title = match &self.vault_view.loaded {
+            Ok(count) => format!("🔑 Archive passwords · {count}"),
+            Err(_) => "🔑 Archive passwords · cannot be read".to_owned(),
+        };
+        egui::CollapsingHeader::new(title)
+            .id_salt("archive_passwords")
+            .show(ui, |ui| {
+                let shown = match &self.vault_view.loaded {
+                    Ok(count) => *count,
+                    Err(error) => {
+                        ui.label(RichText::new(error).size(12.0).color(RED));
+                        0
+                    }
+                };
+                if shown == 0 && self.vault_view.loaded.is_ok() {
+                    ui.label(
+                        RichText::new("No passwords yet. Encrypted archives fail as Password required.")
+                            .size(12.0)
+                            .color(MUTED),
+                    );
+                }
+                for index in 0..shown {
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(ui.available_width(), 26.0),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            ui.label(RichText::new(MASK).strong().color(TEXT));
+                            ui.label(RichText::new(format!("#{}", index + 1)).size(12.0).color(MUTED));
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                let remove = egui::Button::new(RichText::new("🗑").color(RED))
+                                    .min_size(Vec2::new(30.0, 24.0));
+                                if tip(ui.add(remove), &format!("Remove password #{} from the vault", index + 1))
+                                    .clicked()
+                                {
+                                    self.vault_remove = Some((index, shown));
+                                }
+                            });
+                        },
+                    );
+                }
+                ui.horizontal(|ui| {
+                    let add = ui.add_enabled(
+                        self.vault_view.loaded.is_ok() && !self.vault.trim().is_empty(),
+                        egui::Button::new("➕ Add password"),
+                    );
+                    if tip(add, ADD_PASSWORD_TIP).clicked() {
+                        self.vault_add = Some(AddPassword::default());
+                        self.vault_hint = None;
+                    }
+                });
+                if let Some((hint, error)) = &self.vault_hint {
+                    ui.label(RichText::new(hint).size(12.0).color(if *error { RED } else { GREEN }));
+                }
+                ui.label(
+                    RichText::new(format!(
+                        "Tried in this order after no password. Saved in plain text in {}; the file is set under Advanced.",
+                        filename(Path::new(self.vault.trim()))
+                    ))
+                    .size(12.0)
+                    .color(MUTED),
+                );
+            });
+    }
+    /// A GUI-side record of a vault change: what changed and the count, never a password.
+    fn log_vault(&self, action: &str, passwords: usize) {
+        let _ = self.engine.commands.send(Command::Log {
+            level: "INFO",
+            event: "archive_vault_changed",
+            data: serde_json::json!({"action":action,"passwords":passwords,"vault":self.vault.trim()}),
+        });
+    }
+    /// The Add password dialog and the confirmation before a password is removed.
+    fn vault_prompts(&mut self, ctx: &egui::Context) {
+        let path = PathBuf::from(self.vault.trim());
+        let file = filename(&path);
+        if let Some(add) = &mut self.vault_add {
+            let (mut submit, mut cancel) = (false, false);
+            let modal = egui::Modal::new(egui::Id::new("vault_add"))
+                .frame(card().inner_margin(20))
+                .show(ctx, |ui| {
+                    ui.set_width(460.0);
+                    ui.label(RichText::new("Add an archive password").size(16.0).strong());
+                    ui.label(
+                        RichText::new(format!(
+                            "Tried on encrypted archives after no password, in list order. Saved in plain text in {file}. Spaces at the start and end are removed."
+                        ))
+                        .size(13.0)
+                        .color(MUTED),
+                    );
+                    ui.add_space(6.0);
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(ui.available_width(), 34.0),
+                        egui::Layout::right_to_left(egui::Align::Center),
+                        |ui| {
+                            let toggle = egui::Button::new(RichText::new("👁").size(16.0))
+                                .selected(add.show)
+                                .min_size(Vec2::new(40.0, 34.0));
+                            if tip(
+                                ui.add(toggle),
+                                if add.show { "Hide the password" } else { "Show the password while typing" },
+                            )
+                            .clicked()
+                            {
+                                add.show = !add.show;
+                            }
+                            let width = ui.available_width();
+                            let field = ui.add_sized(
+                                [width, 34.0],
+                                egui::TextEdit::singleline(&mut add.text)
+                                    .password(!add.show)
+                                    .hint_text("Password")
+                                    .vertical_align(egui::Align::Center),
+                            );
+                            if !add.focused {
+                                field.request_focus();
+                                add.focused = true;
+                            }
+                            if field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                                submit = true;
+                            }
+                        },
+                    );
+                    if let Some(error) = &add.error {
+                        ui.label(RichText::new(error).size(12.0).color(RED));
+                    }
+                    ui.add_space(10.0);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let ready = !add.text.trim().is_empty();
+                        if ui.add_enabled(ready, primary("➕ Add")).clicked() {
+                            submit = true;
+                        }
+                        if ui.add(egui::Button::new("Cancel").min_size(Vec2::new(0.0, 42.0))).clicked() {
+                            cancel = true;
+                        }
+                    });
+                });
+            // Escape or a click outside the window cancels.
+            if !submit && modal.should_close() {
+                cancel = true;
+            }
+            if submit && !add.text.trim().is_empty() {
+                match vault::add(&path, &add.text) {
+                    Ok(vault::Added::Added(count)) => {
+                        let need = self.batch.as_ref().map_or(0, Session::need_password);
+                        let hint = if need > 0 {
+                            format!(
+                                "Password #{count} added. Use Retry failed to try it on {need} archive{} that need{} a password.",
+                                if need == 1 { "" } else { "s" },
+                                if need == 1 { "s" } else { "" }
+                            )
+                        } else {
+                            format!(
+                                "Password #{count} added. It is tried on encrypted archives from the next extraction on."
+                            )
+                        };
+                        self.vault_hint = Some((hint, false));
+                        cancel = true;
+                        self.log_vault("added", count);
+                    }
+                    Ok(vault::Added::Duplicate) => {
+                        add.error = Some("This password is already in the vault.".into());
+                    }
+                    Err(error) => add.error = Some(format!("{error:#}")),
+                }
+            }
+            if cancel {
+                self.vault_add = None; // Drops the typed text.
+                self.vault_view.invalidate();
+            }
+        }
+        if let Some((index, shown)) = self.vault_remove {
+            let mut choice = None;
+            let modal = egui::Modal::new(egui::Id::new("vault_remove"))
+                .frame(card().inner_margin(20))
+                .show(ctx, |ui| {
+                    ui.set_width(440.0);
+                    ui.label(
+                        RichText::new(format!("Remove password #{} from the vault?", index + 1))
+                            .size(16.0)
+                            .strong(),
+                    );
+                    ui.label(
+                        RichText::new(format!(
+                            "It is deleted from {file}. Archives that need it fail as Password required until it is added again."
+                        ))
+                        .size(13.0)
+                        .color(MUTED),
+                    );
+                    ui.add_space(10.0);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.add(primary("Keep")).clicked() {
+                            choice = Some(false);
+                        }
+                        let remove = egui::Button::new(RichText::new("🗑 Remove").strong().color(RED))
+                            .min_size(Vec2::new(0.0, 42.0));
+                        if ui.add(remove).clicked() {
+                            choice = Some(true);
+                        }
+                    });
+                });
+            if choice.is_none() && modal.should_close() {
+                choice = Some(false);
+            }
+            match choice {
+                Some(true) => {
+                    self.vault_remove = None;
+                    match vault::remove(&path, index, shown) {
+                        Ok(count) => {
+                            self.vault_hint =
+                                Some((format!("Password #{} removed.", index + 1), false));
+                            self.log_vault("removed", count);
+                        }
+                        Err(error) => self.vault_hint = Some((format!("{error:#}"), true)),
+                    }
+                    self.vault_view.invalidate();
+                }
+                Some(false) => self.vault_remove = None,
+                None => {}
+            }
+        }
     }
     /// Closing does not cancel a scheduled shutdown, so say so before the window goes.
     fn confirm_close(&self) -> bool {
@@ -853,7 +1184,7 @@ impl App {
                     ),
                     Some(BatchState::Ready) if failed_archives > 0 => (
                         "Review your queue",
-                        "Some archives could not be extracted. Retry failed extracts them again; Start converts the rest.",
+                        "Some archives could not be extracted. Add missing passwords under Archive passwords, then Retry failed extracts them again; Start converts the rest.",
                     ),
                     Some(BatchState::Finalizing) => (
                         "Finalizing output",
@@ -947,8 +1278,6 @@ impl App {
                         {
                             self.send(Command::CloseQueue);
                         }
-                        // Failed archives of a started batch cannot be extracted again, so the
-                        // button then stays disabled and says why.
                         let retry_shown = matches!(
                             state,
                             Some(BatchState::Finished | BatchState::Paused)
@@ -962,10 +1291,10 @@ impl App {
                                     !self.pending && retryable > 0,
                                     egui::Button::new("↻ Retry failed"),
                                 ),
-                                if retryable == 0 {
-                                    RETRY_ARCHIVES_LATE_TIP
-                                } else if replan {
+                                if replan {
                                     RETRY_ARCHIVES_TIP
+                                } else if failed_archives > 0 {
+                                    RETRY_LATE_TIP
                                 } else {
                                     RETRY_FAILED_TIP
                                 },
@@ -973,6 +1302,7 @@ impl App {
                             .clicked()
                         {
                             self.send(Command::RetryFailed);
+                            self.vault_hint = None; // "Use Retry failed…" is done.
                         }
                         // The setup column is locked while a queue exists, so offer the output
                         // folder here once there is something to look at.
@@ -1478,13 +1808,21 @@ impl App {
                 );
             }
             if job.kind == Kind::Archive && job.state == JobState::Completed {
-                ui.label(
-                    RichText::new(
-                        "Extracted into the temporary workspace. Its files are listed in the queue.",
+                let text = if job.attempts > 1 {
+                    format!(
+                        "Extracted with a vault password (attempt {}) into the temporary workspace. Its files are listed in the queue.",
+                        job.attempts
                     )
-                    .size(12.0)
-                    .color(MUTED),
-                );
+                } else {
+                    "Extracted into the temporary workspace. Its files are listed in the queue."
+                        .to_owned()
+                };
+                ui.label(RichText::new(text).size(12.0).color(MUTED));
+            }
+            if let (Kind::Archive, JobState::Failed(_), Some(line)) =
+                (job.kind, &job.state, attempts_line(job))
+            {
+                ui.label(RichText::new(line).size(12.0).strong().color(AMBER));
             }
             if job.state == JobState::Pending && job.step == Step::Metadata {
                 ui.label(
@@ -1527,6 +1865,7 @@ impl eframe::App for App {
         self.settings(ctx);
         self.workspace(ctx);
         self.force_stop_prompt(ctx);
+        self.vault_prompts(ctx);
     }
 }
 
@@ -1643,10 +1982,14 @@ const FORCE_STOP_TIP: &str =
 const EDIT_SETUP_TIP: &str =
     "Change folders or settings. Files converted so far in this queue are discarded.";
 const RETRY_FAILED_TIP: &str = "Queue the failed files again. Resume to convert them.";
-const RETRY_ARCHIVES_TIP: &str =
-    "Extract the failed archives again and plan the queue anew. Nothing has been converted yet.";
-const RETRY_ARCHIVES_LATE_TIP: &str = "Archives can only be extracted again before the batch starts. Edit setup and scan again to retry them.";
-const AUTO_EXTRACT_TIP: &str = "Before planning, extract each archive directly in the source folder (not in subfolders) into the temporary workspace. Its files go to a folder named after the archive, which counts as a parent album for Re-organize and Rename; the archive itself is not copied. Needs 7-Zip. Encrypted archives are listed as failed (Password required).";
+const RETRY_ARCHIVES_TIP: &str = "Extract the failed archives again, without a password and then with each vault password, and plan the queue anew. Nothing has been converted yet.";
+const RETRY_LATE_TIP: &str = "Queue the failed jobs again. Failed archives are extracted first, without a password and then with each vault password; their files join the queue in their own folder. Resume to run them.";
+const ADD_PASSWORD_TIP: &str =
+    "Add a password to the vault. Use Retry failed afterwards for archives that need it.";
+const VAULT_NEW_HINT: &str = "Not created yet. Adding a password creates it, from archive_passwords.example.json beside it when present.";
+const VAULT_SHARE_HINT: &str =
+    r"To share the Python app's vault, choose its config\archive_passwords.json.";
+const AUTO_EXTRACT_TIP: &str = "Before planning, extract each archive directly in the source folder (not in subfolders) into the temporary workspace. Its files go to a folder named after the archive, which counts as a parent album for Re-organize and Rename; the archive itself is not copied. Needs 7-Zip. Encrypted archives are tried without a password, then with each password under Archive passwords.";
 
 /// The same tooltip whether or not the widget is enabled.
 fn tip(response: egui::Response, text: &str) -> egui::Response {
@@ -1790,6 +2133,8 @@ enum PathPicker {
     Folder,
     Preset,
     Executable,
+    /// An existing password vault, such as the legacy app's.
+    Vault,
 }
 /// Open a folder in the platform file manager without waiting for it.
 fn open_folder(path: &Path) -> std::io::Result<()> {
@@ -1891,6 +2236,7 @@ fn path_field_named(
                         dialog.add_filter("HandBrake preset", &["json"]).pick_file()
                     }
                     PathPicker::Executable => dialog.add_filter("Executable", &["exe"]).pick_file(),
+                    PathPicker::Vault => dialog.add_filter("Password vault", &["json"]).pick_file(),
                 };
                 if let Some(path) = selected {
                     *value = path.display().to_string();
@@ -1926,6 +2272,20 @@ fn media(job: &Job) -> Option<Kind> {
         Kind::Archive => None,
         kind => Some(kind),
     }
+}
+/// A failed archive's class and how many extractions it tried, e.g. `Password required ·
+/// 4 attempts: without a password, then 3 vault passwords`.
+fn attempts_line(job: &Job) -> Option<String> {
+    let label = job.failure?.label();
+    Some(match job.attempts {
+        0 => label.to_owned(),
+        1 => format!("{label} · 1 attempt, without a password"),
+        n => format!(
+            "{label} · {n} attempts: without a password, then {} vault password{}",
+            n - 1,
+            if n == 2 { "" } else { "s" }
+        ),
+    })
 }
 /// The second line of a queue row: where the file goes, or the folder an archive fills.
 fn destination_line(job: &Job) -> String {
@@ -2003,6 +2363,7 @@ mod tests {
             archive: None,
             failure: None,
             volumes: Vec::new(),
+            attempts: 0,
         };
         assert_eq!(kind_badge(Kind::Copy).0, "COPY");
         let skipped = ["a/desktop.ini", "b/Thumbs.db", "c/Desktop.ini"].map(PathBuf::from);
@@ -2038,6 +2399,7 @@ mod tests {
             archive: None,
             failure: None,
             volumes: Vec::new(),
+            attempts: 0,
         };
         assert_eq!(kind_badge(Kind::Archive).0, "ARC");
         assert_eq!(job_label(&archive).0, "Extracting");
@@ -2050,7 +2412,30 @@ mod tests {
         assert_eq!(job_label(&archive), ("Password required", RED));
         archive.failure = Some(ArchiveFailure::Corrupt);
         assert_eq!(job_label(&archive).0, "Corrupt or unsupported");
+        archive.failure = Some(ArchiveFailure::PasswordRequired);
+        archive.attempts = 4;
+        assert_eq!(
+            attempts_line(&archive).unwrap(),
+            "Password required · 4 attempts: without a password, then 3 vault passwords"
+        );
+        archive.attempts = 2;
+        assert!(
+            attempts_line(&archive)
+                .unwrap()
+                .ends_with("then 1 vault password")
+        );
+        archive.attempts = 1;
+        assert!(
+            attempts_line(&archive)
+                .unwrap()
+                .ends_with("1 attempt, without a password")
+        );
+        assert_eq!(
+            (passwords(1), passwords(3)),
+            ("1 password".into(), "3 passwords".into())
+        );
         archive.failure = None;
+        assert_eq!(attempts_line(&archive), None);
         assert_eq!(job_label(&archive).0, "Failed");
         assert_eq!(batch_label(BatchState::Running, true).0, "Extracting");
         assert_eq!(batch_label(BatchState::Running, false).0, "Converting");

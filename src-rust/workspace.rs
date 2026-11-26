@@ -112,6 +112,7 @@ mod tests {
             ffprobe: "ffprobe".into(),
             ffmpeg: "ffmpeg".into(),
             sevenzip: "7z".into(),
+            vault: "unused-vault.json".into(),
             preset: "".into(),
             convert: true,
             quality: 85,

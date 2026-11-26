@@ -44,9 +44,10 @@ Important events include commands received/applied, checkpoint state and counts,
 converter PID/executable/input/staging/output, conversion result, publication,
 cleanup result and engine errors. Converter progress output is not dumped on every
 frame. Conversion errors include the existing bounded diagnostic tail. Passwords
-and credentials must never be added to diagnostic fields: the logged 7-Zip arguments never
-hold one (round 2 passes vault passwords on 7-Zip's stdin). Paths and filenames are local
-debugging data; review before sharing.
+and credentials must never be added to diagnostic fields: vault passwords go to 7-Zip's
+stdin, so the logged 7-Zip arguments never hold one, and archive records carry only
+attempt numbers and counts. Paths and filenames are local debugging data; review before
+sharing.
 
 Path confirmations emit `path_confirmation_requested` and
 `path_confirmation_answered` with a request UUID, the reviewed output and the
@@ -123,10 +124,25 @@ null when the listing or a check failed before extraction or the stall timeout s
 `archive_space_check_failed` (WARN) has `needed`, `available` and `workspace`. When every
 archive is done, `archives_planned` has `files`, `extracted`, `failed` and `folders`; a plan
 error at that point is an `engine_error` saying the extracted files were discarded. Retry
-failed that extracts again logs `archive_retry_replan` (`archives`). Force stop and closing
+failed that extracts again before any file was attempted logs `archive_retry_replan`
+(`archives`); later it logs `archive_retry_append` (`archives`), and each archive extracted
+then logs `archive_files_appended` (`files`, `folders`, `jobs` now in the queue, `state`)
+once its files joined the queue. Force stop and closing
 use the converter events: `converter_stop_requested`, `converter_reaped`, and
 `partial_removed_requeued` whose `partial` is the archive's folder. Extraction progress
 reaches the GUI only. Filter with `-Event 'archive*' -Json`.
+
+Password attempts: an archive is tried without a password, then with each vault password.
+Records give only "attempt k of N", never a password: `archive_extraction_started` and
+`archive_extraction_finished` have `attempt` and `attempts` (N, the no-password attempt
+included); each attempt that fails as Password required logs `archive_attempt_failed`
+(`attempt`, `attempts`, `class`, `stage` `listing` or `extraction`, `exit_code`).
+`archive_extraction_failed` adds `attempts` (made), `vault` (the vault file's path),
+`vault_passwords` (entries read) and `vault_error` (why the vault could not be read, which
+names the problem but never quotes the file). The GUI logs `archive_vault_changed`
+(`action` `added` or `removed`, `passwords` count, `vault`) when the Archive passwords
+section changes the file. To check a vault without opening it, compare `vault_passwords`
+with the count in the section title.
 
 With **Keep original modified time** on, `output_published` has
 `keep_modified_time: true`. `modified_time_failed` (WARN) means that output was still

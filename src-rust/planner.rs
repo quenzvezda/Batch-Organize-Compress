@@ -149,11 +149,13 @@ fn archive_job(s: &Session, found: &archive::Found) -> Result<Job> {
         archive: None,
         failure: missing.map(|_| ArchiveFailure::Corrupt),
         volumes: found.volumes.clone(),
+        attempts: 0,
     })
 }
 
 /// The file jobs, empty folders and skipped system files of a plan. `apply` puts them into
-/// the session beside its archive jobs, replacing an earlier plan.
+/// the session beside its archive jobs, replacing an earlier plan; `append` adds the group
+/// of one archive extracted after the batch started.
 #[derive(Debug)]
 pub struct Planned {
     pub jobs: Vec<Job>,
@@ -168,6 +170,13 @@ impl Planned {
         s.skipped = self.skipped;
         s.extracting = false;
     }
+    pub fn append(self, s: &mut Session) {
+        s.jobs.extend(self.jobs);
+        s.folders.extend(self.folders);
+        s.skipped.extend(self.skipped);
+        s.skipped
+            .sort_by(|a, b| natural(&a.to_string_lossy(), &b.to_string_lossy()));
+    }
 }
 
 /// Plan every file: the source tree plus the folder of each extracted archive, which acts
@@ -175,25 +184,58 @@ impl Planned {
 /// the source root (with their other volumes) are never planned themselves, extracted or
 /// not. Archives elsewhere, or with Auto-extract off, are ordinary files.
 pub fn plan_files(s: &Session) -> Result<Planned> {
+    // Each source: the folder to walk, its relative path in the plan, and its archive job.
+    let mut sources = vec![(s.config.input.clone(), PathBuf::new(), None)];
+    for job in s.archives().filter(|j| j.state == JobState::Completed) {
+        let name = job.output.strip_prefix(&s.config.output)?.to_path_buf();
+        sources.push((job.staging.clone(), name, Some(job.id)));
+    }
+    plan_sources(s, &sources, false)
+}
+
+/// Plan only the files of `archive`, extracted after the batch started (Retry failed), to
+/// be appended to the session. Every one of them lands below `<output>/<folder>`, a
+/// first-level name the scan reserved for this archive (no source entry or other archive
+/// has it), and Re-organize and Rename number per first-level folder. So they get the
+/// outputs a plan of the whole source would give them, and no other job's output or number
+/// changes. They are still checked against the outputs of the session's other jobs and its
+/// empty folders, and against everything in the output now, including files published since
+/// the scan. An archive without files to plan gives an empty group.
+pub fn plan_archive(s: &Session, archive: Uuid) -> Result<Planned> {
+    let job = s
+        .archives()
+        .find(|j| j.id == archive && j.state == JobState::Completed)
+        .context("The archive is not extracted")?;
+    let name = job.output.strip_prefix(&s.config.output)?.to_path_buf();
+    ensure!(
+        name.components().count() == 1,
+        "An archive's folder must be a first-level folder of the output"
+    );
+    plan_sources(s, &[(job.staging.clone(), name, Some(job.id))], true)
+}
+
+/// Plan the files of `sources`: each a folder to walk, its relative path in the plan, and its
+/// archive job. A whole plan (`append` false) replaces the session's files and must find some
+/// (or a failed archive, to show it); an appended group may be empty and must not collide
+/// with the files and empty folders the session already has.
+fn plan_sources(
+    s: &Session,
+    sources: &[(PathBuf, PathBuf, Option<Uuid>)],
+    append: bool,
+) -> Result<Planned> {
     let config = &s.config;
     let members: HashSet<&Path> = s
         .archives()
         .flat_map(|j| std::iter::once(&j.input).chain(&j.volumes))
         .map(PathBuf::as_path)
         .collect();
-    // Each source: the folder to walk, its relative path in the plan, and its archive job.
-    let mut sources = vec![(config.input.clone(), PathBuf::new(), None)];
-    for job in s.archives().filter(|j| j.state == JobState::Completed) {
-        let name = job.output.strip_prefix(&config.output)?.to_path_buf();
-        sources.push((job.staging.clone(), name, Some(job.id)));
-    }
     // Input file, relative path, kind and archive job of every planned file.
     let mut files = Vec::new();
     // Every input folder below the root, relative to it. Only copy-only batches use them.
     let mut directories = Vec::new();
     // System files a copy leaves out, relative to the input.
     let mut skipped = Vec::new();
-    for (root, prefix, archive) in &sources {
+    for (root, prefix, archive) in sources {
         if archive.is_some() {
             directories.push(prefix.clone());
         }
@@ -228,7 +270,7 @@ pub fn plan_files(s: &Session) -> Result<Planned> {
     // A batch whose only result is a failed archive still gets a queue, to show it.
     let failed_archive = s.archives().any(|j| matches!(j.state, JobState::Failed(_)));
     ensure!(
-        !files.is_empty() || failed_archive,
+        append || !files.is_empty() || failed_archive,
         match (config.convert, s.archives().next().is_some()) {
             (true, false) => "No supported images or videos found",
             (true, true) =>
@@ -337,7 +379,27 @@ pub fn plan_files(s: &Session) -> Result<Planned> {
         .map(|relative| config.output.join(relative))
         .collect();
     let folders: Vec<PathBuf> = folders.iter().map(|f| config.output.join(f)).collect();
-    check_plan(&config.output, &destinations, &folders)?;
+    // The outputs the other groups of this session already use, when one group is appended.
+    // A whole plan replaces them.
+    let existing: Vec<&Path> = s
+        .jobs
+        .iter()
+        .filter(|j| append && j.kind != Kind::Archive)
+        .map(|j| j.output.as_path())
+        .collect();
+    let existing_folders: Vec<&Path> = s
+        .folders
+        .iter()
+        .filter(|_| append)
+        .map(PathBuf::as_path)
+        .collect();
+    check_plan(
+        &config.output,
+        &destinations,
+        &folders,
+        &existing,
+        &existing_folders,
+    )?;
     let mut jobs = Vec::new();
     for ((input, _, kind, archive), destination) in files.into_iter().zip(destinations) {
         paths::check_destination(&config.output, &destination)?;
@@ -358,6 +420,7 @@ pub fn plan_files(s: &Session) -> Result<Planned> {
             archive,
             failure: None,
             volumes: Vec::new(),
+            attempts: 0,
         });
     }
     for folder in &folders {
@@ -395,18 +458,36 @@ fn empty_folders(directories: &[PathBuf], files: &[PathBuf], reorganize: bool) -
         .collect()
 }
 
-/// Reject a plan whose outputs collide with each other: two files with one name, or a
-/// file named like a folder that another output or an empty folder needs. Names compare
-/// case-insensitively, as Windows does.
-fn check_plan(output: &Path, destinations: &[PathBuf], folders: &[PathBuf]) -> Result<()> {
-    let mut files = HashSet::new();
+/// Reject a plan whose outputs collide with each other or with the `existing` outputs and
+/// empty folders of the session's other jobs: two files with one name, or a file named like
+/// a folder that another output or an empty folder needs. Names compare case-insensitively,
+/// as Windows does.
+fn check_plan(
+    output: &Path,
+    destinations: &[PathBuf],
+    folders: &[PathBuf],
+    existing: &[&Path],
+    existing_folders: &[&Path],
+) -> Result<()> {
+    let mut files: HashSet<String> = existing
+        .iter()
+        .map(|e| e.to_string_lossy().to_lowercase())
+        .collect();
     for destination in destinations {
         if !files.insert(destination.to_string_lossy().to_lowercase()) {
             bail!("Output name collision: {}.", destination.display());
         }
     }
-    let parents = destinations.iter().filter_map(|d| d.parent());
-    for folder in parents.chain(folders.iter().map(PathBuf::as_path)) {
+    let parents = destinations
+        .iter()
+        .map(PathBuf::as_path)
+        .chain(existing.iter().copied())
+        .filter_map(Path::parent);
+    let folders = folders
+        .iter()
+        .map(PathBuf::as_path)
+        .chain(existing_folders.iter().copied());
+    for folder in parents.chain(folders) {
         for path in folder.ancestors().take_while(|p| *p != output) {
             if files.contains(&path.to_string_lossy().to_lowercase()) {
                 bail!(
@@ -431,6 +512,7 @@ mod tests {
             ffprobe: "ffprobe".into(),
             ffmpeg: "ffmpeg".into(),
             sevenzip: "7z".into(),
+            vault: "unused-vault.json".into(),
             preset: "missing".into(),
             convert: true,
             quality: 85,
@@ -559,6 +641,7 @@ mod tests {
             ffprobe: "".into(),
             ffmpeg: "".into(),
             sevenzip: "7z".into(),
+            vault: "unused-vault.json".into(),
             preset: "".into(),
             quality: 0, // Not used when copying.
             ..config(root.path())
@@ -937,5 +1020,104 @@ mod tests {
     }
     fn filename(path: &Path) -> String {
         path.file_name().unwrap().to_string_lossy().into_owned()
+    }
+    #[test]
+    fn an_archive_planned_alone_gets_the_outputs_of_a_whole_plan() {
+        for (reorganize, rename) in [(false, false), (true, false), (false, true), (true, true)] {
+            let root = tempfile::tempdir().unwrap();
+            let c = Config {
+                convert: false,
+                auto_extract: true,
+                reorganize,
+                rename,
+                ..config(root.path())
+            };
+            tree(
+                &c,
+                &[
+                    "late.zip",
+                    "early.zip",
+                    "Album/a 10.txt",
+                    "Album/a 2.txt",
+                    "root.txt",
+                ],
+                &["Empty"],
+            );
+            let mut whole = plan(c.clone()).unwrap();
+            let contents: &[&[&str]] = &[
+                &["e 2.png", "e 10.png", "Deep/e.png"],
+                &[
+                    "b 10.png",
+                    "b 2.png",
+                    "Sub/c.png",
+                    "Sub/Deeper/d.png",
+                    "Thumbs.db",
+                ],
+            ];
+            extract(&mut whole, contents);
+            plan_files(&whole).unwrap().apply(&mut whole);
+            // The same batch with late.zip failed at first, then extracted after the start.
+            let mut late = whole.clone();
+            late.jobs.retain(|j| j.kind == Kind::Archive);
+            late.jobs[1].state = JobState::Failed("Password required".into());
+            plan_files(&late).unwrap().apply(&mut late);
+            let before: Vec<_> = late.jobs.iter().map(|j| (j.id, j.output.clone())).collect();
+            late.jobs[1].state = JobState::Completed;
+            let id = late.jobs[1].id;
+            plan_archive(&late, id).unwrap().append(&mut late);
+            let label = format!("reorganize={reorganize} rename={rename}");
+            let mut expected = outputs(&whole);
+            let mut actual = outputs(&late);
+            expected.sort();
+            actual.sort();
+            assert_eq!(actual, expected, "{label}");
+            assert_eq!(folders(&late), folders(&whole), "{label}");
+            assert_eq!(late.skipped, whole.skipped, "{label}");
+            // The jobs planned before keep their place and outputs.
+            for (job, (id, output)) in late.jobs.iter().zip(&before) {
+                assert_eq!((job.id, &job.output), (*id, output), "{label}");
+            }
+            assert!(
+                late.jobs[before.len()..]
+                    .iter()
+                    .all(|j| j.archive == Some(id))
+            );
+        }
+    }
+    #[test]
+    fn an_appended_archive_is_checked_against_the_session_and_the_output() {
+        let root = tempfile::tempdir().unwrap();
+        let c = Config {
+            convert: false,
+            auto_extract: true,
+            ..config(root.path())
+        };
+        tree(&c, &["late.zip", "root.txt"], &[]);
+        let mut s = plan(c.clone()).unwrap();
+        s.jobs[0].state = JobState::Failed("Password required".into());
+        plan_files(&s).unwrap().apply(&mut s);
+        fs::create_dir_all(&s.jobs[0].staging).unwrap();
+        fs::write(s.jobs[0].staging.join("photo.png"), b"x").unwrap();
+        s.jobs[0].state = JobState::Completed;
+        let id = s.jobs[0].id;
+        let mut grown = s.clone();
+        plan_archive(&s, id).unwrap().append(&mut grown);
+        assert_eq!(outputs(&grown), ["late", "root.txt", "late/photo.png"]);
+        // Another job of the session already has that output.
+        let mut taken = s.clone();
+        taken.jobs[1].output = taken.config.output.join("LATE/Photo.png");
+        let error = plan_archive(&taken, id).unwrap_err().to_string();
+        assert!(error.contains("collision"), "{error}");
+        // A file published into the folder since the scan.
+        fs::create_dir_all(s.config.output.join("late")).unwrap();
+        fs::write(s.config.output.join("late/photo.png"), b"meanwhile").unwrap();
+        let error = plan_archive(&s, id).unwrap_err().to_string();
+        assert!(error.contains("already exists"), "{error}");
+        // Only extracted archives can be planned, and an empty one gives an empty group.
+        fs::remove_file(s.config.output.join("late/photo.png")).unwrap();
+        fs::remove_file(s.jobs[0].staging.join("photo.png")).unwrap();
+        assert!(plan_archive(&s, id).unwrap().jobs.is_empty());
+        s.jobs[0].state = JobState::Pending;
+        assert!(plan_archive(&s, id).is_err());
     }
 }

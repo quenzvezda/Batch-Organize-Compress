@@ -225,27 +225,43 @@ all are done, the files of the source plus each extracted folder are planned, ea
 folder acting as a first-level parent named after the archive (`photos.zip` → `photos/`) for
 Re-organize and Rename. The queue then waits in Ready for Start as usual.
 
-A failed archive (encrypted, damaged, does not fit, contains links, 7-Zip missing) is a
-failed item with its reason and never blocks the other archives or files. Round 1 has no
-password vault: encrypted archives fail at once as Password required, because 7-Zip always
-gets an empty `-p` and never waits at a prompt. **Retry failed** extracts failed archives
-again and plans anew while no file has been converted or copied yet; after that it retries
-files only. An archive folder named like an entry of the source root or like another
-archive's folder refuses the scan instead of merging. Arguments, verified 7-Zip messages,
-the state model, safety checks, divergences from legacy and the round-2 plan are in
-[porting-milestones.md](porting-milestones.md#6-auto-extract-archives-and-password-vault--round-1-done).
+A failed archive (no password opens it, damaged, does not fit, contains links, 7-Zip
+missing) is a failed item with its reason and never blocks the other archives or files.
+
+**Password vault.** Each archive is tried without a password first (an explicit empty `-p`,
+so 7-Zip never waits at a prompt), then with each password of the vault in list order, as
+legacy did; only Password required moves on to the next one, and the first success ends
+the attempts. The password goes to 7-Zip's stdin, never on its command line, so it is not
+in the process list or the logs. When none works the archive fails as "Password required —
+none of N vault passwords worked". The vault is the legacy `{"passwords": [...]}` file,
+by default `config\archive_passwords.json` beside the app; **Archive password vault (JSON)**
+under **Advanced** can point at the Python app's file to share it during the migration.
+The **🔑 Archive passwords** section of the Archives card lists the entries masked, adds
+(masked input with a show toggle) and removes (with confirmation), also while a queue
+exists. Adding a password retries nothing by itself; a password that worked is tried first
+for the same archive while the app runs, and is never stored.
+
+**Retry failed** extracts failed archives again, also after Start and after the batch
+finished: before any file was attempted it plans the whole queue anew; later the archive's
+files alone are planned and appended to the queue in the folder reserved for it at the
+scan, so no other file's name or number changes, and they are converted or copied and
+published on Resume. An archive folder named like an entry of the source root or like
+another archive's folder refuses the scan instead of merging. Arguments, verified 7-Zip
+messages, the state model, the password transport, the retry rules, safety checks and
+divergences from legacy are in
+[porting-milestones.md](porting-milestones.md#6-auto-extract-archives-and-password-vault--done).
 
 ## Current scope and remaining migration
 
 Working slice: image/video conversion, Convert Off (copy-only), Auto-extract archives
-without passwords, preview, natural ordering, legacy parent/child Re-organize and
+with the password vault, preview, natural ordering, legacy parent/child Re-organize and
 per-parent Rename, queue status, graceful pause/resume, Force stop, retry failed jobs and
 restore checkpoint.
 
 Native HandBrake `p`/`r` control via Windows console/ConPTY remains a separate
 integration milestone; the GUI deliberately offers only finish-current-file pause.
-See `handbrake-native-pause-research.md`. The archive password vault (round 2 of
-milestone 6) and complete legacy-flow parity are not implemented yet.
+See `handbrake-native-pause-research.md`. Complete legacy-flow parity is not implemented
+yet.
 
 ## Checks
 
@@ -266,8 +282,10 @@ cargo test -- --ignored real_handbrake
 ```
 
 Archive tests with the real 7-Zip (and, when `C:\Program Files\WinRAR\Rar.exe` exists, RAR
-fixtures it creates) are opt-in too; the default suite uses a fake 7-Zip and Python's
-`zipfile`/`tarfile` for the comparison with the legacy modules:
+fixtures it creates) are opt-in too, including the vault passwords, Retry failed after the
+batch finished and a scan of every written file for the fixture passwords; the default
+suite uses a fake 7-Zip and Python's `zipfile`/`tarfile` for the comparison with the
+legacy modules. Tests use temporary vault files only:
 
 ```powershell
 cargo test --test pipeline -- --ignored real_7zip

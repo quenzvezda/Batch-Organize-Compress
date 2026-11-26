@@ -5,13 +5,14 @@ use crate::{
     model::*,
     paths, planner,
     power::{self, Abort, PendingShutdown, Power},
-    session, sound,
+    session, sound, vault,
     worker::Conversion,
     workspace,
 };
 use anyhow::{Context, Result, ensure};
 use serde_json::json;
 use std::{
+    collections::HashMap,
     fs,
     path::PathBuf,
     sync::mpsc::{self, Receiver, Sender},
@@ -147,6 +148,8 @@ impl Engine {
                 stall: None,
                 stall_timeout: archive::STALL_TIMEOUT,
                 shutdown: None,
+                extraction: None,
+                remembered: HashMap::new(),
             }
             .run()
         });
@@ -190,6 +193,29 @@ struct Actor {
     stall_timeout: Duration,
     /// Shutdown scheduled by this app and not yet cancelled or past its deadline.
     shutdown: Option<PendingShutdown>,
+    /// The password attempts of the archive being extracted.
+    extraction: Option<Extraction>,
+    /// The password that extracted an archive, by its path, size and modified time, so an
+    /// extraction of it again in this app session (after Force stop, Edit setup or a new
+    /// scan) tries it first. Only in memory: never checkpointed, logged or shown, and gone
+    /// after a restart.
+    remembered: HashMap<Remembered, archive::Secret>,
+}
+
+/// An archive file as `Actor::remembered` knows it: its path, size and modified time.
+type Remembered = (PathBuf, u64, u128);
+
+/// The password attempts of the archive being extracted (`archive::Attempts`). Lives only
+/// in memory, so passwords never reach the checkpoint.
+struct Extraction {
+    attempts: archive::Attempts,
+    /// Passwords read from the vault, before duplicates and unusable ones are left out.
+    vault: usize,
+    /// Why the vault could not be read; reported only when the archive needs a password.
+    vault_error: Option<String>,
+    /// The listing without a password failed because the headers are encrypted. A listing
+    /// with a password then proves that password right before anything is extracted.
+    headers_encrypted: bool,
 }
 
 /// Last part of a tool's captured output, for diagnostics.
@@ -570,13 +596,13 @@ impl Actor {
             )
         })
     }
-    /// Prepare and launch the extraction of a pending archive. `Ok(Err(_))` means the archive
-    /// failed (it changed, is encrypted, holds links, does not fit, or 7-Zip cannot start);
-    /// `Err` is an engine error.
+    /// Prepare the extraction of a pending archive and launch its first attempt. `Ok(Err(_))`
+    /// means the archive failed (it changed, is damaged, no password opens it, it holds links,
+    /// does not fit, or 7-Zip cannot start); `Err` is an engine error.
     fn start_archive(&mut self, index: usize) -> Result<std::result::Result<Conversion, Failure>> {
         use crate::model::ArchiveFailure as Class;
         let s = self.session.as_ref().context("Missing session")?;
-        let (job, tool) = (&s.jobs[index], &s.config.sevenzip);
+        let job = &s.jobs[index];
         if let Some(first) = archive::later_volume(&job.input) {
             return Ok(Err(Failure::new(
                 Class::Corrupt,
@@ -590,99 +616,202 @@ impl Actor {
             )));
         }
         let format = archive::format_of(&job.input).context("Unknown archive format")?;
-        // A partial folder from a Force stop or a crash.
-        archive::remove_folder(&job.staging)?;
-        let parent = job.staging.parent().context("Missing extraction folder")?;
-        fs::create_dir_all(parent)?;
-        let listing = match self.archiver.list(tool, &job.input, None) {
-            Err(error) if archive::tool_missing(&error) => {
+        // Read for every archive, so a password added since the scan is tried. An unreadable
+        // vault matters only if the archive turns out to need a password.
+        let (vault, vault_error) = if format.takes_password() {
+            match vault::load(&s.config.vault) {
+                Ok(passwords) => (passwords, None),
+                Err(error) => (Vec::new(), Some(format!("{error:#}"))),
+            }
+        } else {
+            (Vec::new(), None)
+        };
+        let key = (job.input.clone(), job.source_size, job.source_modified);
+        let attempts = archive::Attempts::new(format, &vault, self.remembered.get(&key));
+        self.extraction = Some(Extraction {
+            attempts,
+            vault: vault.len(),
+            vault_error,
+            headers_encrypted: false,
+        });
+        self.next_attempt(index)
+    }
+    /// Launch the next attempt of the archive being extracted: list it with the next password
+    /// (none first), then extract with it, from an empty folder. An attempt that fails as
+    /// Password required moves on to the next password, without extracting when the listing
+    /// already shows that; any other failure ends the attempts. Logged as "attempt k of N",
+    /// never with the password.
+    fn next_attempt(&mut self, index: usize) -> Result<std::result::Result<Conversion, Failure>> {
+        use crate::model::ArchiveFailure as Class;
+        loop {
+            let s = self.session.as_ref().context("Missing session")?;
+            let job = &s.jobs[index];
+            let (input, staging) = (job.input.clone(), job.staging.clone());
+            let (job_id, volumes, tool) = (job.id, job.volumes.len(), s.config.sevenzip.clone());
+            let format = archive::format_of(&input).context("Unknown archive format")?;
+            let extraction = self.extraction.as_mut().context("Missing extraction")?;
+            let Some(password) = extraction.attempts.next_password() else {
+                return Ok(Err(archive::passwords_failed(
+                    extraction.attempts.total() - 1,
+                    extraction.vault_error.as_deref(),
+                )));
+            };
+            let (attempt, total) = (extraction.attempts.made(), extraction.attempts.total());
+            // A partial folder from a Force stop, a crash or the previous attempt.
+            archive::remove_folder(&staging)?;
+            let parent = staging.parent().context("Missing extraction folder")?;
+            fs::create_dir_all(parent)?;
+            let listing = match self.archiver.list(&tool, &input, password.as_ref()) {
+                Err(error) if archive::tool_missing(&error) => {
+                    return Ok(Err(Failure::new(
+                        Class::ToolMissing,
+                        format!(
+                            "7-Zip was not found at {}. Set its path under Advanced · conversion tools.",
+                            tool.display()
+                        ),
+                    )));
+                }
+                Err(error) => {
+                    return Ok(Err(Failure::new(
+                        Class::Other,
+                        format!("7-Zip could not list the archive: {error:#}"),
+                    )));
+                }
+                Ok(output) => match archive::read_listing(&output) {
+                    Ok(listing) => listing,
+                    // Encrypted headers: only the right password lists the archive.
+                    Err(failure) if archive::retries(failure.class) => {
+                        if password.is_none()
+                            && let Some(extraction) = self.extraction.as_mut()
+                        {
+                            extraction.headers_encrypted = true;
+                        }
+                        self.attempt_failed(
+                            job_id,
+                            attempt,
+                            total,
+                            &failure,
+                            "listing",
+                            output.code,
+                        )?;
+                        continue;
+                    }
+                    Err(failure) => return Ok(Err(failure)),
+                },
+            };
+            if listing.encrypted && password.is_none() {
+                // Encrypted entries: extracting them without a password cannot work.
+                let failure = archive::classify(Some(2), "Wrong password");
+                self.attempt_failed(job_id, attempt, total, &failure, "listing", Some(0))?;
+                continue;
+            }
+            if !listing.links.is_empty() {
+                let shown: Vec<_> = listing.links.iter().take(5).cloned().collect();
                 return Ok(Err(Failure::new(
-                    Class::ToolMissing,
+                    Class::Corrupt,
                     format!(
-                        "7-Zip was not found at {}. Set its path under Advanced · conversion tools.",
-                        tool.display()
+                        "The archive contains links ({}{}). Links are not extracted, for safety.",
+                        shown.join(", "),
+                        if listing.links.len() > shown.len() {
+                            ", …"
+                        } else {
+                            ""
+                        }
                     ),
                 )));
             }
-            Err(error) => {
-                return Ok(Err(Failure::new(
-                    Class::Other,
-                    format!("7-Zip could not list the archive: {error:#}"),
-                )));
+            let available = fs2::available_space(parent).context("Cannot read the free space")?;
+            if let Err(failure) = archive::check_space(listing.bytes, available) {
+                self.record(
+                    "WARN",
+                    "archive_space_check_failed",
+                    Some(job_id),
+                    json!({"archive":input,"needed":listing.bytes,"available":available,
+                        "workspace":parent}),
+                )?;
+                return Ok(Err(failure));
             }
-            Ok(output) => match archive::read_listing(&output) {
-                Ok(listing) => listing,
-                Err(failure) => return Ok(Err(failure)),
-            },
-        };
-        if listing.encrypted {
-            return Ok(Err(archive::classify(Some(2), "Wrong password")));
-        }
-        if !listing.links.is_empty() {
-            let shown: Vec<_> = listing.links.iter().take(5).cloned().collect();
-            return Ok(Err(Failure::new(
-                Class::Corrupt,
-                format!(
-                    "The archive contains links ({}{}). Links are not extracted, for safety.",
-                    shown.join(", "),
-                    if listing.links.len() > shown.len() {
-                        ", …"
+            let extract = archive::Extract {
+                archive: &input,
+                target: &staging,
+                format,
+                password: password.as_ref(),
+            };
+            let process = match self.archiver.extract(&tool, &extract) {
+                Ok(process) => process,
+                Err(error) => {
+                    let class = if archive::tool_missing(&error) {
+                        Class::ToolMissing
                     } else {
-                        ""
-                    }
-                ),
-            )));
-        }
-        let available = fs2::available_space(parent).context("Cannot read the free space")?;
-        if let Err(failure) = archive::check_space(listing.bytes, available) {
+                        Class::Other
+                    };
+                    return Ok(Err(Failure::new(
+                        class,
+                        format!("7-Zip could not be started: {error:#}"),
+                    )));
+                }
+            };
+            let text = |args: Vec<std::ffi::OsString>| {
+                args.iter()
+                    .map(|a| a.to_string_lossy().into_owned())
+                    .collect::<Vec<_>>()
+            };
+            // The arguments never hold a password: a password goes to stdin.
             self.record(
-                "WARN",
-                "archive_space_check_failed",
-                Some(job.id),
-                json!({"archive":job.input,"needed":listing.bytes,"available":available,
-                    "workspace":parent}),
+                "INFO",
+                "archive_extraction_started",
+                Some(job_id),
+                json!({"archive":input,"target":staging,"format":format.name(),
+                    "converter_pid":process.id(),"executable":tool,"entries":listing.files,
+                    "unpacked_bytes":listing.bytes,"listed":format.lists_entries(),
+                    "free_bytes":available,"volumes":volumes+1,"attempt":attempt,"attempts":total,
+                    "args":text(extract.args()),"upstream_args":extract.upstream_args().map(text)}),
             )?;
-            return Ok(Err(failure));
-        }
-        let extract = archive::Extract {
-            archive: &job.input,
-            target: &job.staging,
-            format,
-            password: None,
-        };
-        let process = match self.archiver.extract(tool, &extract) {
-            Ok(process) => process,
-            Err(error) => {
-                let class = if archive::tool_missing(&error) {
-                    Class::ToolMissing
-                } else {
-                    Class::Other
-                };
-                return Ok(Err(Failure::new(
-                    class,
-                    format!("7-Zip could not be started: {error:#}"),
-                )));
+            // Headers only this password opens: it is the right one, even if the extraction is
+            // stopped before it ends.
+            if password.is_some()
+                && self
+                    .extraction
+                    .as_ref()
+                    .is_some_and(|e| e.headers_encrypted)
+            {
+                self.remember(index);
             }
-        };
-        let text = |args: Vec<std::ffi::OsString>| {
-            args.iter()
-                .map(|a| a.to_string_lossy().into_owned())
-                .collect::<Vec<_>>()
-        };
-        // The arguments never hold a password: a password goes to stdin.
+            return Ok(Ok(process));
+        }
+    }
+    /// One attempt failed as Password required; the next password is tried.
+    fn attempt_failed(
+        &self,
+        job: uuid::Uuid,
+        attempt: usize,
+        attempts: usize,
+        failure: &Failure,
+        stage: &str,
+        exit_code: Option<i32>,
+    ) -> Result<()> {
         self.record(
             "INFO",
-            "archive_extraction_started",
-            Some(job.id),
-            json!({"archive":job.input,"target":job.staging,"format":format.name(),
-                "converter_pid":process.id(),"executable":tool,"entries":listing.files,
-                "unpacked_bytes":listing.bytes,"listed":format.lists_entries(),
-                "free_bytes":available,"volumes":job.volumes.len()+1,
-                "args":text(extract.args()),"upstream_args":extract.upstream_args().map(text)}),
-        )?;
-        Ok(Ok(process))
+            "archive_attempt_failed",
+            Some(job),
+            json!({"attempt":attempt,"attempts":attempts,"class":failure.class,"stage":stage,
+                "exit_code":exit_code}),
+        )
     }
-    /// Mark an archive failed and remove what it extracted.
+    /// Keep the password of the current attempt for this archive, in memory only.
+    fn remember(&mut self, index: usize) {
+        let (Some(s), Some(extraction)) = (&self.session, &self.extraction) else {
+            return;
+        };
+        if let Some(password) = extraction.attempts.current() {
+            let job = &s.jobs[index];
+            self.remembered.insert(
+                (job.input.clone(), job.source_size, job.source_modified),
+                password.clone(),
+            );
+        }
+    }
+    /// Mark an archive failed and remove what it extracted. Ends its password attempts.
     fn fail_archive(
         &mut self,
         index: usize,
@@ -690,24 +819,34 @@ impl Actor {
         exit_code: Option<i32>,
         output: &str,
     ) -> Result<()> {
+        let extraction = self.extraction.take();
+        let attempts = extraction.as_ref().map_or(0, |e| e.attempts.made() as u32);
+        // The vault as this archive read it: how many passwords, or why it was unreadable.
+        let (vault_passwords, vault_error) =
+            extraction.map_or((None, None), |e| (Some(e.vault), e.vault_error));
+        self.started = None;
         let s = self.session.as_mut().context("Missing session")?;
         let job = &mut s.jobs[index];
         let removed = archive::remove_folder(&job.staging).is_ok();
         job.state = JobState::Failed(failure.message.clone());
         job.failure = Some(failure.class);
+        job.attempts = attempts;
         let data = json!({"archive":job.input,"class":failure.class,"error":failure.message,
-            "exit_code":exit_code,"stderr_tail":tail(output),"partial_removed":removed});
+            "exit_code":exit_code,"stderr_tail":tail(output),"partial_removed":removed,
+            "attempts":attempts,"vault":s.config.vault,"vault_passwords":vault_passwords,
+            "vault_error":vault_error});
         let job_id = job.id;
         self.record("ERROR", "archive_extraction_failed", Some(job_id), data)
     }
-    /// A finished 7-Zip run: check what it wrote, or classify why it failed.
+    /// A finished 7-Zip run: check what it wrote, or classify why it failed. Password
+    /// required moves on to the next vault password; the archive stays the current job.
     fn finish_archive(&mut self, index: usize, mut process: Conversion) -> Result<()> {
         let code = process.exit_code();
         let output = process.output();
-        let elapsed = self.started.take().map(|t| t.elapsed());
         let s = self.session.as_ref().context("Missing session")?;
         let known: Vec<PathBuf> = s.archives().map(|j| j.staging.clone()).collect();
         let staging = s.jobs[index].staging.clone();
+        let late = !s.extracting;
         let exit = code.as_ref().ok().copied().flatten();
         let result = match code {
             Ok(Some(0)) => archive::verify(&staging, &known),
@@ -719,19 +858,80 @@ impl Actor {
         };
         match result {
             Ok(extracted) => {
+                self.remember(index);
+                let (attempt, attempts) = self
+                    .extraction
+                    .take()
+                    .map_or((1, 1), |e| (e.attempts.made(), e.attempts.total()));
+                let elapsed = self.started.take().map(|t| t.elapsed());
                 let s = self.session.as_mut().context("Missing session")?;
                 let job = &mut s.jobs[index];
                 job.state = JobState::Completed;
                 job.failure = None;
+                job.attempts = attempt as u32;
                 let data = json!({"archive":job.input,"target":job.staging,
-                    "files":extracted.files,"bytes":extracted.bytes,
-                    "elapsed_ms":elapsed.map(|e|e.as_millis() as u64)});
+                    "files":extracted.files,"bytes":extracted.bytes,"attempt":attempt,
+                    "attempts":attempts,"elapsed_ms":elapsed.map(|e|e.as_millis() as u64)});
                 let job_id = job.id;
                 self.record("INFO", "archive_extraction_finished", Some(job_id), data)?;
+                if late {
+                    self.append_archive(index)?;
+                }
+            }
+            Err(failure) if archive::retries(failure.class) && self.extraction.is_some() => {
+                let extraction = self.extraction.as_ref().context("Missing extraction")?;
+                let (attempt, total) = (extraction.attempts.made(), extraction.attempts.total());
+                let job_id = self.session.as_ref().map(|s| s.jobs[index].id);
+                let job_id = job_id.context("Missing session")?;
+                self.attempt_failed(job_id, attempt, total, &failure, "extraction", exit)?;
+                self.stall = None;
+                match self.next_attempt(index)? {
+                    // Still the running archive, also while pausing: Pause waits for it.
+                    Ok(process) => {
+                        self.active = Some((index, process));
+                        return self.save();
+                    }
+                    Err(failure) => self.fail_archive(index, failure, exit, &output)?,
+                }
             }
             Err(failure) => self.fail_archive(index, failure, exit, &output)?,
         }
         self.finish_step()
+    }
+    /// An archive extracted again after the batch started (Retry failed): plan its files on
+    /// their own and append them to the queue (`planner::plan_archive`), so they are converted
+    /// or copied and published like the rest. When that fails, the archive fails instead and
+    /// its folder is removed; no other job changes.
+    fn append_archive(&mut self, index: usize) -> Result<()> {
+        let s = self.session.as_ref().context("Missing session")?;
+        let (id, config) = (s.jobs[index].id, s.config.clone());
+        let planned = planner::plan_archive(s, id).and_then(|planned| {
+            if planned.jobs.iter().any(|j| j.kind == Kind::Video) {
+                self.check_tools(&config)?;
+            }
+            Ok(planned)
+        });
+        match planned {
+            Ok(planned) => {
+                let s = self.session.as_mut().context("Missing session")?;
+                let (files, folders) = (planned.jobs.len(), planned.folders.len());
+                planned.append(s);
+                let data = json!({"archive":s.jobs[index].input,"files":files,"folders":folders,
+                    "jobs":s.jobs.len(),"state":s.state});
+                self.record("INFO", "archive_files_appended", Some(id), data)
+            }
+            Err(error) => self.fail_archive(
+                index,
+                Failure::new(
+                    crate::model::ArchiveFailure::Other,
+                    format!(
+                        "Extracted, but its files could not be added to the queue, so they were discarded: {error:#}"
+                    ),
+                ),
+                None,
+                "",
+            ),
+        }
     }
     /// Every archive is extracted or failed: plan the files from the source and the
     /// extracted folders, then wait in Ready for Start. A plan that fails discards the
@@ -1159,7 +1359,9 @@ impl Actor {
                 Step::Metadata => metadata::remux_path(&job.staging),
             };
             if job.kind == Kind::Archive {
-                // The partly extracted folder; the archive is extracted again from the start.
+                // The partly extracted folder; the archive is extracted again from the start,
+                // its password attempts too (a password that already worked goes first).
+                self.extraction = None;
                 archive::remove_folder(&partial)?;
             } else if partial.exists() {
                 fs::remove_file(&partial)?;
@@ -1296,15 +1498,16 @@ impl Actor {
             Command::SetShutdown(settings) => self.set_shutdown(settings)?,
             Command::CancelShutdown => self.cancel_shutdown()?,
             Command::RetryFailed => {
-                let mut notice = None;
                 let mut replanned = None;
+                let mut appended = None;
                 if let Some(s) = &mut self.session {
                     let failed_archives = s
                         .archives()
                         .filter(|j| matches!(j.state, JobState::Failed(_)))
                         .count();
-                    // Before any file was attempted, failed archives are extracted again
-                    // and the files planned anew. After that, only files are retried.
+                    // Before any file was attempted, failed archives are extracted again and
+                    // the files planned anew. After that, a failed archive is extracted again
+                    // and appends only its own files (`append_archive`); failed files rerun.
                     let replan = failed_archives > 0 && s.replannable();
                     ensure!(
                         self.active.is_none()
@@ -1332,15 +1535,16 @@ impl Actor {
                         replanned = Some(failed_archives);
                     } else {
                         for j in &mut s.jobs {
-                            if j.kind != Kind::Archive && matches!(j.state, JobState::Failed(_)) {
+                            if matches!(j.state, JobState::Failed(_)) {
                                 j.state = JobState::Pending;
+                                j.failure = None;
                                 s.completion_notified = false;
                             }
                         }
+                        // Archive jobs come first in the queue, so they extract before the
+                        // pending files, and their files join the end of it.
                         if failed_archives > 0 {
-                            notice = Some(format!(
-                                "{failed_archives} archive(s) can only be extracted again before the batch starts. Edit setup and scan again to retry them."
-                            ));
+                            appended = Some(failed_archives);
                         }
                         s.state = BatchState::Paused;
                     }
@@ -1354,8 +1558,13 @@ impl Actor {
                         json!({"archives":archives}),
                     )?;
                 }
-                if let Some(notice) = notice {
-                    let _ = self.send.send(Event::Notice(notice));
+                if let Some(archives) = appended {
+                    self.record(
+                        "INFO",
+                        "archive_retry_append",
+                        None,
+                        json!({"archives":archives}),
+                    )?;
                 }
             }
             Command::CloseQueue => {
@@ -1521,8 +1730,8 @@ impl Actor {
             s.state = BatchState::Finished;
             self.save()?;
             let finished = self.session.as_ref().context("Missing session")?;
-            // Kept only for jobs Retry failed can still run; a failed archive of a started
-            // batch cannot be extracted again, so it keeps nothing.
+            // Kept only while Retry failed can still run something: failed files and failed
+            // archives, which can be extracted again after the batch finished too.
             let retained = finished.retryable() > 0;
             if !retained {
                 cleanup_workspace(&self.log, finished)?;
@@ -1935,6 +2144,8 @@ mod tests {
             stall: None,
             stall_timeout: archive::STALL_TIMEOUT,
             shutdown: None,
+            extraction: None,
+            remembered: HashMap::new(),
         };
         (actor, events)
     }
@@ -1986,6 +2197,7 @@ mod tests {
             ffprobe: "does-not-exist".into(),
             ffmpeg: "does-not-exist".into(),
             sevenzip: "7z".into(),
+            vault: root.join("vault.json"),
             preset: "".into(),
             convert: true,
             quality: 85,
@@ -3307,7 +3519,9 @@ mod tests {
     }
     /// Stands in for 7-Zip. A listing answers from `listings` by archive file name, by
     /// default one plain 10-byte file. An extraction does what `unpack` says for the name,
-    /// by default writing `photo.png`.
+    /// by default writing `photo.png`. An archive in `secrets` is encrypted like 7-Zip sees
+    /// it: entries marked encrypted in the listing, or (headers) a listing that fails without
+    /// its password, and "Wrong password" from an extraction with another password.
     #[derive(Clone, Default)]
     struct FakeArchiver {
         calls: Arc<Mutex<Vec<String>>>,
@@ -3316,10 +3530,25 @@ mod tests {
         listings: Arc<Mutex<std::collections::HashMap<String, crate::worker::Captured>>>,
         unpack: Arc<Mutex<std::collections::HashMap<String, Unpack>>>,
         args: Arc<Mutex<Vec<Vec<String>>>>,
+        secrets: Arc<Mutex<std::collections::HashMap<String, (&'static str, bool)>>>,
     }
     impl FakeArchiver {
+        /// Each call, with the password it was given (tests only: never logged).
         fn calls(&self) -> Vec<String> {
             self.calls.lock().unwrap().clone()
+        }
+        fn encrypt(&self, archive: &str, password: &'static str, headers: bool) {
+            self.secrets
+                .lock()
+                .unwrap()
+                .insert(archive.into(), (password, headers));
+        }
+        fn call(&self, what: &str, name: &str, password: Option<&archive::Secret>) {
+            let call = match password {
+                Some(password) => format!("{what} {name} with {}", password.expose()),
+                None => format!("{what} {name}"),
+            };
+            self.calls.lock().unwrap().push(call);
         }
         fn set(&self, archive: &str, unpack: Unpack) {
             self.unpack.lock().unwrap().insert(archive.into(), unpack);
@@ -3351,14 +3580,33 @@ mod tests {
             archive: &std::path::Path,
             password: Option<&archive::Secret>,
         ) -> Result<crate::worker::Captured> {
-            assert!(password.is_none(), "round 1 never passes a password");
             let name = filename(archive);
-            self.calls.lock().unwrap().push(format!("list {name}"));
+            self.call("list", &name, password);
             if self.missing_tool {
                 return Err(anyhow::Error::from(std::io::Error::from(
                     std::io::ErrorKind::NotFound,
                 ))
                 .context("Cannot run 7z.exe"));
+            }
+            if let Some((right, headers)) = self.secrets.lock().unwrap().get(&name).copied() {
+                let opened = password.is_some_and(|p| p.expose() == right);
+                return Ok(if headers && !opened {
+                    crate::worker::Captured {
+                        code: Some(2),
+                        stdout: "Can't open as archive: 1".into(),
+                        stderr: format!(
+                            "ERROR: {name}\r\nCannot open encrypted archive. Wrong password?\r\n"
+                        ),
+                    }
+                } else {
+                    crate::worker::Captured {
+                        code: Some(0),
+                        stdout:
+                            "----------\nPath = photo.png\nFolder = -\nSize = 10\nEncrypted = +\n\n"
+                                .into(),
+                        stderr: String::new(),
+                    }
+                });
             }
             Ok(self.listings.lock().unwrap().get(&name).cloned().unwrap_or(
                 crate::worker::Captured {
@@ -3374,7 +3622,7 @@ mod tests {
             extract: &archive::Extract,
         ) -> Result<Conversion> {
             let name = filename(extract.archive);
-            self.calls.lock().unwrap().push(format!("extract {name}"));
+            self.call("extract", &name, extract.password);
             self.args.lock().unwrap().push(
                 extract
                     .args()
@@ -3383,6 +3631,16 @@ mod tests {
                     .collect(),
             );
             fs::create_dir_all(extract.target)?;
+            if let Some((right, _)) = self.secrets.lock().unwrap().get(&name).copied()
+                && extract.password.is_none_or(|p| p.expose() != right)
+            {
+                // Zip and rar leave partly written files behind a wrong password.
+                fs::write(extract.target.join("photo.png"), b"garbage")?;
+                return Ok(Conversion::exit_fixture(
+                    2,
+                    "Enter password (will not be echoed):\r\nERROR: Wrong password : photo.png\r\n",
+                ));
+            }
             let unpack = self.unpack.lock().unwrap().get(&name).cloned();
             Ok(
                 match unpack.unwrap_or(Unpack::Files(vec![("photo.png", b"x")])) {
@@ -3606,9 +3864,9 @@ mod tests {
         assert_eq!((s.state, s.failed()), (BatchState::Finished, 3));
         assert!(s.config.output.join("ok/photo.png").is_file());
         assert!(s.config.output.join("loose.txt").is_file());
-        // A started batch cannot extract them again, so nothing is kept for a retry.
-        assert_eq!(s.retryable(), 0);
-        assert!(!workspace::root(&s.config.output, s.id, s.version).exists());
+        // Retry failed can still extract them after the batch finished, so the workspace stays.
+        assert_eq!(s.retryable(), 3);
+        assert!(workspace::root(&s.config.output, s.id, s.version).exists());
     }
     #[test]
     fn retry_before_start_extracts_failed_archives_again_and_plans_anew() {
@@ -3646,30 +3904,6 @@ mod tests {
             ["extract a.zip", "extract b.zip", "extract a.zip"]
         );
         assert_eq!(records(root.path(), "archive_retry_replan").len(), 1);
-
-        // After Start, a failed archive is not extracted again; files are still retried.
-        fake.set(
-            "a.zip",
-            Unpack::Fail(2, "ERRORS:\r\nUnexpected end of archive"),
-        );
-        let other = tempfile::tempdir().unwrap();
-        let (mut a, events_after) = archive_actor(other.path(), &fake);
-        let config = archive_config(other.path(), &["a.zip", "loose.txt"]);
-        a.command(Command::Plan(config)).unwrap();
-        settle(&mut a);
-        a.command(Command::Resume).unwrap();
-        settle(&mut a);
-        assert_eq!(session(&a).state, BatchState::Finished);
-        a.command(Command::RetryFailed).unwrap();
-        assert!(matches!(
-            archive_job(&a, "a.zip").state,
-            JobState::Failed(_)
-        ));
-        assert!(
-            events_after
-                .try_iter()
-                .any(|e| matches!(&e, Event::Notice(m) if m.contains("before the batch starts")))
-        );
         drop(events);
     }
     #[test]
@@ -3982,5 +4216,572 @@ mod tests {
         settle(&mut b);
         assert_eq!(session(&b).state, BatchState::Ready);
         assert_eq!(planned_outputs(session(&b)), ["a/photo.png", "b.txt"]);
+    }
+    /// The vault of an `archive_config` batch: `vault.json` in the test's folder.
+    fn write_vault(root: &std::path::Path, passwords: &[&str]) {
+        let passwords: Vec<_> = passwords.iter().map(|p| archive::Secret::new(*p)).collect();
+        vault::save(&root.join("vault.json"), &passwords).unwrap();
+    }
+    /// Everything the engine wrote: the logs and the checkpoint.
+    fn written(a: &Actor, root: &std::path::Path) -> String {
+        let mut text = String::new();
+        for file in fs::read_dir(root.join("logs")).unwrap() {
+            text.push_str(&fs::read_to_string(file.unwrap().path()).unwrap());
+        }
+        text.push_str(&fs::read_to_string(&a.checkpoint).unwrap());
+        text
+    }
+    fn failure_message(job: &Job) -> String {
+        match &job.state {
+            JobState::Failed(message) => message.clone(),
+            other => panic!("{}: {other:?}", filename(&job.input)),
+        }
+    }
+    #[test]
+    fn encrypted_archives_try_no_password_then_each_vault_password_in_order() {
+        let root = tempfile::tempdir().unwrap();
+        let fake = FakeArchiver::default();
+        fake.encrypt("entries.zip", "pw-right", false);
+        fake.encrypt("headers.7z", "pw-right", true);
+        write_vault(root.path(), &["pw-wrong", "pw-right", "pw-unused"]);
+        let (mut a, _events) = archive_actor(root.path(), &fake);
+        let config = archive_config(root.path(), &["entries.zip", "headers.7z", "plain.zip"]);
+        a.command(Command::Plan(config)).unwrap();
+        settle(&mut a);
+        assert_eq!(session(&a).state, BatchState::Ready);
+        for name in ["entries.zip", "headers.7z"] {
+            let job = archive_job(&a, name);
+            assert_eq!(
+                (&job.state, job.attempts),
+                (&JobState::Completed, 3),
+                "{name}"
+            );
+        }
+        assert_eq!(archive_job(&a, "plain.zip").attempts, 1);
+        // Legacy order, stopping at the first that works. Encrypted entries show in the
+        // listing, so nothing is extracted without a password; with encrypted headers each
+        // wrong password already fails at the listing.
+        let calls: Vec<_> = fake
+            .calls()
+            .into_iter()
+            .filter(|c| !c.contains("plain.zip") && !c.starts_with("check"))
+            .collect();
+        assert_eq!(
+            calls,
+            [
+                "list entries.zip",
+                "list entries.zip with pw-wrong",
+                "extract entries.zip with pw-wrong",
+                "list entries.zip with pw-right",
+                "extract entries.zip with pw-right",
+                "list headers.7z",
+                "list headers.7z with pw-wrong",
+                "list headers.7z with pw-right",
+                "extract headers.7z with pw-right",
+            ]
+        );
+        // The password goes to stdin: never an argument, and no empty -p beside it.
+        let args = fake.args.lock().unwrap().clone();
+        assert!(args.iter().flatten().all(|a| !a.contains("pw-")));
+        assert_eq!(
+            args.iter().filter(|a| a.contains(&"-p".to_owned())).count(),
+            1
+        );
+        let failed: Vec<_> = records(root.path(), "archive_attempt_failed")
+            .iter()
+            .map(|r| {
+                let d = &r["data"];
+                (
+                    d["attempt"].clone(),
+                    d["attempts"].clone(),
+                    d["stage"].clone(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            failed,
+            [
+                (json!(1), json!(4), json!("listing")),
+                (json!(2), json!(4), json!("extraction")),
+                (json!(1), json!(4), json!("listing")),
+                (json!(2), json!(4), json!("listing")),
+            ]
+        );
+        let finished = records(root.path(), "archive_extraction_finished");
+        assert_eq!(
+            (
+                finished[0]["data"]["attempt"].clone(),
+                finished[0]["data"]["attempts"].clone()
+            ),
+            (json!(3), json!(4))
+        );
+        assert_eq!(
+            planned_outputs(session(&a)),
+            ["entries/photo.png", "headers/photo.png", "plain/photo.png"]
+        );
+        a.command(Command::Resume).unwrap();
+        settle(&mut a);
+        let s = session(&a);
+        assert_eq!((s.state, s.failed()), (BatchState::Finished, 0));
+        // The wrong password's partial file was removed before the next attempt.
+        assert_eq!(
+            fs::read(s.config.output.join("entries/photo.png")).unwrap(),
+            b"x"
+        );
+        let text = written(&a, root.path());
+        for password in ["pw-wrong", "pw-right", "pw-unused"] {
+            assert!(!text.contains(password), "{password} was written");
+        }
+    }
+    #[test]
+    fn when_no_password_works_the_archive_fails_with_the_count_only() {
+        let root = tempfile::tempdir().unwrap();
+        let fake = FakeArchiver::default();
+        fake.encrypt("secret.zip", "pw-right", false);
+        fake.encrypt("headers.rar", "pw-right", true);
+        // A duplicate and an empty entry are not tried.
+        write_vault(root.path(), &["pw-one", "pw-two", "pw-one", ""]);
+        let (mut a, _events) = archive_actor(root.path(), &fake);
+        let config = archive_config(root.path(), &["secret.zip", "headers.rar", "plain.zip"]);
+        a.command(Command::Plan(config)).unwrap();
+        settle(&mut a);
+        for name in ["secret.zip", "headers.rar"] {
+            let job = archive_job(&a, name);
+            assert_eq!(
+                job.failure,
+                Some(ArchiveFailure::PasswordRequired),
+                "{name}"
+            );
+            assert_eq!(job.attempts, 3, "{name}");
+            let message = failure_message(job);
+            assert!(
+                message.contains("none of 2 vault passwords worked"),
+                "{message}"
+            );
+            assert!(!message.contains("pw-"), "{message}");
+            assert!(!job.staging.exists(), "{name}");
+        }
+        // The other archives and files go on.
+        assert_eq!(archive_job(&a, "plain.zip").state, JobState::Completed);
+        assert_eq!(session(&a).state, BatchState::Ready);
+        let failed = records(root.path(), "archive_extraction_failed");
+        assert_eq!(failed[0]["data"]["attempts"], 3);
+        assert_eq!(failed[0]["data"]["vault_passwords"], 4);
+        assert!(!written(&a, root.path()).contains("pw-"));
+        // An empty vault, and one that cannot be read: one attempt, and the reason.
+        for (vault_text, expected) in [
+            ("{\"passwords\": []}", "password vault is empty"),
+            ("{\"passwords\": [\"pw-right\" ", "could not be read"),
+        ] {
+            let other = tempfile::tempdir().unwrap();
+            fs::create_dir_all(other.path()).unwrap();
+            fs::write(other.path().join("vault.json"), vault_text).unwrap();
+            let (mut b, _events) = archive_actor(other.path(), &fake);
+            let config = archive_config(other.path(), &["secret.zip", "plain.zip"]);
+            b.command(Command::Plan(config)).unwrap();
+            settle(&mut b);
+            let job = archive_job(&b, "secret.zip");
+            let message = failure_message(job);
+            assert!(message.contains(expected), "{message}");
+            assert!(!message.contains("pw-right"), "{message}");
+            assert_eq!(job.attempts, 1);
+            // An unreadable vault does not keep other archives from extracting.
+            assert_eq!(archive_job(&b, "plain.zip").state, JobState::Completed);
+            assert!(!written(&b, other.path()).contains("pw-right"));
+        }
+    }
+    #[test]
+    fn a_damaged_archive_ends_the_attempts() {
+        let root = tempfile::tempdir().unwrap();
+        let fake = FakeArchiver::default();
+        fake.set(
+            "broken.zip",
+            Unpack::Fail(2, "\r\nERRORS:\r\nUnexpected end of archive\r\n"),
+        );
+        // The second vault password opens it, then the data is damaged: Corrupt, although
+        // 7-Zip printed its password prompt, and the third password is never tried.
+        fake.encrypt("late.7z", "pw-two", false);
+        fake.set(
+            "late.7z",
+            Unpack::Fail(
+                2,
+                "Enter password (will not be echoed):\r\nERROR: Data Error : photo.png\r\n",
+            ),
+        );
+        write_vault(root.path(), &["pw-one", "pw-two", "pw-three"]);
+        let (mut a, _events) = archive_actor(root.path(), &fake);
+        let config = archive_config(root.path(), &["broken.zip", "late.7z", "loose.txt"]);
+        a.command(Command::Plan(config)).unwrap();
+        settle(&mut a);
+        let broken = archive_job(&a, "broken.zip");
+        assert_eq!(
+            (broken.failure, broken.attempts),
+            (Some(ArchiveFailure::Corrupt), 1)
+        );
+        let late = archive_job(&a, "late.7z");
+        assert_eq!(
+            (late.failure, late.attempts),
+            (Some(ArchiveFailure::Corrupt), 3)
+        );
+        let calls = fake.calls();
+        assert_eq!(
+            calls.iter().filter(|c| c.contains("broken.zip")).count(),
+            2, // One listing and one extraction, without a password.
+        );
+        assert!(!calls.iter().any(|c| c.contains("pw-three")), "{calls:?}");
+        assert_eq!(session(&a).state, BatchState::Ready);
+    }
+    #[test]
+    fn a_password_that_worked_goes_first_but_only_in_this_app_session() {
+        let root = tempfile::tempdir().unwrap();
+        let fake = FakeArchiver::default();
+        fake.encrypt("secret.zip", "pw-two", false);
+        write_vault(root.path(), &["pw-one", "pw-two"]);
+        let (mut a, _events) = archive_actor(root.path(), &fake);
+        let config = archive_config(root.path(), &["secret.zip", "loose.txt"]);
+        a.command(Command::Plan(config)).unwrap();
+        settle(&mut a);
+        assert_eq!(archive_job(&a, "secret.zip").attempts, 3);
+        // Edit setup discards the extraction; a restored queue extracts it again, and the
+        // password that worked goes first.
+        a.command(Command::CloseQueue).unwrap();
+        let restored = session::load(&a.checkpoint).unwrap();
+        fake.calls.lock().unwrap().clear();
+        a.command(Command::Start(restored.clone())).unwrap();
+        a.command(Command::Resume).unwrap();
+        settle(&mut a);
+        assert_eq!(
+            fake.calls(),
+            [
+                "list secret.zip with pw-two",
+                "extract secret.zip with pw-two"
+            ]
+        );
+        assert_eq!(archive_job(&a, "secret.zip").attempts, 1);
+        assert!(!written(&a, root.path()).contains("pw-two"));
+        // A new engine, as after an app restart, knows nothing and tries the whole order.
+        let other = tempfile::tempdir().unwrap();
+        let (mut b, _events) = archive_actor(other.path(), &fake);
+        fake.calls.lock().unwrap().clear();
+        b.command(Command::Start(restored)).unwrap();
+        b.command(Command::Resume).unwrap();
+        settle(&mut b);
+        assert_eq!(fake.calls().len(), 5);
+        assert_eq!(fake.calls()[0], "list secret.zip");
+        assert_eq!(archive_job(&b, "secret.zip").attempts, 3);
+        // A password removed from the vault is not tried, even though it worked.
+        write_vault(root.path(), &["pw-one"]);
+        a.command(Command::CloseQueue).unwrap();
+        let restored = session::load(&a.checkpoint).unwrap();
+        fake.calls.lock().unwrap().clear();
+        a.command(Command::Start(restored)).unwrap();
+        a.command(Command::Resume).unwrap();
+        settle(&mut a);
+        assert!(!fake.calls().iter().any(|c| c.contains("pw-two")));
+        assert_eq!(
+            archive_job(&a, "secret.zip").failure,
+            Some(ArchiveFailure::PasswordRequired)
+        );
+    }
+    #[test]
+    fn force_stop_during_a_password_attempt_requeues_the_archive() {
+        // Encrypted headers: the listing proves the password before 7-Zip extracts, so it is
+        // tried first after the stop.
+        let root = tempfile::tempdir().unwrap();
+        let fake = FakeArchiver::default();
+        fake.encrypt("headers.7z", "pw-two", true);
+        fake.encrypt("entries.zip", "pw-two", false);
+        fake.set("headers.7z", Unpack::Hang);
+        fake.set("entries.zip", Unpack::Hang);
+        write_vault(root.path(), &["pw-one", "pw-two"]);
+        let (mut a, _events) = archive_actor(root.path(), &fake);
+        let config = archive_config(root.path(), &["entries.zip", "headers.7z"]);
+        a.command(Command::Plan(config)).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        // entries.zip: the listing, pw-one fails, then pw-two runs until stopped.
+        while fake.calls().last().map(String::as_str) != Some("extract entries.zip with pw-two") {
+            a.tick().unwrap();
+            assert!(std::time::Instant::now() < deadline, "{:?}", fake.calls());
+            thread::sleep(Duration::from_millis(10));
+        }
+        let staging = archive_job(&a, "entries.zip").staging.clone();
+        assert!(staging.join("partial.bin").is_file());
+        a.command(Command::StopAndRequeue).unwrap();
+        assert!(a.active.is_none() && a.extraction.is_none());
+        assert!(!staging.exists());
+        let s = session(&a);
+        assert_eq!(s.state, BatchState::Paused);
+        assert_eq!(archive_job(&a, "entries.zip").state, JobState::Pending);
+        let restored = session::load(&a.checkpoint).unwrap();
+        assert_eq!(restored.jobs[0].state, JobState::Pending);
+        assert!(!written(&a, root.path()).contains("pw-"));
+        // Entries only prove the password when the extraction ends, so the whole order
+        // runs again; headers.7z is stopped while its proven password extracts.
+        fake.set("entries.zip", Unpack::Files(vec![("photo.png", b"x")]));
+        fake.calls.lock().unwrap().clear();
+        a.command(Command::Resume).unwrap();
+        while fake.calls().last().map(String::as_str) != Some("extract headers.7z with pw-two") {
+            a.tick().unwrap();
+            assert!(std::time::Instant::now() < deadline, "{:?}", fake.calls());
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(fake.calls()[0], "list entries.zip");
+        assert_eq!(archive_job(&a, "entries.zip").attempts, 3);
+        a.command(Command::StopAndRequeue).unwrap();
+        fake.set("headers.7z", Unpack::Files(vec![("photo.png", b"x")]));
+        fake.calls.lock().unwrap().clear();
+        a.command(Command::Resume).unwrap();
+        settle(&mut a);
+        assert_eq!(
+            fake.calls(),
+            [
+                "list headers.7z with pw-two",
+                "extract headers.7z with pw-two"
+            ]
+        );
+        assert_eq!(session(&a).state, BatchState::Ready);
+        assert_eq!(records(root.path(), "partial_removed_requeued").len(), 2);
+    }
+    #[test]
+    fn adding_a_password_retries_nothing_until_retry_failed() {
+        let root = tempfile::tempdir().unwrap();
+        let fake = FakeArchiver::default();
+        fake.encrypt("secret.zip", "pw", false);
+        let (mut a, _events) = archive_actor(root.path(), &fake);
+        a.command(Command::Plan(archive_config(
+            root.path(),
+            &["secret.zip", "loose.txt"],
+        )))
+        .unwrap();
+        settle(&mut a);
+        assert_eq!(session(&a).need_password(), 1);
+        let calls = fake.calls().len();
+        assert_eq!(
+            vault::add(&root.path().join("vault.json"), "pw").unwrap(),
+            vault::Added::Added(1)
+        );
+        for _ in 0..5 {
+            a.tick().unwrap();
+        }
+        assert_eq!(fake.calls().len(), calls);
+        assert_eq!(session(&a).state, BatchState::Ready);
+        assert!(matches!(
+            archive_job(&a, "secret.zip").state,
+            JobState::Failed(_)
+        ));
+        a.command(Command::RetryFailed).unwrap();
+        settle(&mut a);
+        assert_eq!(session(&a).state, BatchState::Ready);
+        assert_eq!(archive_job(&a, "secret.zip").attempts, 2);
+        assert_eq!(
+            planned_outputs(session(&a)),
+            ["loose.txt", "secret/photo.png"]
+        );
+    }
+    /// A batch whose `Secret.zip` needs a password the vault does not have yet, beside an
+    /// archive, a source album and a root file, with Re-organize and Rename on.
+    fn finished_without_password(
+        root: &std::path::Path,
+        fake: &FakeArchiver,
+        encrypted: bool,
+    ) -> Actor {
+        if encrypted {
+            fake.encrypt("Secret.zip", "pw", false);
+        }
+        fake.set(
+            "Secret.zip",
+            Unpack::Files(vec![
+                ("b 10.png", b"10"),
+                ("b 2.png", b"2"),
+                ("Sub/c.png", b"c"),
+            ]),
+        );
+        fake.set(
+            "open.zip",
+            Unpack::Files(vec![("x 2.png", b"x2"), ("x 1.png", b"x1")]),
+        );
+        let (mut a, _events) = archive_actor(root, fake);
+        let config = Config {
+            reorganize: true,
+            rename: true,
+            ..archive_config(
+                root,
+                &[
+                    "Secret.zip",
+                    "open.zip",
+                    "Album/a 10.txt",
+                    "Album/a 2.txt",
+                    "root.txt",
+                ],
+            )
+        };
+        a.command(Command::Plan(config)).unwrap();
+        settle(&mut a);
+        a.command(Command::Resume).unwrap();
+        settle(&mut a);
+        a
+    }
+    #[test]
+    fn retry_after_the_batch_finished_appends_only_that_archives_files() {
+        // The outputs a whole plan gives these files when nothing is encrypted.
+        let reference = tempfile::tempdir().unwrap();
+        let plain = FakeArchiver::default();
+        let full = finished_without_password(reference.path(), &plain, false);
+        let expected = planned_outputs(session(&full));
+        let root = tempfile::tempdir().unwrap();
+        let fake = FakeArchiver::default();
+        let mut a = finished_without_password(root.path(), &fake, true);
+        let s = session(&a);
+        assert_eq!((s.state, s.failed()), (BatchState::Finished, 1));
+        let before: Vec<_> = s
+            .jobs
+            .iter()
+            .filter(|j| j.kind != Kind::Archive)
+            .map(|j| (j.id, j.output.clone()))
+            .collect();
+        assert_eq!(before.len(), 5);
+        assert!(workspace::root(&s.config.output, s.id, s.version).exists()); // Kept for it.
+        vault::add(&root.path().join("vault.json"), "pw").unwrap();
+        a.command(Command::RetryFailed).unwrap();
+        let s = session(&a);
+        assert_eq!(s.state, BatchState::Paused);
+        assert_eq!(archive_job(&a, "Secret.zip").state, JobState::Pending);
+        assert_eq!(s.jobs.len(), 7); // Nothing is planned before it is extracted.
+        a.command(Command::Resume).unwrap();
+        settle(&mut a);
+        let s = session(&a);
+        assert_eq!((s.state, s.failed()), (BatchState::Finished, 0));
+        // The earlier jobs keep their outputs; the archive's files come after them, in its
+        // folder, with the names and numbers a whole plan gives them.
+        for (id, output) in &before {
+            let job = s.jobs.iter().find(|j| j.id == *id).unwrap();
+            assert_eq!((&job.output, &job.state), (output, &JobState::Completed));
+        }
+        let secret = archive_job(&a, "Secret.zip").id;
+        assert!(s.jobs[7..].iter().all(|j| j.archive == Some(secret)));
+        assert_eq!(s.jobs.len(), 10);
+        assert_eq!(planned_outputs(s), expected);
+        let output = s.config.output.clone();
+        assert_eq!(fs::read(output.join("Secret/Secret 1.png")).unwrap(), b"2");
+        assert_eq!(fs::read(output.join("Secret/Secret 3.png")).unwrap(), b"c");
+        assert_eq!(
+            fs::read(output.join("Album/Album 1.txt")).unwrap(),
+            b"Album/a 2.txt"
+        );
+        assert!(!workspace::root(&output, s.id, s.version).exists());
+        let appended = records(root.path(), "archive_files_appended");
+        assert_eq!(
+            (appended.len(), appended[0]["data"]["files"].clone()),
+            (1, json!(3))
+        );
+        assert_eq!(
+            records(root.path(), "archive_retry_append")[0]["data"]["archives"],
+            1
+        );
+        // The grown queue is what the checkpoint holds.
+        let restored = session::load(&a.checkpoint).unwrap();
+        assert_eq!(restored.jobs.len(), 10);
+        assert_eq!(
+            restored
+                .jobs
+                .iter()
+                .filter(|j| j.archive == Some(secret))
+                .count(),
+            3
+        );
+        assert!(!written(&a, root.path()).contains("\"pw\""));
+    }
+    #[test]
+    fn a_retried_archive_extracts_before_the_remaining_files_of_a_paused_batch() {
+        let root = tempfile::tempdir().unwrap();
+        let fake = FakeArchiver::default();
+        fake.encrypt("secret.zip", "pw", false);
+        fake.set(
+            "secret.zip",
+            Unpack::Files(vec![("p1.png", b"1"), ("p2.png", b"2")]),
+        );
+        let (mut a, _events) = archive_actor(root.path(), &fake);
+        a.command(Command::Plan(archive_config(
+            root.path(),
+            &["secret.zip", "a.txt", "b.txt", "c.txt"],
+        )))
+        .unwrap();
+        settle(&mut a);
+        a.command(Command::Resume).unwrap();
+        a.tick().unwrap(); // a.txt starts.
+        a.command(Command::Pause).unwrap();
+        settle(&mut a);
+        assert_eq!(session(&a).state, BatchState::Paused);
+        assert!(!session(&a).replannable());
+        vault::add(&root.path().join("vault.json"), "pw").unwrap();
+        a.command(Command::RetryFailed).unwrap();
+        a.command(Command::Resume).unwrap();
+        a.tick().unwrap();
+        // Archive jobs come first, so it extracts before b.txt and c.txt.
+        assert_eq!(a.active.as_ref().map(|(i, _)| *i), Some(0));
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while archive_job(&a, "secret.zip").state != JobState::Completed {
+            a.tick().unwrap();
+            assert!(std::time::Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(10));
+        }
+        let s = session(&a);
+        assert_eq!(s.jobs.len(), 6);
+        // Force stop and a restore of the grown queue: it finishes from the checkpoint.
+        a.command(Command::StopAndRequeue).unwrap();
+        let restored = session::load(&a.checkpoint).unwrap();
+        assert_eq!(restored.jobs.len(), 6);
+        let other = tempfile::tempdir().unwrap();
+        let (mut b, _events) = archive_actor(other.path(), &fake);
+        b.command(Command::Start(restored)).unwrap();
+        b.command(Command::Resume).unwrap();
+        settle(&mut b);
+        let s = session(&b);
+        assert_eq!(
+            (s.state, s.failed(), s.completed()),
+            (BatchState::Finished, 0, 6)
+        );
+        for name in ["a.txt", "b.txt", "c.txt", "secret/p1.png", "secret/p2.png"] {
+            assert!(s.config.output.join(name).is_file(), "{name}");
+        }
+    }
+    #[test]
+    fn an_appended_group_never_overwrites_what_the_output_holds_now() {
+        let root = tempfile::tempdir().unwrap();
+        let fake = FakeArchiver::default();
+        fake.encrypt("secret.zip", "pw", false);
+        let (mut a, _events) = archive_actor(root.path(), &fake);
+        a.command(Command::Plan(archive_config(
+            root.path(),
+            &["secret.zip", "loose.txt"],
+        )))
+        .unwrap();
+        settle(&mut a);
+        a.command(Command::Resume).unwrap();
+        settle(&mut a);
+        // Something arrived in the archive's reserved folder after the scan.
+        let output = session(&a).config.output.clone();
+        fs::create_dir_all(output.join("secret")).unwrap();
+        fs::write(output.join("secret/photo.png"), b"arrived meanwhile").unwrap();
+        vault::add(&root.path().join("vault.json"), "pw").unwrap();
+        a.command(Command::RetryFailed).unwrap();
+        a.command(Command::Resume).unwrap();
+        settle(&mut a);
+        let s = session(&a);
+        assert_eq!((s.state, s.jobs.len()), (BatchState::Finished, 2));
+        let job = archive_job(&a, "secret.zip");
+        assert_eq!(job.failure, Some(ArchiveFailure::Other));
+        let message = failure_message(job);
+        assert!(
+            message.contains("could not be added to the queue"),
+            "{message}"
+        );
+        assert!(message.contains("already exists"), "{message}");
+        assert!(!job.staging.exists());
+        assert_eq!(
+            fs::read(output.join("secret/photo.png")).unwrap(),
+            b"arrived meanwhile"
+        );
+        assert_eq!(fs::read(output.join("loose.txt")).unwrap(), b"loose.txt");
     }
 }

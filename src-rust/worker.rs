@@ -813,6 +813,7 @@ mod tests {
             archive: None,
             failure: None,
             volumes: Vec::new(),
+            attempts: 0,
         }
     }
     /// Tool paths that cannot run: a copy must not need any of them.
