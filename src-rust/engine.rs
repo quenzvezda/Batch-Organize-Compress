@@ -528,7 +528,39 @@ impl Actor {
         self.session = Some(planned);
         self.save()?;
         self.record_archives()?;
+        self.check_vault()?;
         self.record_skipped()
+    }
+    /// A scan that found archives able to take a password reads the vault once, so a file
+    /// that exists but cannot be read is reported now, without blocking the scan, instead of
+    /// only when an archive turns out to need a password. A missing vault is an empty one.
+    /// The notice and the log name the problem, never the file's contents.
+    fn check_vault(&self) -> Result<()> {
+        let Some(s) = self.session.as_ref().filter(|s| s.extracting) else {
+            return Ok(());
+        };
+        let archives = s
+            .archives()
+            .filter(|j| j.state == JobState::Pending)
+            .filter(|j| archive::format_of(&j.input).is_some_and(|f| f.takes_password()))
+            .count();
+        if archives == 0 {
+            return Ok(());
+        }
+        let Err(error) = vault::load(&s.config.vault) else {
+            return Ok(());
+        };
+        let reason = format!("{error:#}");
+        self.record(
+            "WARN",
+            "archive_vault_unreadable",
+            None,
+            json!({"vault":s.config.vault,"error":reason,"archives":archives}),
+        )?;
+        let _ = self.send.send(Event::Notice(format!(
+            "Archive password vault can't be read: {reason}. Archives that need a password will fail until it is fixed."
+        )));
+        Ok(())
     }
     /// Log each archive of a new Auto-extract scan, its consumed volumes, and an archive
     /// that failed at the scan already (a missing first volume).
@@ -4388,6 +4420,77 @@ mod tests {
             // An unreadable vault does not keep other archives from extracting.
             assert_eq!(archive_job(&b, "plain.zip").state, JobState::Completed);
             assert!(!written(&b, other.path()).contains("pw-right"));
+        }
+    }
+    #[test]
+    fn an_unreadable_vault_is_reported_at_the_scan_without_its_contents() {
+        let fake = FakeArchiver::default();
+        let notices = |events: &Receiver<Event>| -> Vec<String> {
+            events
+                .try_iter()
+                .filter_map(|e| match e {
+                    Event::Notice(message) => Some(message),
+                    _ => None,
+                })
+                .collect()
+        };
+        // Broken JSON: the scan goes on, with a notice and a WARN record naming the problem.
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir_all(root.path()).unwrap();
+        fs::write(
+            root.path().join("vault.json"),
+            "{\"passwords\": [\"pw-secret\" ",
+        )
+        .unwrap();
+        let (mut a, events) = archive_actor(root.path(), &fake);
+        a.command(Command::Plan(archive_config(
+            root.path(),
+            &["a.zip", "b.txt"],
+        )))
+        .unwrap();
+        let found = notices(&events);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(
+            found[0].starts_with("Archive password vault can't be read: "),
+            "{found:?}"
+        );
+        assert!(found[0].contains("not valid JSON"), "{found:?}");
+        assert!(
+            found[0].ends_with("Archives that need a password will fail until it is fixed."),
+            "{found:?}"
+        );
+        assert!(!found[0].contains("pw-secret"));
+        let logged = records(root.path(), "archive_vault_unreadable");
+        assert_eq!(logged.len(), 1);
+        assert_eq!(logged[0]["level"], "WARN");
+        assert_eq!(logged[0]["data"]["archives"], 1);
+        assert!(
+            logged[0]["data"]["error"]
+                .as_str()
+                .unwrap()
+                .contains("not valid JSON")
+        );
+        assert!(session(&a).extracting);
+        settle(&mut a);
+        assert_eq!(archive_job(&a, "a.zip").state, JobState::Completed);
+        assert!(!written(&a, root.path()).contains("pw-secret"));
+        // A missing vault is an empty one, a valid vault is fine, and a batch without an
+        // archive that takes a password does not read it.
+        for (vault_text, files) in [
+            (None, &["a.zip"][..]),
+            (Some("{\"passwords\": [\"pw-one\"]}"), &["a.zip"][..]),
+            (Some("not json"), &["a.tar.gz", "b.txt"][..]),
+            (Some("not json"), &["b.txt"][..]),
+        ] {
+            let other = tempfile::tempdir().unwrap();
+            if let Some(text) = vault_text {
+                fs::write(other.path().join("vault.json"), text).unwrap();
+            }
+            let (mut b, events) = archive_actor(other.path(), &fake);
+            b.command(Command::Plan(archive_config(other.path(), files)))
+                .unwrap();
+            assert!(notices(&events).is_empty(), "{files:?}");
+            assert!(records(other.path(), "archive_vault_unreadable").is_empty());
         }
     }
     #[test]

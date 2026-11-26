@@ -113,6 +113,42 @@ kanji. The two files (about 33 MB) are read once and kept in memory. A missing f
 skipped and recorded in the `fonts_loaded` log event; those characters then show as boxes.
 No font is bundled.
 
+## Conversion queue
+
+The queue opens on an overview with one row per first-level parent of the plan: each
+first-level source folder, each archive, and **Root files** for the files directly in the
+source folder (only when there are any). An archive's extraction and the files extracted
+from it are one row, named after the archive's folder with an ARC badge: it shows
+**Extracting 42%** while 7-Zip runs, then its files' progress, or its failure (e.g.
+**Password required**). Rows follow the natural order of their names, as the plan does,
+with Root files last, and keep their place while the batch runs; an archive extracted
+again after Start (Retry failed) keeps its row and gains its files. Each row has its badge
+(DIR, ARC, ROOT), the name, where its files go, a small progress bar, `done/total`
+(converted or published files), a status chip (Pending, Extracting N%, Extracted,
+Converting, Copying, Paused, Converted/Copied while finalization still has to publish
+them, Done, Needs attention, or the archive's failure) and the failed count. The row that
+holds the running file is highlighted.
+
+Clicking a row opens that group: a breadcrumb `‹ All folders / <name>` (Esc and the mouse
+back button go back too), the group's status, a summary such as `118/240 · 2 failed`, and
+an output preview, `→ Album A 1..100.jpg` with Rename (with the extensions when they
+differ, and how many files in subfolders keep their names), otherwise the destination
+folder. Below it are the group's file rows and File details as before; an archive group
+lists the archive itself first, so its error and attempts stay one click away.
+
+The Images, Videos and Failed tabs keep their global counts. In the overview they choose
+the groups shown and what each row counts (Failed lists only groups with failures, with
+their failed count); in a group they filter its files. **Show current**, beside "Now
+converting …", opens the running file's group, selects the file and scrolls to it, and
+switches to All files when the current tab hides it.
+
+The groups are built once per engine snapshot (`groups::Overview`, linear in the number of
+jobs), not per frame; progress events only move the active row. Both lists draw only the
+visible rows (`ScrollArea::show_rows`), so queues with thousands of files scroll smoothly.
+The open group is remembered by name across snapshots and closes when it disappears (Edit
+setup, a new scan). Per-group actions (retry the failed files of one folder, open its
+output folder) are planned for later.
+
 ## Batch controls
 
 The action bar shows only the buttons that apply to the current state. Each has a
@@ -239,7 +275,9 @@ under **Advanced** can point at the Python app's file to share it during the mig
 The **🔑 Archive passwords** section of the Archives card lists the entries masked, adds
 (masked input with a show toggle) and removes (with confirmation), also while a queue
 exists. Adding a password retries nothing by itself; a password that worked is tried first
-for the same archive while the app runs, and is never stored.
+for the same archive while the app runs, and is never stored. A vault file that exists but
+cannot be read (not JSON, wrong shape) is reported by a notice at the scan, which goes on;
+archives that need a password then fail until it is fixed.
 
 **Retry failed** extracts failed archives again, also after Start and after the batch
 finished: before any file was attempted it plans the whole queue anew; later the archive's
@@ -255,7 +293,7 @@ divergences from legacy are in
 
 Working slice: image/video conversion, Convert Off (copy-only), Auto-extract archives
 with the password vault, preview, natural ordering, legacy parent/child Re-organize and
-per-parent Rename, queue status, graceful pause/resume, Force stop, retry failed jobs and
+per-parent Rename, queue status grouped by first-level parent, graceful pause/resume, Force stop, retry failed jobs and
 restore checkpoint.
 
 Native HandBrake `p`/`r` control via Windows console/ConPTY remains a separate

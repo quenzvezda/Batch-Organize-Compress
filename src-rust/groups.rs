@@ -1,0 +1,739 @@
+//! The queue's overview: one group per first-level parent of the plan. Each first-level
+//! source folder is a group, each archive is one (its extraction and the files extracted
+//! from it, which land in the first-level folder reserved for it at the scan), and the files
+//! directly in the source root form "Root files". Built once per snapshot, so the queue
+//! panel draws thousands of files without walking the session per row and frame.
+use crate::model::*;
+use std::{cmp::Ordering, path::Path};
+
+/// The queue tabs. In the overview they decide which groups appear and what they count; in a
+/// group they filter its files.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Filter {
+    All,
+    Images,
+    Videos,
+    Failed,
+}
+impl Filter {
+    pub const ALL: [Filter; 4] = [Filter::All, Filter::Images, Filter::Videos, Filter::Failed];
+    fn index(self) -> usize {
+        self as usize
+    }
+    pub fn matches(self, job: &Job) -> bool {
+        match self {
+            Filter::All => true,
+            Filter::Images => media(job) == Some(Kind::Image),
+            Filter::Videos => media(job) == Some(Kind::Video),
+            Filter::Failed => matches!(job.state, JobState::Failed(_)),
+        }
+    }
+}
+
+/// The media type a job counts under in the Images and Videos tabs. A copy counts by its
+/// extension; copied non-media files and archives appear under All files only.
+pub fn media(job: &Job) -> Option<Kind> {
+    match job.kind {
+        Kind::Copy => media_kind(&job.input),
+        Kind::Archive => None,
+        kind => Some(kind),
+    }
+}
+
+/// Which group a job belongs to. Archives and source folders share one namespace: an
+/// archive's folder name is reserved at the scan, so no source entry has it.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum Key {
+    /// Files directly in the source root.
+    Root,
+    /// A first-level folder of the output, named after a source folder or an archive.
+    Folder(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GroupKind {
+    Folder,
+    Archive,
+    Root,
+}
+
+/// What a group's files count under one filter. The archive job itself is not a file: it
+/// adds only to `failed` when it failed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Counts {
+    pub total: usize,
+    pub completed: usize,
+    /// Converted or copied, waiting for the finalization to publish it.
+    pub staged: usize,
+    pub failed: usize,
+    pub pending: usize,
+    /// The running file, when it is in this group and filter.
+    pub running: Option<usize>,
+}
+impl Counts {
+    /// Completed, staged or failed: what the group's progress bar and `done/total` count.
+    pub fn done(&self) -> usize {
+        self.completed + self.staged
+    }
+    fn add(&mut self, index: usize, job: &Job) {
+        let failed = matches!(job.state, JobState::Failed(_));
+        self.failed += usize::from(failed);
+        if job.kind == Kind::Archive {
+            return;
+        }
+        match &job.state {
+            JobState::Failed(_) => {}
+            JobState::Pending => self.pending += 1,
+            JobState::Running => self.running = Some(index),
+            JobState::Staged => self.staged += 1,
+            JobState::Completed => self.completed += 1,
+        }
+        self.total += 1;
+    }
+}
+
+/// The status chip of a group row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Status {
+    Pending,
+    /// The group's archive is being extracted.
+    Extracting,
+    /// The archive is extracted, and its files are planned once every archive is done.
+    Extracted,
+    /// The archive failed, with its class (e.g. Password required).
+    ArchiveFailed(ArchiveFailure),
+    /// One of its files runs now: a conversion, or the recording-date remux.
+    Converting,
+    Copying,
+    /// Partly done while the batch is paused.
+    Paused,
+    /// Nothing left to convert or copy; the finalization still has to publish some files.
+    Converted {
+        copied: bool,
+    },
+    Done,
+    /// Nothing left to run and some files failed.
+    NeedsAttention,
+}
+
+#[derive(Debug, Clone)]
+pub struct Group {
+    pub key: Key,
+    pub name: String,
+    pub kind: GroupKind,
+    /// The archive job of an archive group.
+    pub archive: Option<usize>,
+    /// Indexes into `Session::jobs` in queue order: the archive job first, then its files.
+    pub jobs: Vec<usize>,
+    /// Counts per filter, indexed like `Filter::ALL`.
+    counts: [Counts; 4],
+    /// Where the group's files go: `→ Album A 1..100.jpg` with Rename, else the folder.
+    pub preview: String,
+}
+impl Group {
+    pub fn counts(&self, filter: Filter) -> &Counts {
+        &self.counts[filter.index()]
+    }
+    /// Shown in the overview under `filter`: every group under All files, otherwise only the
+    /// groups with a matching file (or a failure, under Failed).
+    pub fn visible(&self, filter: Filter) -> bool {
+        let counts = self.counts(filter);
+        filter == Filter::All || counts.total > 0 || counts.failed > 0
+    }
+    /// The status chip under `filter`, given the session it was built from.
+    pub fn status(&self, s: &Session, filter: Filter) -> Status {
+        if let Some(archive) = self.archive.map(|i| &s.jobs[i])
+            && filter.matches(archive)
+        {
+            match &archive.state {
+                JobState::Pending => return Status::Pending,
+                JobState::Running => return Status::Extracting,
+                JobState::Failed(_) => {
+                    return Status::ArchiveFailed(archive.failure.unwrap_or(ArchiveFailure::Other));
+                }
+                JobState::Staged | JobState::Completed if s.extracting => {
+                    return Status::Extracted;
+                }
+                JobState::Staged | JobState::Completed => {}
+            }
+        }
+        let counts = self.counts(filter);
+        if let Some(running) = counts.running {
+            return if s.jobs[running].kind == Kind::Copy {
+                Status::Copying
+            } else {
+                Status::Converting
+            };
+        }
+        if counts.pending > 0 {
+            let started = counts.done() + counts.failed > 0;
+            return if started && s.state == BatchState::Paused {
+                Status::Paused
+            } else {
+                Status::Pending
+            };
+        }
+        if counts.staged > 0 {
+            return Status::Converted {
+                copied: !s.config.convert,
+            };
+        }
+        if counts.failed > 0 {
+            Status::NeedsAttention
+        } else {
+            Status::Done
+        }
+    }
+    /// The jobs of this group that `filter` shows, in queue order.
+    pub fn filtered<'a>(
+        &'a self,
+        s: &'a Session,
+        filter: Filter,
+    ) -> impl Iterator<Item = usize> + 'a {
+        self.jobs
+            .iter()
+            .copied()
+            .filter(move |&i| filter.matches(&s.jobs[i]))
+    }
+}
+
+/// The groups of a session in natural order of their names, "Root files" last, and which
+/// group each job belongs to. Built once per snapshot.
+#[derive(Debug, Clone, Default)]
+pub struct Overview {
+    pub groups: Vec<Group>,
+    /// The group of each job, indexed like `Session::jobs`.
+    pub of_job: Vec<usize>,
+    /// The job running now and its group.
+    pub running: Option<(usize, usize)>,
+    /// Tab counts over the whole session, indexed like `Filter::ALL`.
+    totals: [usize; 4],
+}
+impl Overview {
+    pub fn new(s: &Session) -> Self {
+        // Files from an archive take its key, looked up by ID so the build stays linear.
+        let archives: std::collections::HashMap<uuid::Uuid, Key> =
+            s.archives().map(|job| (job.id, key(s, job))).collect();
+        let keys: Vec<Key> = s
+            .jobs
+            .iter()
+            .map(|job| match job.archive.and_then(|id| archives.get(&id)) {
+                Some(key) => key.clone(),
+                None => key(s, job),
+            })
+            .collect();
+        let mut order: Vec<&Key> = Vec::new();
+        {
+            let mut seen = std::collections::HashSet::new();
+            for key in &keys {
+                if seen.insert(key) {
+                    order.push(key);
+                }
+            }
+        }
+        order.sort_by(|a, b| compare(a, b));
+        let position: std::collections::HashMap<&Key, usize> =
+            order.iter().enumerate().map(|(i, k)| (*k, i)).collect();
+        let mut groups: Vec<Group> = order
+            .iter()
+            .map(|key| Group {
+                key: (*key).clone(),
+                name: match key {
+                    Key::Root => "Root files".to_owned(),
+                    Key::Folder(name) => name.clone(),
+                },
+                kind: match key {
+                    Key::Root => GroupKind::Root,
+                    Key::Folder(_) => GroupKind::Folder,
+                },
+                archive: None,
+                jobs: Vec::new(),
+                counts: Default::default(),
+                preview: String::new(),
+            })
+            .collect();
+        let mut of_job = Vec::with_capacity(s.jobs.len());
+        let mut totals = [0; 4];
+        let mut running = None;
+        for (index, (job, key)) in s.jobs.iter().zip(&keys).enumerate() {
+            let at = position[key];
+            of_job.push(at);
+            let group = &mut groups[at];
+            if job.kind == Kind::Archive {
+                group.kind = GroupKind::Archive;
+                group.archive = Some(index);
+                group.jobs.insert(0, index);
+            } else {
+                group.jobs.push(index);
+            }
+            if job.state == JobState::Running {
+                running = Some((index, at));
+            }
+            for filter in Filter::ALL {
+                if filter.matches(job) {
+                    group.counts[filter.index()].add(index, job);
+                    totals[filter.index()] += 1;
+                }
+            }
+        }
+        for group in &mut groups {
+            group.preview = preview(s, group);
+        }
+        Self {
+            groups,
+            of_job,
+            running,
+            totals,
+        }
+    }
+    /// The number on a tab: every job of the session that `filter` shows.
+    pub fn total(&self, filter: Filter) -> usize {
+        self.totals[filter.index()]
+    }
+    pub fn find(&self, key: &Key) -> Option<usize> {
+        self.groups.iter().position(|g| &g.key == key)
+    }
+}
+
+/// The group of a job by its output: the first folder below the output root, or the root
+/// files when the output lies directly in the output root. An archive job's output is its
+/// folder. (A file extracted from an archive takes its archive's key, see `Overview::new`;
+/// it lands in that folder anyway.)
+fn key(s: &Session, job: &Job) -> Key {
+    let relative = job
+        .output
+        .strip_prefix(&s.config.output)
+        .unwrap_or(&job.output);
+    let mut parts = relative.components();
+    match (parts.next(), parts.next(), job.kind) {
+        (Some(first), _, Kind::Archive) | (Some(first), Some(_), _) => {
+            Key::Folder(first.as_os_str().to_string_lossy().into_owned())
+        }
+        _ => Key::Root,
+    }
+}
+
+/// Natural order of the names, as the planner orders the files; the root files come last.
+fn compare(a: &Key, b: &Key) -> Ordering {
+    match (a, b) {
+        (Key::Root, Key::Root) => Ordering::Equal,
+        (Key::Root, _) => Ordering::Greater,
+        (_, Key::Root) => Ordering::Less,
+        (Key::Folder(a), Key::Folder(b)) => crate::planner::natural(a, b),
+    }
+}
+
+/// Where a group's files go. With Rename, the files directly in a first-level folder are
+/// numbered `<folder> 1..n`, so the preview is that range with the extensions:
+/// `→ Album A 1..100.jpg`, plus how many keep their names in subfolders. Without Rename, and
+/// for the root files, it is the destination folder.
+fn preview(s: &Session, group: &Group) -> String {
+    let output = &s.config.output;
+    let folder = match &group.key {
+        Key::Root => output.clone(),
+        Key::Folder(name) => output.join(name),
+    };
+    let shown = display(&folder);
+    let files: Vec<&Job> = group
+        .jobs
+        .iter()
+        .map(|&i| &s.jobs[i])
+        .filter(|j| j.kind != Kind::Archive)
+        .collect();
+    if !s.config.rename || group.key == Key::Root || files.is_empty() {
+        return format!("→ {shown}");
+    }
+    let mut numbered = 0;
+    let mut extensions: Vec<String> = Vec::new();
+    for job in &files {
+        if job.output.parent() == Some(folder.as_path()) {
+            numbered += 1;
+            let extension = job
+                .output
+                .extension()
+                .map(|e| format!(".{}", e.to_string_lossy()))
+                .unwrap_or_default();
+            if !extensions.contains(&extension) {
+                extensions.push(extension);
+            }
+        }
+    }
+    let nested = files.len() - numbered;
+    let mut text = match (numbered, extensions.as_slice()) {
+        (0, _) => format!("→ {shown}"),
+        (1, [extension]) => format!("→ {} 1{extension}", group.name),
+        (n, [extension]) => format!("→ {} 1..{n}{extension}", group.name),
+        (n, many) => format!(
+            "→ {} 1..{n} ({})",
+            group.name,
+            many.iter()
+                .map(|e| if e.is_empty() { "no extension" } else { e })
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    };
+    if numbered > 0 && nested > 0 {
+        text.push_str(&format!(" · {nested} in subfolders keep their names"));
+    }
+    text
+}
+
+/// A path as the queue shows it, without the `\\?\` prefix of an extended-length path.
+fn display(path: &Path) -> String {
+    let text = path.display().to_string();
+    text.strip_prefix(r"\\?\")
+        .map(str::to_owned)
+        .unwrap_or(text)
+}
+
+/// Which view of the queue is open: the overview, or one group. Kept by key across
+/// snapshots, so a growing or changing queue keeps the group open; a group that disappears
+/// (Edit setup, a new scan) returns to the overview.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Navigation {
+    open: Option<Key>,
+}
+impl Navigation {
+    pub fn open(&mut self, key: Key) {
+        self.open = Some(key);
+    }
+    /// Back to the overview; false when it is already shown.
+    pub fn back(&mut self) -> bool {
+        self.open.take().is_some()
+    }
+    pub fn current(&self) -> Option<&Key> {
+        self.open.as_ref()
+    }
+    /// After a new snapshot: the open group's index, or back to the overview when the group
+    /// is gone.
+    pub fn sync(&mut self, overview: &Overview) -> Option<usize> {
+        let found = self.open.as_ref().and_then(|key| overview.find(key));
+        if found.is_none() {
+            self.open = None;
+        }
+        found
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use uuid::Uuid;
+
+    fn config(rename: bool) -> Config {
+        Config {
+            input: "C:/in".into(),
+            output: "C:/out".into(),
+            python: "".into(),
+            handbrake: "".into(),
+            ffprobe: "".into(),
+            ffmpeg: "".into(),
+            sevenzip: "".into(),
+            vault: "".into(),
+            preset: "".into(),
+            convert: true,
+            quality: 85,
+            resolution: [2000, 2000],
+            auto_extract: true,
+            reorganize: false,
+            rename,
+            keep_modified_time: false,
+            sound: SoundSettings::default(),
+            shutdown: ShutdownSettings::default(),
+        }
+    }
+    fn job(output: &str, kind: Kind, state: JobState) -> Job {
+        Job {
+            id: Uuid::new_v4(),
+            input: PathBuf::from("C:/in").join(output),
+            output: PathBuf::from("C:/out").join(output),
+            staging: "C:/temp/x".into(),
+            kind,
+            state,
+            source_size: 1,
+            source_modified: 1,
+            step: Step::Convert,
+            creation_time: None,
+            archive: None,
+            failure: None,
+            volumes: Vec::new(),
+            attempts: 0,
+        }
+    }
+    fn session(jobs: Vec<Job>, rename: bool) -> Session {
+        Session {
+            version: 2,
+            id: Uuid::new_v4(),
+            config: config(rename),
+            state: BatchState::Running,
+            jobs,
+            completion_notified: false,
+            folders: Vec::new(),
+            skipped: Vec::new(),
+            extracting: false,
+        }
+    }
+    fn archive(folder: &str, state: JobState) -> Job {
+        let mut job = job(folder, Kind::Archive, state);
+        job.input = PathBuf::from(format!("C:/in/{folder}.zip"));
+        job.staging = PathBuf::from(format!("C:/temp/extracted/{folder}"));
+        job
+    }
+    /// A file extracted from `archive` into its folder.
+    fn extracted(archive: &Job, name: &str, state: JobState) -> Job {
+        let folder = filename(&archive.output);
+        let mut job = job(&format!("{folder}/{name}"), Kind::Image, state);
+        job.input = archive.staging.join(name);
+        job.archive = Some(archive.id);
+        job
+    }
+    fn filename(path: &Path) -> String {
+        path.file_name().unwrap().to_string_lossy().into_owned()
+    }
+    fn names(o: &Overview, filter: Filter) -> Vec<&str> {
+        o.groups
+            .iter()
+            .filter(|g| g.visible(filter))
+            .map(|g| g.name.as_str())
+            .collect()
+    }
+    use JobState::*;
+
+    #[test]
+    fn jobs_group_by_first_level_parent_in_natural_order_with_root_files_last() {
+        let photos = archive("photos", Completed);
+        let jobs = vec![
+            photos.clone(),
+            job("Album 10/a.jpg", Kind::Image, Completed),
+            job("Album 2/b.jpg", Kind::Image, Pending),
+            job("Album 2/deep/c.mp4", Kind::Video, Pending),
+            job("loose.jpg", Kind::Image, Pending),
+            job("女巫/d.jpg", Kind::Image, Pending),
+            extracted(&photos, "p1.jpg", Completed),
+            extracted(&photos, "p2.jpg", Staged),
+        ];
+        let s = session(jobs, false);
+        let o = Overview::new(&s);
+        assert_eq!(
+            names(&o, Filter::All),
+            ["Album 2", "Album 10", "photos", "女巫", "Root files"]
+        );
+        let album2 = &o.groups[0];
+        assert_eq!(
+            (album2.kind, album2.jobs.as_slice()),
+            (GroupKind::Folder, &[2, 3][..])
+        );
+        let photos = &o.groups[2];
+        // The archive and its files are one group, the archive first.
+        assert_eq!(photos.kind, GroupKind::Archive);
+        assert_eq!(
+            (photos.archive, photos.jobs.as_slice()),
+            (Some(0), &[0, 6, 7][..])
+        );
+        let counts = photos.counts(Filter::All);
+        assert_eq!((counts.total, counts.done(), counts.staged), (2, 2, 1));
+        assert_eq!(
+            photos.status(&s, Filter::All),
+            Status::Converted { copied: false }
+        );
+        let root = &o.groups[4];
+        assert_eq!(
+            (root.kind, root.jobs.as_slice()),
+            (GroupKind::Root, &[4][..])
+        );
+        assert_eq!(o.of_job, [2, 1, 0, 0, 4, 3, 2, 2]);
+        assert_eq!(
+            [Filter::All, Filter::Images, Filter::Videos, Filter::Failed].map(|f| o.total(f)),
+            [8, 6, 1, 0]
+        );
+    }
+
+    #[test]
+    fn group_status_follows_its_jobs_and_the_batch() {
+        let mut s = session(
+            vec![
+                job("A/1.jpg", Kind::Image, Completed),
+                job("A/2.jpg", Kind::Image, Running),
+                job("A/3.jpg", Kind::Image, Pending),
+                job("B/1.jpg", Kind::Image, Pending),
+                job("C/1.jpg", Kind::Image, Completed),
+                job("D/1.jpg", Kind::Image, Completed),
+                job("D/2.jpg", Kind::Image, Failed("bad".into())),
+            ],
+            false,
+        );
+        let status = |s: &Session| {
+            let o = Overview::new(s);
+            o.groups
+                .iter()
+                .map(|g| g.status(s, Filter::All))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            status(&s),
+            [
+                Status::Converting,
+                Status::Pending,
+                Status::Done,
+                Status::NeedsAttention
+            ]
+        );
+        let o = Overview::new(&s);
+        assert_eq!(o.running, Some((1, 0)));
+        assert_eq!(o.groups[3].counts(Filter::All).failed, 1);
+        // Paused: a started group says so, an untouched one is still pending.
+        s.jobs[1].state = Staged;
+        s.state = BatchState::Paused;
+        assert_eq!(&status(&s)[..2], [Status::Paused, Status::Pending]);
+        // Copies say Copying.
+        s.config.convert = false;
+        s.jobs[2].kind = Kind::Copy;
+        s.jobs[2].state = Running;
+        s.state = BatchState::Running;
+        assert_eq!(status(&s)[0], Status::Copying);
+    }
+
+    #[test]
+    fn an_archive_group_shows_its_extraction_or_failure_then_its_files() {
+        let a = archive("相册", Pending);
+        let mut s = session(
+            vec![a.clone(), job("loose.jpg", Kind::Image, Pending)],
+            true,
+        );
+        s.extracting = true;
+        let o = Overview::new(&s);
+        assert_eq!(names(&o, Filter::All), ["相册", "Root files"]);
+        assert_eq!(o.groups[0].status(&s, Filter::All), Status::Pending);
+        assert_eq!(o.groups[0].counts(Filter::All).total, 0);
+        s.jobs[0].state = Running;
+        let o = Overview::new(&s);
+        assert_eq!(o.groups[0].status(&s, Filter::All), Status::Extracting);
+        assert_eq!(o.running, Some((0, 0)));
+        // Extracted while other archives still extract: its files are not planned yet.
+        s.jobs[0].state = Completed;
+        let o = Overview::new(&s);
+        assert_eq!(o.groups[0].status(&s, Filter::All), Status::Extracted);
+        s.extracting = false;
+        assert_eq!(o.groups[0].status(&s, Filter::All), Status::Done);
+        s.extracting = true;
+        // A failed archive shows its class and counts as one failure.
+        s.jobs[0].state = Failed("encrypted".into());
+        s.jobs[0].failure = Some(ArchiveFailure::PasswordRequired);
+        let o = Overview::new(&s);
+        let group = &o.groups[0];
+        assert_eq!(
+            group.status(&s, Filter::All),
+            Status::ArchiveFailed(ArchiveFailure::PasswordRequired)
+        );
+        assert_eq!(group.counts(Filter::All).failed, 1);
+        assert_eq!(group.counts(Filter::All).total, 0);
+        // Failed lists it; Images, with no file of it yet, does not.
+        assert_eq!(names(&o, Filter::Failed), ["相册"]);
+        assert_eq!(names(&o, Filter::Images), ["Root files"]);
+        // Retry after Start: the archive extracts and its files are appended at the end of
+        // the session; the existing row gains them.
+        s.extracting = false;
+        s.jobs[0].state = Completed;
+        s.jobs[0].failure = None;
+        s.jobs.push(extracted(&a, "1.jpg", Pending));
+        s.jobs.push(extracted(&a, "2.jpg", Pending));
+        let o = Overview::new(&s);
+        assert_eq!(names(&o, Filter::All), ["相册", "Root files"]);
+        assert_eq!(o.groups[0].jobs, [0, 2, 3]);
+        assert_eq!(o.groups[0].counts(Filter::All).total, 2);
+        assert_eq!(o.groups[0].status(&s, Filter::All), Status::Pending);
+        assert_eq!(o.groups[0].preview, "→ 相册 1..2.jpg");
+    }
+
+    #[test]
+    fn filters_choose_the_groups_and_what_they_count() {
+        let s = session(
+            vec![
+                job("A/1.jpg", Kind::Image, Completed),
+                job("A/2.mp4", Kind::Video, Failed("bad".into())),
+                job("B/1.jpg", Kind::Image, Pending),
+                job("C/notes.txt", Kind::Copy, Completed),
+                job("C/photo.png", Kind::Copy, Pending),
+            ],
+            false,
+        );
+        let o = Overview::new(&s);
+        assert_eq!(names(&o, Filter::All), ["A", "B", "C"]);
+        assert_eq!(names(&o, Filter::Images), ["A", "B", "C"]);
+        assert_eq!(names(&o, Filter::Videos), ["A"]);
+        assert_eq!(names(&o, Filter::Failed), ["A"]);
+        let a = &o.groups[0];
+        assert_eq!(a.counts(Filter::Images).total, 1);
+        assert_eq!(a.status(&s, Filter::Images), Status::Done);
+        assert_eq!(a.status(&s, Filter::All), Status::NeedsAttention);
+        assert_eq!(a.counts(Filter::Failed).failed, 1);
+        assert_eq!(a.filtered(&s, Filter::Videos).collect::<Vec<_>>(), [1]);
+        // A copied PNG counts as an image, a text file under All files only.
+        assert_eq!(o.groups[2].counts(Filter::Images).total, 1);
+        assert_eq!(o.groups[2].filtered(&s, Filter::All).count(), 2);
+        assert_eq!(media(&s.jobs[3]), None);
+    }
+
+    #[test]
+    fn the_preview_names_the_renamed_range_or_the_destination_folder() {
+        let s = session(
+            vec![
+                job("Album A/Album A 1.jpg", Kind::Image, Pending),
+                job("Album A/Album A 2.jpg", Kind::Image, Pending),
+                job("Album A/Album A 3.mp4", Kind::Video, Pending),
+                job("Album A/deep/x.jpg", Kind::Image, Pending),
+                job("Solo/Solo 1.jpg", Kind::Image, Pending),
+                job("loose.jpg", Kind::Image, Pending),
+            ],
+            true,
+        );
+        let o = Overview::new(&s);
+        assert_eq!(
+            o.groups[0].preview,
+            "→ Album A 1..3 (.jpg, .mp4) · 1 in subfolders keep their names"
+        );
+        assert_eq!(o.groups[1].preview, "→ Solo 1.jpg");
+        assert_eq!(
+            o.groups[2].preview,
+            format!("→ {}", Path::new("C:/out").display())
+        );
+        let s = session(vec![job("Album A/a.jpg", Kind::Image, Pending)], false);
+        let o = Overview::new(&s);
+        assert_eq!(
+            o.groups[0].preview,
+            format!("→ {}", Path::new("C:/out").join("Album A").display())
+        );
+        assert_eq!(display(Path::new(r"\\?\E:\out\x")), r"E:\out\x");
+    }
+
+    #[test]
+    fn navigation_opens_a_group_goes_back_and_survives_snapshots() {
+        let mut s = session(
+            vec![
+                job("A/1.jpg", Kind::Image, Pending),
+                job("B/1.jpg", Kind::Image, Pending),
+            ],
+            false,
+        );
+        let mut nav = Navigation::default();
+        assert_eq!(nav.sync(&Overview::new(&s)), None);
+        assert!(!nav.back()); // Already the overview: Esc does nothing.
+        nav.open(Key::Folder("B".into()));
+        assert_eq!(nav.sync(&Overview::new(&s)), Some(1));
+        // A group sorted before it appears: the same group stays open at its new index.
+        s.jobs.push(job("0 first/1.jpg", Kind::Image, Pending));
+        assert_eq!(nav.sync(&Overview::new(&s)), Some(2));
+        assert_eq!(nav.current(), Some(&Key::Folder("B".into())));
+        // Breadcrumb, Esc or mouse back.
+        assert!(nav.back());
+        assert_eq!(nav.current(), None);
+        // The open group disappears (Edit setup, a new scan): back to the overview.
+        nav.open(Key::Folder("B".into()));
+        s.jobs.remove(1);
+        assert_eq!(nav.sync(&Overview::new(&s)), None);
+        assert_eq!(nav.current(), None);
+        nav.open(Key::Root);
+        assert_eq!(nav.sync(&Overview::new(&s)), None);
+    }
+}

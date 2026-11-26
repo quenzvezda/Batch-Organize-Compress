@@ -1,6 +1,7 @@
 pub mod archive;
 pub mod diagnostics;
 pub mod engine;
+pub mod groups;
 pub mod metadata;
 pub mod model;
 pub mod paths;

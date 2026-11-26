@@ -16,7 +16,7 @@ the password vault.
 | 3 | Restore video `creation_time` metadata | Medium | Done (`6078ca8`) |
 | 4 | Shut down when the batch finishes | Medium | Done (`6c58d46`) |
 | 5 | Convert Off (copy-only) | Large | Done (`1908755`) |
-| 6 | Auto-extract archives and password vault | Largest | Done (round 1 `cf24cb7`, round 2 vault) |
+| 6 | Auto-extract archives and password vault | Largest | Done (round 1 `cf24cb7`, round 2 `25221db`) |
 
 Features deliberately not ported:
 
@@ -36,18 +36,55 @@ Known issues to fix separately (not part of a milestone):
   and only when the batch has videos (milestone 3). Validate them the same way, by
   running the tool before any folder is created, so a wrong path does not surface
   only when the first job starts.
+- After **Edit setup** the closed queue still lists its jobs as Pending, the footer says
+  "Ready to scan", and **Restore queue** silently brings back the settings the queue was
+  scanned with, even if the sidebar now differs. Mark the list as a previous scan and warn
+  (or load the queue's settings into the sidebar) before restoring.
 
-Planned UI improvement (next, after milestone 6):
+Fixed outside a milestone:
 
-- **Queue grouped by first-level parent.** The overview lists one row per first-level
-  parent: each folder, each archive (its extraction and conversion merged into one row)
-  and a "Root files" row for files directly in the source. Each row shows its kind, a
-  small progress bar, `done/total`, status and failed count. Clicking a row drills into
-  that group's files, with a breadcrumb back (`‹ All folders / <name>`), also on Esc
-  and mouse back. The group header previews the output names (e.g. `→ Album A 1..100.jpg`).
-  The Images/Videos/Failed tabs stay as filters; Failed lists only groups with failures.
-  A **Show current** action next to "Now converting" opens the active group and file.
-  Later: per-group actions (retry failed in this folder, open its output folder).
+- The Pillow worker read its UTF-8 request through text-mode stdin, which Python decodes
+  with the ANSI code page (cp1252 here), so images whose source path contained non-ASCII
+  characters (e.g. `魔女 1.png`) failed with "No such file". It now reads
+  `sys.stdin.buffer`; `tests-rust/test_pillow_worker.py` sends raw UTF-8 like serde_json.
+
+UI improvement after milestone 6:
+
+- **Queue grouped by first-level parent** — done. The queue opens on one row per folder,
+  archive and "Root files", with a drill-down per group, the tabs as filters and **Show
+  current**; see [rust-engine.md](rust-engine.md#conversion-queue). Later: per-group
+  actions (retry failed in this folder, open its output folder).
+
+Next: toward an installable app (agreed order):
+
+1. **Remembered user settings.** `%LOCALAPPDATA%\BatchMover\settings.json` holds the
+   sidebar choices as defaults for the next scan: last input/output folders, Convert,
+   Auto-extract, JPEG quality, dimensions, preset, Re-organize, Rename, Keep original
+   modified time, completion sound, the shutdown *delay*, the vault location, tool paths
+   only where the user overrode discovery, window size/position and collapsed sections.
+   The shutdown *checkbox* is deliberately not remembered and always starts off, so a later
+   batch cannot power the PC off by surprise. A restored queue keeps its own session
+   settings; `settings.json` only seeds new scans. Save on change (debounced) and on close,
+   atomically; a corrupt file is renamed to `.bad`, defaults load and a notice says so;
+   new fields get serde defaults.
+2. **Installer-ready default paths.** Move the vault and preset defaults (now under
+   `<app>\config\`) and the checkpoint to `%LOCALAPPDATA%\BatchMover`, because an
+   installed app folder is read-only.
+3. **Research a Rust replacement for the Pillow worker** (optional). The `image` crate
+   for resizing plus a JPEG encoder and EXIF copy would remove Python from the install.
+   Compare output quality and size against Pillow (resampling filter and quality scale
+   differ) before deciding.
+4. **First-run setup.** Detect 7-Zip, HandBrakeCLI, ffmpeg/ffprobe (and Python if still
+   needed), offer downloads from the official sources with SHA-256 verification, and
+   write the chosen paths into `settings.json`. 7-Zip may be bundled; HandBrakeCLI and
+   ffmpeg are GPL, so prefer downloading them.
+5. **Installer package.** Per-user install under `%LOCALAPPDATA%\Programs` without admin
+   rights (e.g. Inno Setup).
+
+Candidate, not scheduled: pause a running encode in place through HandBrakeCLI's
+interactive `p`/`r` over a ConPTY (see
+[handbrake-native-pause-research.md](handbrake-native-pause-research.md)); an encode
+still restarts after app close.
 
 ---
 
@@ -795,7 +832,12 @@ Retry failed for archives after Start. Decisions taken with the user are marked
   that is not text is an error naming the file and the problem ("not valid JSON (line 1,
   column 27)", "Entry 2 of \"passwords\" … is not text"), never its contents. serde's own
   messages are not used because they can quote values. A UTF-8 byte order mark is
-  accepted. The field and the Archive passwords section show the error inline.
+  accepted. The field and the Archive passwords section show the error inline. A scan
+  that finds archives able to take a password (not compressed tars) also reads the vault
+  once: a file that exists but cannot be read gives a notice, "Archive password vault can't
+  be read: <reason>. Archives that need a password will fail until it is fixed.", and the
+  `archive_vault_unreadable` record; the scan goes on. A missing vault is an empty one and
+  gives no notice.
 - Adding trims leading and trailing spaces and skips a password already in the vault, as
   legacy `_add_vault_password` did, and refuses one with a line break (7-Zip reads the
   password as one line). Removing names the entry by position and is refused when the

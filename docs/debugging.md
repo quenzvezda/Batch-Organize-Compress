@@ -142,7 +142,11 @@ included); each attempt that fails as Password required logs `archive_attempt_fa
 names the problem but never quotes the file). The GUI logs `archive_vault_changed`
 (`action` `added` or `removed`, `passwords` count, `vault`) when the Archive passwords
 section changes the file. To check a vault without opening it, compare `vault_passwords`
-with the count in the section title.
+with the count in the section title. A scan that finds archives able to take a password
+reads the vault once; when the file exists but cannot be read it logs
+`archive_vault_unreadable` (WARN; `vault` path, `error` naming the problem without the
+contents, `archives` counting those archives) and shows a notice, and the scan goes on. A
+missing vault is an empty one and logs nothing.
 
 With **Keep original modified time** on, `output_published` has
 `keep_modified_time: true`. `modified_time_failed` (WARN) means that output was still

@@ -1,5 +1,6 @@
 use batch_mover::{
     engine::{Command, Engine, Event},
+    groups::{self, Filter, Group, GroupKind, Navigation, Overview, Status},
     model::*,
     power::PendingShutdown,
     runtime::Locations,
@@ -168,14 +169,6 @@ fn passwords(count: usize) -> String {
     format!("{count} password{}", if count == 1 { "" } else { "s" })
 }
 
-#[derive(Clone, Copy, PartialEq)]
-enum Filter {
-    All,
-    Images,
-    Videos,
-    Failed,
-}
-
 pub struct App {
     engine: Engine,
     checkpoint: PathBuf,
@@ -216,7 +209,13 @@ pub struct App {
     pending: bool,
     closing: bool,
     filter: Filter,
+    /// The queue grouped by first-level parent, rebuilt with every snapshot.
+    overview: Overview,
+    /// The open group, or the overview.
+    nav: Navigation,
     selected: Option<uuid::Uuid>,
+    /// Scroll the open group's list to this job on the next frame (Show current).
+    scroll_to: Option<uuid::Uuid>,
     /// Latest encode progress, valid only while that job is still running.
     progress: Option<(uuid::Uuid, VideoProgress)>,
     /// The running job Force stop was clicked for, while its confirmation is open.
@@ -266,7 +265,10 @@ impl App {
             pending: false,
             closing: false,
             filter: Filter::All,
+            overview: Overview::default(),
+            nav: Navigation::default(),
             selected: None,
+            scroll_to: None,
             progress: None,
             force_stop: None,
         }
@@ -417,7 +419,12 @@ impl App {
                         self.shutdown = batch.config.shutdown;
                         self.selected = None;
                         self.filter = Filter::All;
+                        self.nav = Navigation::default();
+                        self.scroll_to = None;
                     }
+                    // Grouped once per snapshot; progress events only move the active row.
+                    self.overview = Overview::new(&batch);
+                    self.nav.sync(&self.overview);
                     self.batch = Some(*batch);
                 }
                 Event::Error(error) => self.notice = Some((error, true)),
@@ -1482,6 +1489,7 @@ impl App {
                             .desired_height(6.0),
                     );
                     let folders = self.batch.as_ref().map_or(0, |s| s.folders.len());
+                    let mut show_current = None;
                     ui.horizontal(|ui| {
                         let mut text = if extracting {
                             format!("{done} of {queued} archives extracted or failed")
@@ -1521,26 +1529,43 @@ impl App {
                             if let Some(p) = live {
                                 text.push_str(&format!(" · {}", progress_text(&p)));
                             }
-                            ui.add(
-                                egui::Label::new(RichText::new(text).size(12.0).color(BLUE))
-                                    .truncate(),
+                            // Leave room for Show current right after the text.
+                            let width = (ui.available_width() - 120.0).max(60.0);
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(width, 18.0),
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(text).size(12.0).color(BLUE),
+                                        )
+                                        .truncate(),
+                                    )
+                                    .on_hover_text(job.input.display().to_string());
+                                },
+                            );
+                            let show = egui::Button::new(
+                                RichText::new("Show current").size(12.0).color(BLUE),
                             )
-                            .on_hover_text(job.input.display().to_string());
+                            .small();
+                            if tip(ui.add(show), SHOW_CURRENT_TIP).clicked() {
+                                show_current = Some(job.id);
+                            }
                         }
                     });
+                    if let Some(id) = show_current {
+                        self.show_current(id);
+                    }
                     ui.add_space(8.0);
                 }
-                let count = |kind: Kind| {
-                    self.batch.as_ref().map_or(0, |s| {
-                        s.jobs.iter().filter(|j| media(j) == Some(kind)).count()
-                    })
-                };
+                // Global counts, whichever group is open.
                 let tabs = [
-                    (Filter::All, "All files", total),
-                    (Filter::Images, "Images", count(Kind::Image)),
-                    (Filter::Videos, "Videos", count(Kind::Video)),
-                    (Filter::Failed, "Failed", failed),
-                ];
+                    (Filter::All, "All files"),
+                    (Filter::Images, "Images"),
+                    (Filter::Videos, "Videos"),
+                    (Filter::Failed, "Failed"),
+                ]
+                .map(|(filter, name)| (filter, name, self.overview.total(filter)));
                 card().show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     // Fill the rest of the panel instead of leaving a dead band below the card.
@@ -1663,101 +1688,222 @@ impl App {
             },
         );
     }
+    /// Open the group of the running job and select it, from Show current. A tab that hides
+    /// it switches to All files.
+    fn show_current(&mut self, id: uuid::Uuid) {
+        let Some(batch) = &self.batch else {
+            return;
+        };
+        let Some(index) = batch.jobs.iter().position(|j| j.id == id) else {
+            return;
+        };
+        let Some(group) = self.overview.of_job.get(index) else {
+            return;
+        };
+        self.nav.open(self.overview.groups[*group].key.clone());
+        if !self.filter.matches(&batch.jobs[index]) {
+            self.filter = Filter::All;
+        }
+        self.selected = Some(id);
+        self.scroll_to = Some(id);
+    }
+    /// The overview of the groups, or the files of the open group.
     fn queue(&mut self, ui: &mut egui::Ui) {
         let live = self.progress;
         let Some(batch) = &self.batch else {
             return;
         };
-        let jobs: Vec<_> = batch
-            .jobs
-            .iter()
-            .filter(|job| match self.filter {
-                Filter::All => true,
-                Filter::Images => media(job) == Some(Kind::Image),
-                Filter::Videos => media(job) == Some(Kind::Video),
-                Filter::Failed => matches!(job.state, JobState::Failed(_)),
-            })
+        let overview = &self.overview;
+        let filter = self.filter;
+        let Some(open) = self.nav.current().and_then(|key| overview.find(key)) else {
+            let shown = overview.groups.iter().filter(|g| g.visible(filter)).count();
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("All folders").strong());
+                ui.label(
+                    RichText::new(format!(
+                        "{shown} {} · open one to see its files",
+                        if shown == 1 { "group" } else { "groups" }
+                    ))
+                    .size(12.0)
+                    .color(MUTED),
+                );
+            });
+            let list_height = (ui.available_height() - 60.0).max(120.0);
+            if let Some(key) = group_list(ui, batch, overview, filter, live, list_height) {
+                self.nav.open(key);
+            }
+            ui.add_space(8.0);
+            ui.separator();
+            ui.label(
+                RichText::new(
+                    "Open a folder to see its files. Select a file there for its full destination or error details.",
+                )
+                .size(12.0)
+                .color(MUTED),
+            );
+            return;
+        };
+        let group = &overview.groups[open];
+        // The header describes the whole group; the tab filters only the list below it.
+        let status = group.status(batch, Filter::All);
+        let extracting = group.archive.and_then(|i| live_fraction(batch, live, i));
+        let mut back = false;
+        ui.horizontal(|ui| {
+            let crumb = egui::Button::new(RichText::new("‹ All folders").color(BLUE)).frame(false);
+            if ui
+                .add(crumb)
+                .on_hover_text("Back to all folders (Esc or the mouse back button)")
+                .clicked()
+            {
+                back = true;
+            }
+            ui.label(RichText::new("/").color(MUTED));
+            let (kind, color) = group_badge(group.kind);
+            badge(ui, kind, color);
+            let name_width = (ui.available_width() - 170.0).max(80.0);
+            ui.allocate_ui_with_layout(
+                Vec2::new(name_width, 24.0),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    ui.add(
+                        egui::Label::new(RichText::new(&group.name).size(16.0).strong()).truncate(),
+                    );
+                },
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let (label, color) = status_chip(status, extracting);
+                badge(ui, &label, color);
+            });
+        });
+        let all = group.counts(Filter::All);
+        let shown: Vec<&Job> = group
+            .filtered(batch, filter)
+            .map(|i| &batch.jobs[i])
             .collect();
-        if jobs.is_empty() {
+        let mut summary = if all.total > 0 {
+            format!("{}/{}", all.done(), all.total)
+        } else {
+            "No files yet".to_owned()
+        };
+        let failed_files = if matches!(status, Status::ArchiveFailed(_)) {
+            0
+        } else {
+            all.failed
+        };
+        if failed_files > 0 {
+            summary.push_str(&format!(" · {failed_files} failed"));
+        }
+        if filter != Filter::All {
+            summary.push_str(&format!(" · {} in this view", shown.len()));
+        }
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(summary).size(12.0).strong());
+            ui.add(
+                egui::Label::new(RichText::new(&group.preview).size(12.0).color(MUTED)).truncate(),
+            );
+        });
+        if back {
+            self.nav.back();
+            return;
+        }
+        if shown.is_empty() {
             ui.add_space(30.0);
             ui.label(RichText::new("No files in this view.").color(MUTED));
             ui.add_space(30.0);
             return;
         }
         let list_height = (ui.available_height() - 125.0).max(120.0);
-        egui::ScrollArea::vertical()
-            .id_salt("job_list")
-            .max_height(list_height)
-            .show_rows(ui, 64.0, jobs.len(), |ui, range| {
-                for i in range {
-                    let job = jobs[i];
-                    let selected = self.selected == Some(job.id);
-                    let response = egui::Frame::new()
-                        .fill(if selected {
-                            Color32::from_rgb(30, 48, 72)
-                        } else if i % 2 == 0 {
-                            PANEL
-                        } else {
-                            CARD
-                        })
-                        .corner_radius(6)
-                        .inner_margin(10)
-                        .show(ui, |ui| {
-                            ui.set_width((ui.available_width() - 2.0).max(0.0));
-                            ui.horizontal(|ui| {
-                                let (kind, color) = kind_badge(job.kind);
-                                badge(ui, kind, color);
-                                let name_width = (ui.available_width() - 120.0).max(120.0);
-                                ui.allocate_ui_with_layout(
-                                    Vec2::new(name_width, 40.0),
-                                    egui::Layout::top_down(egui::Align::Min),
-                                    |ui| {
-                                        ui.add(
-                                            egui::Label::new(
-                                                RichText::new(filename(&job.input)).strong(),
-                                            )
-                                            .truncate(),
+        let row_height = 64.0;
+        let mut area = egui::ScrollArea::vertical()
+            .id_salt(("job_list", &group.key))
+            .max_height(list_height);
+        if let Some(id) = self.scroll_to.take()
+            && let Some(row) = shown.iter().position(|j| j.id == id)
+        {
+            // Centre the row; rows outside the view are not laid out, so scroll by offset.
+            let stride = row_height + ui.spacing().item_spacing.y;
+            area = area.vertical_scroll_offset(
+                (row as f32 * stride - (list_height - row_height) / 2.0).max(0.0),
+            );
+        }
+        let jobs = shown;
+        area.show_rows(ui, row_height, jobs.len(), |ui, range| {
+            for i in range {
+                let job = jobs[i];
+                let selected = self.selected == Some(job.id);
+                let response = egui::Frame::new()
+                    .fill(if selected {
+                        Color32::from_rgb(30, 48, 72)
+                    } else if i % 2 == 0 {
+                        PANEL
+                    } else {
+                        CARD
+                    })
+                    .corner_radius(6)
+                    .inner_margin(10)
+                    .show(ui, |ui| {
+                        ui.set_width((ui.available_width() - 2.0).max(0.0));
+                        ui.horizontal(|ui| {
+                            let (kind, color) = kind_badge(job.kind);
+                            badge(ui, kind, color);
+                            let name_width = (ui.available_width() - 120.0).max(120.0);
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(name_width, 40.0),
+                                egui::Layout::top_down(egui::Align::Min),
+                                |ui| {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(filename(&job.input)).strong(),
                                         )
-                                        .on_hover_text(job.input.display().to_string());
-                                        ui.add(
-                                            egui::Label::new(
-                                                RichText::new(destination_line(job))
-                                                    .size(12.0)
-                                                    .color(MUTED),
-                                            )
-                                            .truncate(),
+                                        .truncate(),
+                                    )
+                                    .on_hover_text(job.input.display().to_string());
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(destination_line(job))
+                                                .size(12.0)
+                                                .color(MUTED),
                                         )
-                                        .on_hover_text(job.output.display().to_string());
-                                    },
-                                );
-                                let (label, color) = job_label(job);
-                                match live.filter(|(id, _)| {
-                                    *id == job.id && job.state == JobState::Running
-                                }) {
-                                    Some((_, p)) => {
-                                        let response = badge(
-                                            ui,
-                                            &format!("{label} {}", percent(p.fraction())),
-                                            color,
-                                        );
-                                        response.on_hover_text(progress_text(&p));
-                                    }
-                                    None => {
-                                        badge(ui, label, color);
-                                    }
+                                        .truncate(),
+                                    )
+                                    .on_hover_text(job.output.display().to_string());
+                                },
+                            );
+                            let (label, color) = job_label(job);
+                            match live
+                                .filter(|(id, _)| *id == job.id && job.state == JobState::Running)
+                            {
+                                Some((_, p)) => {
+                                    let response = badge(
+                                        ui,
+                                        &format!("{label} {}", percent(p.fraction())),
+                                        color,
+                                    );
+                                    response.on_hover_text(progress_text(&p));
                                 }
-                            });
-                        })
-                        .response
-                        .interact(egui::Sense::click());
-                    if response.clicked() {
-                        self.selected = Some(job.id);
-                    }
+                                None => {
+                                    badge(ui, label, color);
+                                }
+                            }
+                        });
+                    })
+                    .response
+                    .interact(egui::Sense::click());
+                if response.clicked() {
+                    self.selected = Some(job.id);
                 }
-            });
+            }
+        });
         ui.add_space(8.0);
         ui.separator();
-        if let Some(job) = batch.jobs.iter().find(|j| Some(j.id) == self.selected) {
+        // Details only for a file of the open group; another group's selection waits.
+        let selected = batch
+            .jobs
+            .iter()
+            .position(|j| Some(j.id) == self.selected)
+            .filter(|&i| overview.of_job.get(i) == Some(&open))
+            .map(|i| &batch.jobs[i]);
+        if let Some(job) = selected {
             ui.label(
                 RichText::new("FILE DETAILS")
                     .size(11.0)
@@ -1859,6 +2005,17 @@ impl eframe::App for App {
             }
         }
         ctx.request_repaint_after(Duration::from_millis(100));
+        // Esc and the mouse back button leave an open group, unless a dialog or a text
+        // field has them (checked before this frame's widgets take the key).
+        let dialog =
+            self.force_stop.is_some() || self.vault_add.is_some() || self.vault_remove.is_some();
+        let back = ctx.input(|i| {
+            i.pointer.button_pressed(egui::PointerButton::Extra1)
+                || (i.key_pressed(egui::Key::Escape) && i.modifiers.is_none())
+        });
+        if back && !dialog && !ctx.wants_keyboard_input() {
+            self.nav.back();
+        }
         self.header(ctx);
         self.shutdown_banner(ctx);
         self.actions(ctx);
@@ -1979,6 +2136,7 @@ fn duration_text(seconds: u64) -> String {
 }
 const FORCE_STOP_TIP: &str =
     "Stop now. The current file is discarded and restarts from the beginning when you resume.";
+const SHOW_CURRENT_TIP: &str = "Open the folder of the file running now and select it.";
 const EDIT_SETUP_TIP: &str =
     "Change folders or settings. Files converted so far in this queue are discarded.";
 const RETRY_FAILED_TIP: &str = "Queue the failed files again. Resume to convert them.";
@@ -2264,15 +2422,6 @@ fn batch_label(state: BatchState, extracting: bool) -> (&'static str, Color32) {
         BatchState::Stopped => ("Ready to set up", MUTED),
     }
 }
-/// The media type a job counts under in the Images and Videos tabs. A copy counts by its
-/// extension; copied non-media files appear under All files only.
-fn media(job: &Job) -> Option<Kind> {
-    match job.kind {
-        Kind::Copy => media_kind(&job.input),
-        Kind::Archive => None,
-        kind => Some(kind),
-    }
-}
 /// A failed archive's class and how many extractions it tried, e.g. `Password required ·
 /// 4 attempts: without a password, then 3 vault passwords`.
 fn attempts_line(job: &Job) -> Option<String> {
@@ -2320,6 +2469,201 @@ fn kind_badge(kind: Kind) -> (&'static str, Color32) {
         Kind::Archive => ("ARC", VIOLET),
     }
 }
+/// The badge of a group row: a source folder, an archive, or the files of the source root.
+fn group_badge(kind: GroupKind) -> (&'static str, Color32) {
+    match kind {
+        GroupKind::Folder => ("DIR", BLUE),
+        GroupKind::Archive => ("ARC", VIOLET),
+        GroupKind::Root => ("ROOT", MUTED),
+    }
+}
+/// The status chip of a group; `extracting` is the running archive's extracted share.
+fn status_chip(status: Status, extracting: Option<f32>) -> (String, Color32) {
+    match status {
+        Status::Pending => ("Pending".into(), MUTED),
+        Status::Extracting => match extracting {
+            Some(p) => (format!("Extracting {}", percent(p)), BLUE),
+            None => ("Extracting".into(), BLUE),
+        },
+        Status::Extracted => ("Extracted".into(), GREEN),
+        Status::ArchiveFailed(failure) => (failure.label().into(), RED),
+        Status::Converting => ("Converting".into(), BLUE),
+        Status::Copying => ("Copying".into(), BLUE),
+        Status::Paused => ("Paused".into(), AMBER),
+        Status::Converted { copied: true } => ("Copied".into(), BLUE),
+        Status::Converted { copied: false } => ("Converted".into(), BLUE),
+        Status::Done => ("Done".into(), GREEN),
+        Status::NeedsAttention => ("Needs attention".into(), AMBER),
+    }
+}
+/// The live share of the job at `index`, while it runs its conversion, copy or extraction.
+fn live_fraction(
+    batch: &Session,
+    live: Option<(uuid::Uuid, VideoProgress)>,
+    index: usize,
+) -> Option<f32> {
+    let job = &batch.jobs[index];
+    live.filter(|(id, _)| {
+        *id == job.id && job.state == JobState::Running && job.step == Step::Convert
+    })
+    .map(|(_, p)| p.fraction())
+}
+/// The bar, count and status of a group row under `filter`.
+fn group_progress(
+    batch: &Session,
+    group: &Group,
+    filter: Filter,
+    live: Option<(uuid::Uuid, VideoProgress)>,
+) -> (f32, String, Status, Option<f32>) {
+    let counts = group.counts(filter);
+    let status = group.status(batch, filter);
+    let extracting = group.archive.and_then(|i| live_fraction(batch, live, i));
+    let fraction = match status {
+        Status::Extracting => extracting.unwrap_or(0.0),
+        _ if counts.total == 0 => 0.0,
+        _ => {
+            let partial = counts
+                .running
+                .and_then(|i| live_fraction(batch, live, i))
+                .unwrap_or(0.0);
+            let failed = counts.failed.min(counts.total);
+            ((counts.done() + failed) as f32 + partial) / counts.total as f32
+        }
+    };
+    let count = match filter {
+        Filter::Failed => format!("{} failed", counts.failed),
+        _ if counts.total == 0 => String::new(),
+        _ => format!("{}/{}", counts.done(), counts.total),
+    };
+    (fraction.clamp(0.0, 1.0), count, status, extracting)
+}
+/// A thin 110 px progress bar that stays empty at 0% (egui's bar draws a dot there).
+fn bar(ui: &mut egui::Ui, fraction: f32, color: Color32) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(110.0, 6.0), egui::Sense::hover());
+    let painter = ui.painter();
+    painter.rect_filled(rect, 3, BG);
+    let fraction = fraction.clamp(0.0, 1.0);
+    if fraction > 0.0 {
+        let mut fill = rect;
+        fill.set_width((rect.width() * fraction).max(rect.height()));
+        painter.rect_filled(fill, 3, color);
+    }
+}
+/// The overview list: one row per group that `filter` shows. Returns the group clicked.
+fn group_list(
+    ui: &mut egui::Ui,
+    batch: &Session,
+    overview: &Overview,
+    filter: Filter,
+    live: Option<(uuid::Uuid, VideoProgress)>,
+    height: f32,
+) -> Option<groups::Key> {
+    let rows: Vec<usize> = (0..overview.groups.len())
+        .filter(|&i| overview.groups[i].visible(filter))
+        .collect();
+    if rows.is_empty() {
+        ui.add_space(30.0);
+        ui.label(RichText::new("No folders in this view.").color(MUTED));
+        ui.add_space(30.0);
+        return None;
+    }
+    let active = overview.running.map(|(_, group)| group);
+    let mut clicked = None;
+    egui::ScrollArea::vertical()
+        .id_salt("group_list")
+        .max_height(height)
+        .show_rows(ui, 64.0, rows.len(), |ui, range| {
+            for row in range {
+                let group = &overview.groups[rows[row]];
+                let active = active == Some(rows[row]);
+                let (fraction, count, status, extracting) =
+                    group_progress(batch, group, filter, live);
+                let (label, color) = status_chip(status, extracting);
+                let counts_anything =
+                    group.counts(filter).total > 0 || status == Status::Extracting;
+                let detail = match group.archive.map(|i| &batch.jobs[i]) {
+                    Some(archive) => format!("{} {}", filename(&archive.input), group.preview),
+                    None => group.preview.clone(),
+                };
+                let response = egui::Frame::new()
+                    .fill(if active {
+                        Color32::from_rgb(30, 48, 72)
+                    } else if row % 2 == 0 {
+                        PANEL
+                    } else {
+                        CARD
+                    })
+                    .stroke(if active {
+                        egui::Stroke::new(1.0_f32, BLUE.gamma_multiply(0.7))
+                    } else {
+                        egui::Stroke::NONE
+                    })
+                    .corner_radius(6)
+                    .inner_margin(10)
+                    .show(ui, |ui| {
+                        ui.set_width((ui.available_width() - 2.0).max(0.0));
+                        ui.horizontal(|ui| {
+                            let (kind, kind_color) = group_badge(group.kind);
+                            badge(ui, kind, kind_color);
+                            // Fixed columns, so bars, counts and chips line up across rows.
+                            let name_width = (ui.available_width() - 470.0).max(120.0);
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(name_width, 40.0),
+                                egui::Layout::top_down(egui::Align::Min),
+                                |ui| {
+                                    ui.set_min_width(name_width);
+                                    ui.add(
+                                        egui::Label::new(RichText::new(&group.name).strong())
+                                            .truncate(),
+                                    );
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(&detail).size(12.0).color(MUTED),
+                                        )
+                                        .truncate(),
+                                    );
+                                },
+                            );
+                            // No bar while there is nothing to count yet (or the archive failed).
+                            if counts_anything {
+                                bar(ui, fraction, color);
+                            } else {
+                                ui.add_space(110.0);
+                            }
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(76.0, 20.0),
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.label(RichText::new(&count).size(13.0).strong());
+                                },
+                            );
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(150.0, 30.0),
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    ui.set_min_width(150.0);
+                                    badge(ui, &label, color);
+                                },
+                            );
+                            let failed = group.counts(filter).failed;
+                            if failed > 0
+                                && filter != Filter::Failed
+                                && !matches!(status, Status::ArchiveFailed(_))
+                            {
+                                badge(ui, &format!("{failed} failed"), AMBER);
+                            }
+                        });
+                    })
+                    .response
+                    .interact(egui::Sense::click())
+                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                if response.clicked() {
+                    clicked = Some(group.key.clone());
+                }
+            }
+        });
+    clicked
+}
 fn job_label(job: &Job) -> (&'static str, Color32) {
     let copy = job.kind == Kind::Copy;
     if job.kind == Kind::Archive {
@@ -2346,6 +2690,7 @@ fn job_label(job: &Job) -> (&'static str, Color32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use batch_mover::groups::media;
 
     #[test]
     fn copies_show_a_copy_badge_and_filter_by_media_type() {
@@ -2439,6 +2784,115 @@ mod tests {
         assert_eq!(job_label(&archive).0, "Failed");
         assert_eq!(batch_label(BatchState::Running, true).0, "Extracting");
         assert_eq!(batch_label(BatchState::Running, false).0, "Converting");
+    }
+
+    #[test]
+    fn group_rows_show_progress_counts_and_status() {
+        let job = |output: &str, kind, state| Job {
+            id: uuid::Uuid::new_v4(),
+            input: PathBuf::from("C:/in").join(output),
+            output: PathBuf::from("C:/out").join(output),
+            staging: PathBuf::from("C:/temp/x"),
+            kind,
+            state,
+            source_size: 1,
+            source_modified: 1,
+            step: Step::Convert,
+            creation_time: None,
+            archive: None,
+            failure: None,
+            volumes: Vec::new(),
+            attempts: 0,
+        };
+        let mut archive = job("photos", Kind::Archive, JobState::Running);
+        archive.input = "C:/in/photos.zip".into();
+        let mut s = session_of(vec![
+            archive,
+            job("A/1.jpg", Kind::Image, JobState::Completed),
+            job("A/2.jpg", Kind::Image, JobState::Failed("bad".into())),
+            job("A/3.mp4", Kind::Video, JobState::Running),
+            job("A/4.jpg", Kind::Image, JobState::Pending),
+        ]);
+        let half = VideoProgress {
+            task: 1,
+            tasks: 1,
+            percent: 50.0,
+            fps: None,
+            avg_fps: None,
+            eta_seconds: None,
+        };
+        let o = Overview::new(&s);
+        let (a, photos) = (&o.groups[0], &o.groups[1]);
+        assert_eq!(group_badge(a.kind).0, "DIR");
+        assert_eq!(group_badge(photos.kind).0, "ARC");
+        // Done, failed and half of the running video out of four files.
+        let live = Some((s.jobs[3].id, half));
+        let (fraction, count, status, _) = group_progress(&s, a, Filter::All, live);
+        assert!((fraction - 2.5 / 4.0).abs() < 1e-6, "{fraction}");
+        assert_eq!((count.as_str(), status), ("1/4", Status::Converting));
+        let (_, count, _, _) = group_progress(&s, a, Filter::Failed, live);
+        assert_eq!(count, "1 failed");
+        let (_, count, _, _) = group_progress(&s, a, Filter::Videos, live);
+        assert_eq!(count, "0/1");
+        // The archive being extracted shows the extracted share.
+        let live = Some((s.jobs[0].id, half));
+        let (fraction, count, status, extracting) = group_progress(&s, photos, Filter::All, live);
+        assert_eq!((fraction, count.as_str()), (0.5, ""));
+        assert_eq!(
+            status_chip(status, extracting),
+            ("Extracting 50%".to_owned(), BLUE)
+        );
+        s.jobs[0].state = JobState::Failed("encrypted".into());
+        s.jobs[0].failure = Some(ArchiveFailure::PasswordRequired);
+        let o = Overview::new(&s);
+        let (_, _, status, _) = group_progress(&s, &o.groups[1], Filter::All, None);
+        assert_eq!(
+            status_chip(status, None),
+            ("Password required".to_owned(), RED)
+        );
+        for (status, label) in [
+            (Status::Pending, "Pending"),
+            (Status::Paused, "Paused"),
+            (Status::Copying, "Copying"),
+            (Status::Converted { copied: true }, "Copied"),
+            (Status::Done, "Done"),
+            (Status::Extracted, "Extracted"),
+            (Status::NeedsAttention, "Needs attention"),
+        ] {
+            assert_eq!(status_chip(status, None).0, label);
+        }
+    }
+    fn session_of(jobs: Vec<Job>) -> Session {
+        Session {
+            version: 2,
+            id: uuid::Uuid::new_v4(),
+            config: Config {
+                input: "C:/in".into(),
+                output: "C:/out".into(),
+                python: "".into(),
+                handbrake: "".into(),
+                ffprobe: "".into(),
+                ffmpeg: "".into(),
+                sevenzip: "".into(),
+                vault: "".into(),
+                preset: "".into(),
+                convert: true,
+                quality: 85,
+                resolution: [2000, 2000],
+                auto_extract: true,
+                reorganize: false,
+                rename: false,
+                keep_modified_time: false,
+                sound: SoundSettings::default(),
+                shutdown: ShutdownSettings::default(),
+            },
+            state: BatchState::Running,
+            jobs,
+            completion_notified: false,
+            folders: Vec::new(),
+            skipped: Vec::new(),
+            extracting: false,
+        }
     }
 
     #[test]
