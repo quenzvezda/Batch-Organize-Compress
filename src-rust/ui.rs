@@ -8,7 +8,9 @@ use batch_mover::{
 };
 use eframe::egui::{self, Color32, RichText, Vec2};
 use std::{
+    collections::HashMap,
     path::{Path, PathBuf},
+    sync::mpsc,
     time::{Duration, SystemTime},
 };
 
@@ -203,9 +205,18 @@ pub struct App {
     keep_modified_time: bool,
     sound: SoundSettings,
     shutdown: ShutdownSettings,
+    /// Parallel images and copies: Auto or a fixed number (Advanced).
+    parallel: Parallel,
     pending_shutdown: Option<ShutdownBanner>,
     notice: Option<(String, bool)>,
+    /// A command of ours is not answered yet (`Event::Handled` below `sent`): the buttons
+    /// that send one are disabled, so a second click cannot queue the same command again.
     pending: bool,
+    /// Commands sent through `send` and the count the engine reported handled.
+    sent: u64,
+    handled: u64,
+    /// What the last click asked for, shown before the engine answers (`shown_state`).
+    requested: Option<Requested>,
     closing: bool,
     filter: Filter,
     /// The queue grouped by first-level parent, rebuilt with every snapshot.
@@ -217,10 +228,13 @@ pub struct App {
     selected: Option<uuid::Uuid>,
     /// Scroll the open group's list to this job on the next frame (Show current).
     scroll_to: Option<uuid::Uuid>,
-    /// Latest encode progress, valid only while that job is still running.
-    progress: Option<(uuid::Uuid, VideoProgress)>,
-    /// The running job Force stop was clicked for, while its confirmation is open.
-    force_stop: Option<uuid::Uuid>,
+    /// Latest progress per job in flight (videos, copies, archives), valid only while that
+    /// job is still running.
+    progress: HashMap<uuid::Uuid, VideoProgress>,
+    /// The parallel limit the engine reported for this run, and whether Auto chose it.
+    limit: Option<(usize, bool)>,
+    /// The running jobs Force stop was clicked for, while its confirmation is open.
+    force_stop: Option<Vec<uuid::Uuid>>,
 }
 
 impl App {
@@ -260,9 +274,13 @@ impl App {
             keep_modified_time: false,
             sound: SoundSettings::default(),
             shutdown: ShutdownSettings::default(),
+            parallel: Parallel::default(),
             pending_shutdown: None,
             notice: None,
             pending: false,
+            sent: 0,
+            handled: 0,
+            requested: None,
             closing: false,
             filter: Filter::All,
             overview: Overview::default(),
@@ -270,17 +288,38 @@ impl App {
             nav: Navigation::default(),
             selected: None,
             scroll_to: None,
-            progress: None,
+            progress: HashMap::new(),
+            limit: None,
             force_stop: None,
         }
     }
     fn send(&mut self, command: Command) {
+        let requested = match command {
+            Command::Pause => Some(Requested::Pause),
+            _ => None,
+        };
         match self.engine.commands.send(command) {
             Ok(()) => {
+                self.sent += 1;
                 self.pending = true;
+                // Another command (a setting) sent before the Pause is answered keeps it.
+                if requested.is_some() {
+                    self.requested = requested;
+                }
                 self.notice = None;
             }
             Err(error) => self.notice = Some((error.to_string(), true)),
+        }
+    }
+    /// The batch state the action bar shows: the engine's, except that a Pause click shows
+    /// Pausing at once, before the engine has answered.
+    fn shown_state(&self) -> Option<BatchState> {
+        let state = self.batch.as_ref().map(|s| s.state);
+        match (self.pending, self.requested, state) {
+            (true, Some(Requested::Pause), Some(BatchState::Running | BatchState::Finalizing)) => {
+                Some(BatchState::Pausing)
+            }
+            _ => state,
         }
     }
     fn config(&self) -> Config {
@@ -302,6 +341,7 @@ impl App {
             keep_modified_time: self.keep_modified_time,
             sound: self.sound,
             shutdown: self.shutdown,
+            parallel: self.parallel,
         }
     }
     fn can_edit(&self) -> bool {
@@ -315,17 +355,41 @@ impl App {
     fn folders_ready(&self) -> bool {
         Path::new(self.input.trim()).is_dir() && !self.output.trim().is_empty()
     }
-    /// Encode progress for `job`, only while it is the job currently running.
+    /// Progress of `job`, only while it is running.
     fn live_progress(&self, job: &Job) -> Option<VideoProgress> {
-        self.progress
-            .filter(|(id, _)| *id == job.id && job.state == JobState::Running)
-            .map(|(_, progress)| progress)
+        (job.state == JobState::Running)
+            .then(|| self.progress.get(&job.id).copied())
+            .flatten()
     }
-    /// The job the engine is converting now, if any.
+    /// The jobs the engine runs now, in queue order: several images or copies, or one video
+    /// or archive.
+    fn running_jobs(&self) -> Vec<&Job> {
+        match &self.batch {
+            Some(s) => self
+                .overview
+                .running
+                .iter()
+                .map(|&(i, _)| &s.jobs[i])
+                .collect(),
+            None => Vec::new(),
+        }
+    }
+    /// The job the engine runs now when it runs exactly one.
     fn running_job(&self) -> Option<&Job> {
-        self.batch
-            .as_ref()
-            .and_then(|s| s.jobs.iter().find(|j| j.state == JobState::Running))
+        match self.running_jobs()[..] {
+            [job] => Some(job),
+            _ => None,
+        }
+    }
+    /// The combined progress of the files in flight that report one (videos, copies), as a
+    /// fraction of them all; `None` when none does (images).
+    fn combined_progress(&self) -> Option<f32> {
+        let running = self.running_jobs();
+        let known: Vec<f32> = running
+            .iter()
+            .filter_map(|job| self.file_progress(job))
+            .collect();
+        (!known.is_empty()).then(|| known.iter().sum::<f32>() / running.len() as f32)
     }
     /// The file "Now converting" names: the running one, or between two files the one that
     /// ran last (`groups::Activity`).
@@ -352,11 +416,38 @@ impl App {
             .map(|p| p.fraction())
     }
     fn receive(&mut self, ctx: &egui::Context) {
-        while let Ok(event) = self.engine.events.try_recv() {
-            // Progress streams in while a command may still be in flight, so it must not
-            // clear `pending` the way command responses do.
+        loop {
+            let event = match self.engine.events.try_recv() {
+                Ok(event) => event,
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    // The engine thread is gone: nothing will answer, so do not keep the
+                    // buttons waiting.
+                    if self.pending && !self.closing {
+                        self.pending = false;
+                        self.notice =
+                            Some(("The conversion engine stopped unexpectedly.".into(), true));
+                    }
+                    break;
+                }
+            };
+            // Only `Handled` answers a command. Snapshots of steady progress used to clear
+            // `pending` too, so a Pause still waiting in the engine's queue showed an enabled
+            // Pause button again, and a second click queued a second Pause.
+            if let Event::Handled(count) = event {
+                self.handled = count;
+                self.pending = self.handled < self.sent;
+                if !self.pending {
+                    self.requested = None;
+                }
+                continue;
+            }
             if let Event::Progress { job, progress } = event {
-                self.progress = Some((job, progress));
+                self.progress.insert(job, progress);
+                continue;
+            }
+            if let Event::Parallel { limit, auto } = event {
+                self.limit = Some((limit, auto));
                 continue;
             }
             // Sent when a batch finishes or at startup, not as a command response, so it
@@ -369,9 +460,11 @@ impl App {
                 });
                 continue;
             }
-            self.pending = false;
             match event {
-                Event::Progress { .. } | Event::ShutdownScheduled { .. } => {
+                Event::Progress { .. }
+                | Event::Parallel { .. }
+                | Event::ShutdownScheduled { .. }
+                | Event::Handled(_) => {
                     unreachable!("handled above")
                 }
                 Event::ShutdownCancelled => {
@@ -432,6 +525,7 @@ impl App {
                         self.keep_modified_time = batch.config.keep_modified_time;
                         self.sound = batch.config.sound;
                         self.shutdown = batch.config.shutdown;
+                        self.parallel = batch.config.parallel;
                         self.selected = None;
                         self.filter = Filter::All;
                         self.nav = Navigation::default();
@@ -439,6 +533,14 @@ impl App {
                     }
                     // Grouped once per snapshot; progress events only move the active row.
                     self.overview = Overview::new(&batch);
+                    // Progress of jobs that ended is stale.
+                    let running: std::collections::HashSet<_> = self
+                        .overview
+                        .running
+                        .iter()
+                        .map(|&(i, _)| batch.jobs[i].id)
+                        .collect();
+                    self.progress.retain(|id, _| running.contains(id));
                     self.activity.sync(&batch, &self.overview);
                     self.nav.sync(&self.overview);
                     self.batch = Some(*batch);
@@ -593,7 +695,7 @@ impl App {
                         .show_inside(ui, |ui| {
                             ui.label(
                                 RichText::new(
-                                    "Pause and choose Edit setup to change these settings. Shutdown can be changed at any time.",
+                                    "Pause and choose Edit setup to change these settings. Parallel images and Shutdown can be changed at any time.",
                                 )
                                 .size(12.0)
                                 .color(MUTED),
@@ -802,6 +904,7 @@ impl App {
                                 });
                         });
                         self.shutdown_section(ui);
+                        self.parallel_section(ui);
                         ui.add_enabled_ui(enabled, |ui| {
                             egui::CollapsingHeader::new("Advanced · conversion tools").show(
                                 ui,
@@ -851,6 +954,35 @@ impl App {
                         // Keep the last card clear of the panel edge when scrolled to the end.
                         ui.add_space(16.0);
                     });
+            });
+    }
+    /// Like the shutdown setting, editable while a queue exists, also while it runs: running
+    /// files go on, and the engine starts the next ones up to the new limit.
+    fn parallel_section(&mut self, ui: &mut egui::Ui) {
+        let running = self
+            .batch
+            .as_ref()
+            .is_some_and(|s| matches!(s.state, BatchState::Running | BatchState::Pausing));
+        let now = self.limit.filter(|_| running).map(|(limit, _)| limit);
+        egui::CollapsingHeader::new(parallel_title(self.parallel, now))
+            .id_salt("parallel_images_section")
+            .show(ui, |ui| {
+                let changed = parallel_setting(ui, &mut self.parallel);
+                if self.batch.is_some() && !self.can_edit() {
+                    ui.label(
+                        RichText::new(if running {
+                            "Changes apply to the next file that starts; files in progress go on."
+                        } else {
+                            "Changes apply to this queue when it runs."
+                        })
+                        .size(12.0)
+                        .color(MUTED),
+                    );
+                }
+                // Without a queue the setting travels with the next scan instead.
+                if changed && self.batch.is_some() {
+                    self.send(Command::SetParallel(self.parallel));
+                }
             });
     }
     /// Unlike the rest of the setup, editable while a queue exists: the engine stores the
@@ -1177,7 +1309,7 @@ impl App {
                         });
                     ui.add_space(4.0);
                 }
-                let state = self.batch.as_ref().map(|s| s.state);
+                let state = self.shown_state();
                 let failed = self.batch.as_ref().map_or(0, Session::failed);
                 let retryable = self.batch.as_ref().map_or(0, Session::retryable);
                 let extracting = self.batch.as_ref().is_some_and(|s| s.extracting);
@@ -1186,55 +1318,63 @@ impl App {
                         .filter(|j| matches!(j.state, JobState::Failed(_)))
                         .count()
                 });
-                let (title, hint) = match state {
+                let pausing = (state == Some(BatchState::Pausing)).then(|| {
+                    let files: Vec<PausingFile> = self
+                        .running_jobs()
+                        .iter()
+                        .map(|job| PausingFile {
+                            name: filename(&job.input),
+                            kind: job.kind,
+                            step: job.step,
+                            progress: self.file_progress(job),
+                        })
+                        .collect();
+                    pausing_text(&files, self.combined_progress())
+                });
+                let (title, hint): (String, String) = match (pausing, state) {
+                    (Some(text), _) => text,
+                    (None, state) => match state {
                     Some(BatchState::Running) if extracting => (
-                        "Extracting archives",
-                        "The queue is planned once every archive is extracted. Pause waits for the current archive; Force stop discards it.",
-                    ),
-                    Some(BatchState::Pausing) if extracting => (
-                        "Finishing the current archive",
-                        "Extraction pauses when this archive is done. Force stop discards it instead.",
+                        "Extracting archives".into(),
+                        "The queue is planned once every archive is extracted. Pause waits for the current archive; Force stop discards it.".into(),
                     ),
                     Some(BatchState::Paused) if extracting => (
-                        "Extraction is paused",
-                        "Resume to extract the remaining archives, or edit the setup.",
+                        "Extraction is paused".into(),
+                        "Resume to extract the remaining archives, or edit the setup.".into(),
                     ),
                     Some(BatchState::Ready) if failed_archives > 0 => (
-                        "Review your queue",
-                        "Some archives could not be extracted. Add missing passwords under Archive passwords, then Retry failed extracts them again; Start converts the rest.",
+                        "Review your queue".into(),
+                        "Some archives could not be extracted. Add missing passwords under Archive passwords, then Retry failed extracts them again; Start converts the rest.".into(),
                     ),
                     Some(BatchState::Finalizing) => (
-                        "Finalizing output",
-                        "Publishing converted files and cleaning temporary data.",
+                        "Finalizing output".into(),
+                        "Publishing converted files and cleaning temporary data.".into(),
                     ),
                     Some(BatchState::Running) => (
-                        "Batch in progress",
-                        "Pause finishes the current file first; Force stop discards it.",
-                    ),
-                    Some(BatchState::Pausing) => (
-                        "Finishing the current file",
-                        "The queue pauses when this file is done. Force stop discards it instead.",
+                        "Batch in progress".into(),
+                        "Pause finishes the files in progress first; Force stop discards them.".into(),
                     ),
                     Some(BatchState::Paused) => (
-                        "Your queue is paused",
-                        "Resume from the next pending file, or edit the setup.",
+                        "Your queue is paused".into(),
+                        "Resume from the next pending file, or edit the setup.".into(),
                     ),
                     Some(BatchState::Ready) => (
-                        "Review your queue",
-                        "Check the destinations, then start your batch.",
+                        "Review your queue".into(),
+                        "Check the destinations, then start your batch.".into(),
                     ),
                     Some(BatchState::Finished) => (
-                        "Batch finished",
-                        "Review the results below. Failed jobs can be retried.",
+                        "Batch finished".into(),
+                        "Review the results below. Failed jobs can be retried.".into(),
                     ),
                     _ if self.folders_ready() => (
-                        "Ready to scan",
-                        "Scan the source to preview the batch before converting.",
+                        "Ready to scan".into(),
+                        "Scan the source to preview the batch before converting.".into(),
                     ),
                     _ => (
-                        "Ready when you are",
-                        "Choose your folders, then scan to preview the batch.",
+                        "Ready when you are".into(),
+                        "Choose your folders, then scan to preview the batch.".into(),
                     ),
+                    },
                 };
                 let status = match state {
                     Some(state) => batch_label(state, extracting).1,
@@ -1251,17 +1391,23 @@ impl App {
                                 let (dot, _) =
                                     ui.allocate_exact_size(Vec2::splat(10.0), egui::Sense::hover());
                                 ui.painter().circle_filled(dot.center(), 4.5, status);
-                                ui.strong(title);
+                                // One line whatever the file name: a long one is cut, not
+                                // wrapped, so the bar keeps its height.
+                                ui.add(egui::Label::new(RichText::new(&title).strong()).truncate())
+                                    .on_hover_text(&title);
                             },
                         );
-                        ui.label(RichText::new(hint).size(12.0).color(MUTED));
+                        ui.add(
+                            egui::Label::new(RichText::new(&hint).size(12.0).color(MUTED))
+                                .truncate(),
+                        )
+                        .on_hover_text(&hint);
                     });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let action = Primary::of(state, self.can_edit());
-                        let label = action
-                            .label(self.running_job().and_then(|job| self.file_progress(job)));
+                        let label = action.label();
                         let clicked = tip(
-                            ui.add_enabled(action.enabled() && !self.pending, primary(&label)),
+                            ui.add_enabled(action.enabled() && !self.pending, primary(label)),
                             action.tooltip(),
                         )
                         .clicked();
@@ -1282,9 +1428,12 @@ impl App {
                                 FORCE_STOP_TIP,
                             )
                             .clicked()
-                            && let Some(job) = self.running_job()
                         {
-                            self.force_stop = Some(job.id);
+                            let running: Vec<_> =
+                                self.running_jobs().iter().map(|job| job.id).collect();
+                            if !running.is_empty() {
+                                self.force_stop = Some(running);
+                            }
                         }
                         if matches!(state, Some(BatchState::Ready | BatchState::Paused))
                             && tip(
@@ -1356,30 +1505,34 @@ impl App {
     /// Force stop discards work, so it asks first, naming the file. The window is in-app,
     /// so conversion and repaints continue while it is open.
     fn force_stop_prompt(&mut self, ctx: &egui::Context) {
-        let Some(asked) = self.force_stop else {
+        let Some(asked) = self.force_stop.clone() else {
             return;
         };
-        let running = self.running_job();
-        let running_id = running.map(|job| job.id);
-        let question = running.map(|job| {
-            force_stop_question(&filename(&job.input), job.step, self.file_progress(job))
-        });
-        let keep = match running.map(|job| job.kind) {
+        let running = self.running_jobs();
+        let running_ids: Vec<uuid::Uuid> = running.iter().map(|job| job.id).collect();
+        let question = match running[..] {
+            [] => None,
+            [job] => {
+                let (text, detail) =
+                    force_stop_question(&filename(&job.input), job.step, self.file_progress(job));
+                // An archive restarts from scratch too, but what is lost is its partial folder.
+                let detail = if job.kind == Kind::Archive {
+                    "Its partly extracted folder is removed, and the archive is extracted again from the start when you resume."
+                } else {
+                    detail
+                };
+                Some((text, detail.to_owned()))
+            }
+            ref many => {
+                let names: Vec<String> = many.iter().map(|job| filename(&job.input)).collect();
+                Some(force_stop_many(&names))
+            }
+        };
+        let keep = match running.first().map(|job| job.kind) {
             Some(Kind::Copy) => "Keep copying",
             Some(Kind::Archive) => "Keep extracting",
             _ => "Keep converting",
         };
-        // An archive restarts from scratch too, but what is lost is its partial folder.
-        let question = question.map(|(text, detail)| {
-            if running.is_some_and(|job| job.kind == Kind::Archive) {
-                (
-                    text,
-                    "Its partly extracted folder is removed, and the archive is extracted again from the start when you resume.",
-                )
-            } else {
-                (text, detail)
-            }
-        });
         let mut choice = None;
         if let Some((question, detail)) = &question {
             let modal = egui::Modal::new(egui::Id::new("force_stop_confirm"))
@@ -1387,7 +1540,7 @@ impl App {
                 .show(ctx, |ui| {
                     ui.set_width(440.0);
                     ui.label(RichText::new(question).size(16.0).strong());
-                    ui.label(RichText::new(*detail).size(13.0).color(MUTED));
+                    ui.label(RichText::new(detail).size(13.0).color(MUTED));
                     ui.add_space(10.0);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.add(primary(keep)).clicked() {
@@ -1406,7 +1559,7 @@ impl App {
                 choice = Some(false);
             }
         }
-        match force_stop_outcome(asked, running_id, choice) {
+        match force_stop_outcome(&asked, &running_ids, choice) {
             Prompt::Open => {}
             Prompt::Keep => self.force_stop = None,
             Prompt::Stop => {
@@ -1415,18 +1568,21 @@ impl App {
             }
             Prompt::Gone => {
                 self.force_stop = None;
-                let name = self
-                    .batch
-                    .as_ref()
-                    .and_then(|s| s.jobs.iter().find(|j| j.id == asked))
-                    .map(|job| filename(&job.input))
-                    .unwrap_or_default();
-                self.notice = Some((
-                    format!(
+                let names: Vec<String> = self.batch.as_ref().map_or(Vec::new(), |s| {
+                    s.jobs
+                        .iter()
+                        .filter(|j| asked.contains(&j.id))
+                        .map(|job| filename(&job.input))
+                        .collect()
+                });
+                let text = match &names[..] {
+                    [name] => format!(
                         "{name} finished before Force stop was confirmed. Nothing was stopped."
                     ),
-                    false,
-                ));
+                    _ => "The files finished before Force stop was confirmed. Nothing was stopped."
+                        .to_owned(),
+                };
+                self.notice = Some((text, false));
             }
         }
     }
@@ -1490,8 +1646,13 @@ impl App {
                     let done = completed + staged + counted(Some(&JobState::Failed(String::new())));
                     let running = self.running_job();
                     let live = running.and_then(|job| self.live_progress(job));
-                    // Count the running video's encoded fraction so long encodes move the bar.
-                    let partial = live.map_or(0.0, |p| p.fraction());
+                    // Count the encoded or copied share of the files in flight, so long
+                    // encodes and copies move the bar.
+                    let partial: f32 = self
+                        .running_jobs()
+                        .iter()
+                        .filter_map(|job| self.file_progress(job))
+                        .sum();
                     let progress = (done as f32 + partial) / queued.max(1) as f32;
                     ui.add(
                         egui::ProgressBar::new(progress)
@@ -1537,10 +1698,39 @@ impl App {
                                 Step::Convert => "Now converting",
                                 Step::Metadata => "Restoring recording date",
                             };
-                            let mut text = format!("{doing}: {}", filename(&job.input));
+                            let in_flight = self.running_jobs();
+                            let mut text = if in_flight.len() > 1 {
+                                // Several images or copies: how many, the limit, the latest.
+                                let verb = if current.kind == Kind::Copy {
+                                    "Copying"
+                                } else {
+                                    "Converting"
+                                };
+                                let mode = match self.limit {
+                                    Some((limit, true)) => format!(" · auto (limit {limit})"),
+                                    Some((limit, false)) => format!(" · limit {limit}"),
+                                    None => String::new(),
+                                };
+                                format!(
+                                    "{verb} {} files{mode} · {}",
+                                    in_flight.len(),
+                                    filename(&job.input)
+                                )
+                            } else {
+                                format!("{doing}: {}", filename(&job.input))
+                            };
                             if let Some(p) = live {
                                 text.push_str(&format!(" · {}", progress_text(&p)));
                             }
+                            let hover = if in_flight.len() > 1 {
+                                in_flight
+                                    .iter()
+                                    .map(|j| filename(&j.input))
+                                    .collect::<Vec<_>>()
+                                    .join("\n")
+                            } else {
+                                job.input.display().to_string()
+                            };
                             // Leave room for Show current right after the text.
                             let width = (ui.available_width() - 120.0).max(60.0);
                             ui.allocate_ui_with_layout(
@@ -1554,7 +1744,7 @@ impl App {
                                         )
                                         .truncate(),
                                     )
-                                    .on_hover_text(job.input.display().to_string());
+                                    .on_hover_text(hover);
                                 },
                             );
                             let show = egui::Button::new(
@@ -1722,7 +1912,7 @@ impl App {
     }
     /// The overview of the groups, or the files of the open group.
     fn queue(&mut self, ui: &mut egui::Ui) {
-        let live = self.progress;
+        let live = &self.progress;
         let spinning = self.spinning();
         let Some(batch) = &self.batch else {
             return;
@@ -1769,7 +1959,7 @@ impl App {
         let group = &overview.groups[open];
         // The header describes the whole group; the tab filters only the list below it.
         let status = activity.status(open, group, batch, Filter::All);
-        let active = activity.group() == Some(open);
+        let active = activity.is_active(open);
         let extracting = group.archive.and_then(|i| live_fraction(batch, live, i));
         let mut back = false;
         ui.horizontal(|ui| {
@@ -1898,18 +2088,18 @@ impl App {
                                     .on_hover_text(job.output.display().to_string());
                                 },
                             );
-                            spinner(ui, current == Some(job.id));
+                            // Every file in flight turns, and the last one between two files.
+                            let running = job.state == JobState::Running;
+                            spinner(ui, spinning && (running || current == Some(job.id)));
                             let (label, color) = job_label(job);
-                            match live
-                                .filter(|(id, _)| *id == job.id && job.state == JobState::Running)
-                            {
-                                Some((_, p)) => {
+                            match live.get(&job.id).filter(|_| running) {
+                                Some(p) => {
                                     let response = badge(
                                         ui,
                                         &format!("{label} {}", percent(p.fraction())),
                                         color,
                                     );
-                                    response.on_hover_text(progress_text(&p));
+                                    response.on_hover_text(progress_text(p));
                                 }
                                 None => {
                                     badge(ui, label, color);
@@ -2179,6 +2369,64 @@ const VAULT_SHARE_HINT: &str =
     r"To share the Python app's vault, choose its config\archive_passwords.json.";
 const AUTO_EXTRACT_TIP: &str = "Before planning, extract each archive directly in the source folder (not in subfolders) into the temporary workspace. Its files go to a folder named after the archive, which counts as a parent album for Re-organize and Rename; the archive itself is not copied. Needs 7-Zip. Encrypted archives are tried without a password, then with each password under Archive passwords.";
 
+const PARALLEL_TIP: &str = "How many images (or copies, with Convert off) are converted at the same time. Auto starts as many as the processors allow, takes fewer while other programs are busy or memory runs low, and more again afterwards. Running files are never stopped for this. Videos and archives always run one at a time. 1 converts one file after the other.";
+
+/// The text of the Parallel images choice.
+fn parallel_label(parallel: Parallel) -> String {
+    match parallel {
+        Parallel::Auto => "Auto (adaptive)".into(),
+        Parallel::Fixed(1) => "1 (one at a time)".into(),
+        Parallel::Fixed(n) => n.to_string(),
+    }
+}
+
+/// The Parallel images choice: Auto, or a fixed number from 1 to the logical processors (at
+/// most `Parallel::MAX_FIXED`). Returns whether it changed.
+fn parallel_setting(ui: &mut egui::Ui, parallel: &mut Parallel) -> bool {
+    let most = batch_mover::parallel::cores().clamp(1, usize::from(Parallel::MAX_FIXED)) as u8;
+    let before = *parallel;
+    ui.horizontal(|ui| {
+        tip(
+            ui.label(RichText::new("Parallel images").size(13.0)),
+            PARALLEL_TIP,
+        );
+        egui::ComboBox::from_id_salt("parallel_images")
+            .selected_text(parallel_label(*parallel))
+            .show_ui(ui, |ui| {
+                ui.selectable_value(parallel, Parallel::Auto, parallel_label(Parallel::Auto));
+                for n in 1..=most {
+                    let choice = Parallel::Fixed(n);
+                    ui.selectable_value(parallel, choice, parallel_label(choice));
+                }
+            })
+            .response
+            .on_hover_text(PARALLEL_TIP);
+    });
+    let hint = match *parallel {
+        Parallel::Auto => format!(
+            "Up to {} at once, fewer while other programs are busy.",
+            batch_mover::parallel::auto_max(batch_mover::parallel::cores())
+        ),
+        Parallel::Fixed(1) => "One file after the other, as in earlier versions.".into(),
+        Parallel::Fixed(n) => format!("Always {n} at once. Videos and archives run alone."),
+    };
+    ui.label(RichText::new(hint).size(12.0).color(MUTED));
+    *parallel != before
+}
+
+/// The Parallel images section title: the setting, and while a batch runs the limit in
+/// effect now, e.g. `Parallel images · Auto · now 8`.
+fn parallel_title(parallel: Parallel, running: Option<usize>) -> String {
+    let setting = match parallel {
+        Parallel::Auto => "Auto".to_owned(),
+        Parallel::Fixed(n) => n.to_string(),
+    };
+    match (parallel, running) {
+        (Parallel::Auto, Some(limit)) => format!("Parallel images · Auto · now {limit}"),
+        _ => format!("Parallel images · {setting}"),
+    }
+}
+
 /// The same tooltip whether or not the widget is enabled.
 fn tip(response: egui::Response, text: &str) -> egui::Response {
     response.on_hover_text(text).on_disabled_hover_text(text)
@@ -2213,16 +2461,16 @@ impl Primary {
     fn enabled(self) -> bool {
         !matches!(self, Self::Pausing | Self::Wait)
     }
-    /// `progress` is the current file's encoded fraction; only Pausing shows it.
-    fn label(self, progress: Option<f32>) -> String {
-        match (self, progress) {
-            (Self::Scan, _) => "Scan folders".into(),
-            (Self::Start, _) => "▶ Start".into(),
-            (Self::Resume, _) => "▶ Resume".into(),
-            (Self::Pause, _) => "⏸ Pause".into(),
-            (Self::Pausing, Some(p)) => format!("⏸ Pausing… {}", percent(p)),
-            (Self::Pausing, None) => "⏸ Pausing…".into(),
-            (Self::Wait, _) => "Please wait…".into(),
+    /// The same width in every state (the button's minimum size), so the bar does not move
+    /// when it changes. What Pausing waits for is in the status line (`pausing_text`).
+    fn label(self) -> &'static str {
+        match self {
+            Self::Scan => "Scan folders",
+            Self::Start => "▶ Start",
+            Self::Resume => "▶ Resume",
+            Self::Pause => "⏸ Pause",
+            Self::Pausing => "⏸ Pausing…",
+            Self::Wait => "Please wait…",
         }
     }
     fn tooltip(self) -> &'static str {
@@ -2230,11 +2478,67 @@ impl Primary {
             Self::Scan => "Preview the batch from the source folder. Nothing is converted yet.",
             Self::Start => "Start converting the queue.",
             Self::Resume => "Continue with the next pending file.",
-            Self::Pause => "Pause after the current file finishes. Nothing is lost.",
+            Self::Pause => "Pause after the files in progress finish. Nothing is lost.",
             Self::Pausing => {
-                "Waiting for the current file to finish, then the queue pauses. Force stop discards it instead."
+                "Pause lets the files in progress finish first, so nothing is lost; a video can take minutes. Force stop discards them instead, and they restart from the beginning when you resume."
             }
             Self::Wait => "Waiting for the current action to finish.",
+        }
+    }
+}
+
+/// What a click asked the engine for, until the engine answers (`App::shown_state`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Requested {
+    Pause,
+}
+
+/// A file the pause waits for.
+struct PausingFile {
+    name: String,
+    kind: Kind,
+    step: Step,
+    /// Its encoded, copied or extracted share, when known (not for an image or the remux).
+    progress: Option<f32>,
+}
+
+/// The action bar's title and hint while pausing: which file the pause waits for and what
+/// Force stop would cost, e.g. `Pausing · waiting for clip.mp4 to finish (42%)`, or
+/// `Pausing · finishing 8 files` while several run.
+fn pausing_text(files: &[PausingFile], combined: Option<f32>) -> (String, String) {
+    match files {
+        [] => (
+            "Pausing".into(),
+            "The queue pauses as soon as the engine has stopped starting files.".into(),
+        ),
+        [file] => {
+            let share = file
+                .progress
+                .map(|p| format!(" ({})", percent(p)))
+                .unwrap_or_default();
+            match (file.kind, file.step) {
+                (Kind::Archive, _) => (
+                    format!("Pausing · waiting for {} to finish extracting{share}", file.name),
+                    "Force stop discards its partly extracted folder; it is extracted again from the start when you resume.".into(),
+                ),
+                (_, Step::Metadata) => (
+                    format!("Pausing · waiting for {} to finish (restoring its recording date)", file.name),
+                    "Force stop keeps the encoded video; only the date restore runs again when you resume.".into(),
+                ),
+                _ => (
+                    format!("Pausing · waiting for {} to finish{share}", file.name),
+                    "Force stop discards it; it restarts from the beginning when you resume.".into(),
+                ),
+            }
+        }
+        many => {
+            let share = combined
+                .map(|p| format!(" ({})", percent(p)))
+                .unwrap_or_default();
+            (
+                format!("Pausing · finishing {} files{share}", many.len()),
+                "The queue pauses when they are done. Force stop discards them; they restart from the beginning when you resume.".into(),
+            )
         }
     }
 }
@@ -2263,6 +2567,24 @@ fn force_stop_question(name: &str, step: Step, progress: Option<f32>) -> (String
     }
 }
 
+/// The Force stop confirmation for several files: how many, up to three names, and what
+/// stopping costs.
+fn force_stop_many(names: &[String]) -> (String, String) {
+    let shown = names.iter().take(3).cloned().collect::<Vec<_>>().join(", ");
+    let more = names.len().saturating_sub(3);
+    let listed = if more > 0 {
+        format!("{shown} and {more} more")
+    } else {
+        shown
+    };
+    (
+        format!("Force stop {} files?", names.len()),
+        format!(
+            "{listed}: their progress is discarded, and they restart from the beginning when you resume."
+        ),
+    )
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum Prompt {
     /// Still waiting for an answer.
@@ -2275,13 +2597,20 @@ enum Prompt {
     /// confirmed in the same frame, because it would hit a file the user did not name.
     Gone,
 }
-/// `choice` is this frame's answer: `Some(true)` for Force stop, `Some(false)` to keep.
+/// `asked` ran when Force stop was clicked, `running` runs now; `choice` is this frame's
+/// answer: `Some(true)` for Force stop, `Some(false)` to keep. One file asked about must
+/// still run. Several image or copy files end and start all the time, so the window lists
+/// the files running now and stops those; it is gone once nothing runs.
 fn force_stop_outcome(
-    asked: uuid::Uuid,
-    running: Option<uuid::Uuid>,
+    asked: &[uuid::Uuid],
+    running: &[uuid::Uuid],
     choice: Option<bool>,
 ) -> Prompt {
-    if running != Some(asked) {
+    let current = match asked {
+        [one] => running.contains(one),
+        _ => !running.is_empty(),
+    };
+    if !current {
         return Prompt::Gone;
     }
     match choice {
@@ -2529,21 +2858,20 @@ fn status_chip(status: Status, extracting: Option<f32>) -> (String, Color32) {
 /// The live share of the job at `index`, while it runs its conversion, copy or extraction.
 fn live_fraction(
     batch: &Session,
-    live: Option<(uuid::Uuid, VideoProgress)>,
+    live: &HashMap<uuid::Uuid, VideoProgress>,
     index: usize,
 ) -> Option<f32> {
     let job = &batch.jobs[index];
-    live.filter(|(id, _)| {
-        *id == job.id && job.state == JobState::Running && job.step == Step::Convert
-    })
-    .map(|(_, p)| p.fraction())
+    (job.state == JobState::Running && job.step == Step::Convert)
+        .then(|| live.get(&job.id).map(|p| p.fraction()))
+        .flatten()
 }
 /// The bar, count and status of a group row under `filter`.
 fn group_progress(
     batch: &Session,
     group: &Group,
     filter: Filter,
-    live: Option<(uuid::Uuid, VideoProgress)>,
+    live: &HashMap<uuid::Uuid, VideoProgress>,
 ) -> (f32, String, Status, Option<f32>) {
     let counts = group.counts(filter);
     let status = group.status(batch, filter);
@@ -2552,10 +2880,15 @@ fn group_progress(
         Status::Extracting => extracting.unwrap_or(0.0),
         _ if counts.total == 0 => 0.0,
         _ => {
-            let partial = counts
-                .running
-                .and_then(|i| live_fraction(batch, live, i))
-                .unwrap_or(0.0);
+            // The shares of its files in flight; most groups have none or a few.
+            let partial: f32 = if counts.in_flight == 0 {
+                0.0
+            } else {
+                group
+                    .filtered(batch, filter)
+                    .filter_map(|i| live_fraction(batch, live, i))
+                    .sum()
+            };
             let failed = counts.failed.min(counts.total);
             ((counts.done() + failed) as f32 + partial) / counts.total as f32
         }
@@ -2585,7 +2918,7 @@ struct Shown<'a> {
     overview: &'a Overview,
     activity: &'a Activity,
     filter: Filter,
-    live: Option<(uuid::Uuid, VideoProgress)>,
+    live: &'a HashMap<uuid::Uuid, VideoProgress>,
     /// The active row's spinner turns.
     spinning: bool,
 }
@@ -2632,8 +2965,6 @@ fn group_list(ui: &mut egui::Ui, shown: &Shown, height: f32) -> Option<groups::K
         ui.add_space(30.0);
         return None;
     }
-    // Held between two files, so the highlight does not blink (`groups::Activity`).
-    let active = activity.group();
     let mut clicked = None;
     egui::ScrollArea::vertical()
         .id_salt("group_list")
@@ -2641,7 +2972,9 @@ fn group_list(ui: &mut egui::Ui, shown: &Shown, height: f32) -> Option<groups::K
         .show_rows(ui, 64.0, rows.len(), |ui, range| {
             for row in range {
                 let group = &overview.groups[rows[row]];
-                let active = active == Some(rows[row]);
+                // Every group with a file in flight; held between two files, so the
+                // highlight does not blink (`groups::Activity`).
+                let active = activity.is_active(rows[row]);
                 let (fraction, count, _, extracting) = group_progress(batch, group, filter, live);
                 let status = activity.status(rows[row], group, batch, filter);
                 let (label, color) = status_chip(status, extracting);
@@ -2893,17 +3226,17 @@ mod tests {
         assert_eq!(group_badge(a.kind).0, "DIR");
         assert_eq!(group_badge(photos.kind).0, "ARC");
         // Done, failed and half of the running video out of four files.
-        let live = Some((s.jobs[3].id, half));
-        let (fraction, count, status, _) = group_progress(&s, a, Filter::All, live);
+        let live = HashMap::from([(s.jobs[3].id, half)]);
+        let (fraction, count, status, _) = group_progress(&s, a, Filter::All, &live);
         assert!((fraction - 2.5 / 4.0).abs() < 1e-6, "{fraction}");
         assert_eq!((count.as_str(), status), ("1/4", Status::Converting));
-        let (_, count, _, _) = group_progress(&s, a, Filter::Failed, live);
+        let (_, count, _, _) = group_progress(&s, a, Filter::Failed, &live);
         assert_eq!(count, "1 failed");
-        let (_, count, _, _) = group_progress(&s, a, Filter::Videos, live);
+        let (_, count, _, _) = group_progress(&s, a, Filter::Videos, &live);
         assert_eq!(count, "0/1");
         // The archive being extracted shows the extracted share.
-        let live = Some((s.jobs[0].id, half));
-        let (fraction, count, status, extracting) = group_progress(&s, photos, Filter::All, live);
+        let live = HashMap::from([(s.jobs[0].id, half)]);
+        let (fraction, count, status, extracting) = group_progress(&s, photos, Filter::All, &live);
         assert_eq!((fraction, count.as_str()), (0.5, ""));
         assert_eq!(
             status_chip(status, extracting),
@@ -2912,7 +3245,7 @@ mod tests {
         s.jobs[0].state = JobState::Failed("encrypted".into());
         s.jobs[0].failure = Some(ArchiveFailure::PasswordRequired);
         let o = Overview::new(&s);
-        let (_, _, status, _) = group_progress(&s, &o.groups[1], Filter::All, None);
+        let (_, _, status, _) = group_progress(&s, &o.groups[1], Filter::All, &HashMap::new());
         assert_eq!(
             status_chip(status, None),
             ("Password required".to_owned(), RED)
@@ -2951,6 +3284,7 @@ mod tests {
                 keep_modified_time: false,
                 sound: SoundSettings::default(),
                 shutdown: ShutdownSettings::default(),
+                parallel: Parallel::default(),
             },
             state: BatchState::Running,
             jobs,
@@ -3019,17 +3353,116 @@ mod tests {
         ];
         for (state, can_edit, action, label, enabled) in cases {
             assert_eq!(Primary::of(state, can_edit), action, "{state:?}");
-            assert_eq!(action.label(None), label);
+            assert_eq!(action.label(), label);
             assert_eq!(action.enabled(), enabled);
             assert!(!action.tooltip().is_empty());
         }
     }
 
     #[test]
-    fn only_pausing_shows_the_current_file_progress() {
-        // Rounded like the queue's "Converting 42%" badge, so both show the same number.
-        assert_eq!(Primary::Pausing.label(Some(0.416)), "⏸ Pausing… 42%");
-        assert_eq!(Primary::Pause.label(Some(0.42)), "⏸ Pause");
+    fn pausing_names_what_it_waits_for_in_the_status_line() {
+        let file = |name: &str, kind, step, progress| PausingFile {
+            name: name.into(),
+            kind,
+            step,
+            progress,
+        };
+        // A video: its name and progress, rounded like the queue's "Converting 42%" badge.
+        let (title, hint) = pausing_text(
+            &[file(
+                "ORGE_女巫 (4).mp4",
+                Kind::Video,
+                Step::Convert,
+                Some(0.416),
+            )],
+            Some(0.416),
+        );
+        assert_eq!(
+            title,
+            "Pausing · waiting for ORGE_女巫 (4).mp4 to finish (42%)"
+        );
+        assert!(hint.starts_with("Force stop discards it") && hint.contains("beginning"));
+        // An image has no progress; the remux keeps the encode.
+        let (title, _) = pausing_text(&[file("a.jpg", Kind::Image, Step::Convert, None)], None);
+        assert_eq!(title, "Pausing · waiting for a.jpg to finish");
+        let (title, hint) = pausing_text(&[file("v.mp4", Kind::Video, Step::Metadata, None)], None);
+        assert!(title.contains("restoring its recording date"));
+        assert!(hint.contains("keeps the encoded video"));
+        let (title, _) = pausing_text(
+            &[file("x.7z", Kind::Archive, Step::Convert, Some(0.5))],
+            None,
+        );
+        assert_eq!(
+            title,
+            "Pausing · waiting for x.7z to finish extracting (50%)"
+        );
+        // Several: how many, with their combined share when known.
+        let images: Vec<_> = (0..8)
+            .map(|i| file(&format!("{i}.jpg"), Kind::Image, Step::Convert, None))
+            .collect();
+        assert_eq!(pausing_text(&images, None).0, "Pausing · finishing 8 files");
+        assert_eq!(
+            pausing_text(&images[..3], Some(0.5)).0,
+            "Pausing · finishing 3 files (50%)"
+        );
+        assert_eq!(pausing_text(&[], None).0, "Pausing");
+        // The button keeps one label, so the bar does not move.
+        assert_eq!(Primary::Pausing.label(), "⏸ Pausing…");
+    }
+
+    #[test]
+    fn the_parallel_title_shows_the_limit_in_effect_while_running() {
+        assert_eq!(
+            parallel_title(Parallel::Auto, Some(8)),
+            "Parallel images · Auto · now 8"
+        );
+        assert_eq!(
+            parallel_title(Parallel::Auto, None),
+            "Parallel images · Auto"
+        );
+        assert_eq!(
+            parallel_title(Parallel::Fixed(4), Some(4)),
+            "Parallel images · 4"
+        );
+    }
+
+    #[test]
+    fn copies_in_flight_add_their_shares_to_the_group_row() {
+        let job = |output: &str, state| Job {
+            id: uuid::Uuid::new_v4(),
+            input: PathBuf::from("C:/in").join(output),
+            output: PathBuf::from("C:/out").join(output),
+            staging: PathBuf::from("C:/temp/x"),
+            kind: Kind::Copy,
+            state,
+            source_size: 1,
+            source_modified: 1,
+            step: Step::Convert,
+            creation_time: None,
+            archive: None,
+            failure: None,
+            volumes: Vec::new(),
+            attempts: 0,
+        };
+        let s = session_of(vec![
+            job("A/1.bin", JobState::Running),
+            job("A/2.bin", JobState::Running),
+            job("A/3.bin", JobState::Pending),
+            job("A/4.bin", JobState::Completed),
+        ]);
+        let share = |percent| VideoProgress {
+            task: 1,
+            tasks: 1,
+            percent,
+            fps: None,
+            avg_fps: None,
+            eta_seconds: None,
+        };
+        let live = HashMap::from([(s.jobs[0].id, share(50.0)), (s.jobs[1].id, share(25.0))]);
+        let o = Overview::new(&s);
+        let (fraction, count, status, _) = group_progress(&s, &o.groups[0], Filter::All, &live);
+        assert!((fraction - 1.75 / 4.0).abs() < 1e-6, "{fraction}");
+        assert_eq!((count.as_str(), status), ("1/4", Status::Copying));
     }
 
     #[test]
@@ -3040,6 +3473,17 @@ mod tests {
         assert!(detail.contains("restarts from the beginning"));
         let (question, _) = force_stop_question("photo.jpg", Step::Convert, None);
         assert_eq!(question, "Force stop photo.jpg?");
+        // Several files: how many, and up to three names.
+        let names: Vec<String> = (1..=5).map(|n| format!("photo {n}.jpg")).collect();
+        let (question, detail) = force_stop_many(&names);
+        assert_eq!(question, "Force stop 5 files?");
+        assert!(
+            detail.starts_with("photo 1.jpg, photo 2.jpg, photo 3.jpg and 2 more: "),
+            "{detail}"
+        );
+        assert!(detail.contains("restart from the beginning"));
+        let (_, detail) = force_stop_many(&names[..2]);
+        assert!(detail.starts_with("photo 1.jpg, photo 2.jpg: "), "{detail}");
         // A stopped remux keeps the encode, so the text must not claim a full restart.
         let (_, detail) = force_stop_question("clip.mp4", Step::Metadata, Some(1.0));
         assert!(detail.contains("encoded video is kept"));
@@ -3050,21 +3494,26 @@ mod tests {
     fn force_stop_is_sent_only_after_confirming_while_the_named_file_still_runs() {
         let asked = uuid::Uuid::new_v4();
         let other = uuid::Uuid::new_v4();
-        assert_eq!(force_stop_outcome(asked, Some(asked), None), Prompt::Open);
+        let one = [asked];
+        assert_eq!(force_stop_outcome(&one, &[asked], None), Prompt::Open);
         assert_eq!(
-            force_stop_outcome(asked, Some(asked), Some(false)),
+            force_stop_outcome(&one, &[asked], Some(false)),
             Prompt::Keep
         );
+        assert_eq!(force_stop_outcome(&one, &[asked], Some(true)), Prompt::Stop);
+        // The file finished (paused, or the next file started) before the answer.
+        assert_eq!(force_stop_outcome(&one, &[], Some(true)), Prompt::Gone);
+        assert_eq!(force_stop_outcome(&one, &[other], Some(true)), Prompt::Gone);
+        assert_eq!(force_stop_outcome(&one, &[other], None), Prompt::Gone);
+        // Several images: files end and start meanwhile; the window lists and stops the
+        // files running at the answer, and is gone only once none runs.
+        let several = [asked, other];
+        let third = uuid::Uuid::new_v4();
         assert_eq!(
-            force_stop_outcome(asked, Some(asked), Some(true)),
+            force_stop_outcome(&several, &[other, third], Some(true)),
             Prompt::Stop
         );
-        // The file finished (paused, or the next file started) before the answer.
-        assert_eq!(force_stop_outcome(asked, None, Some(true)), Prompt::Gone);
-        assert_eq!(
-            force_stop_outcome(asked, Some(other), Some(true)),
-            Prompt::Gone
-        );
-        assert_eq!(force_stop_outcome(asked, Some(other), None), Prompt::Gone);
+        assert_eq!(force_stop_outcome(&several, &[third], None), Prompt::Open);
+        assert_eq!(force_stop_outcome(&several, &[], Some(true)), Prompt::Gone);
     }
 }

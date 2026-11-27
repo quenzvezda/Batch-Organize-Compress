@@ -124,6 +124,109 @@ fn write(output: &Path, jpeg: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// What an image header says, read without decoding (`probe`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Header {
+    pub width: u32,
+    pub height: u32,
+    /// Bytes per pixel of the decoder's own output before the RGBX conversion: 4 for a
+    /// JPEG (zune-jpeg decodes to RGBA), channels × bytes per channel for PNG, 4 for GIF
+    /// and BMP.
+    pub bytes_per_pixel: u32,
+}
+
+/// Read the dimensions from the header of a JPEG, PNG, GIF or BMP: a few hundred bytes, or
+/// for a JPEG its segment headers up to the frame header (EXIF and other segments are
+/// skipped with a seek, not read). Used to estimate a conversion's memory before it starts.
+pub fn probe(path: &Path) -> Result<Header> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = std::io::BufReader::with_capacity(4096, File::open(path)?);
+    let mut start = [0u8; 30];
+    let n = file.read(&mut start)?;
+    let start = &start[..n];
+    let be32 = |b: &[u8]| u32::from_be_bytes([b[0], b[1], b[2], b[3]]);
+    let le32 = |b: &[u8]| u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+    if start.len() >= 26 && start.starts_with(b"\x89PNG\r\n\x1a\n") && &start[12..16] == b"IHDR" {
+        let (depth, color) = (u32::from(start[24]), start[25]);
+        let channels = match color {
+            0 => 1,
+            2 => 3,
+            3 => 1,
+            4 => 2,
+            _ => 4,
+        };
+        return Ok(Header {
+            width: be32(&start[16..]),
+            height: be32(&start[20..]),
+            bytes_per_pixel: (channels * depth.max(8) / 8).max(1),
+        });
+    }
+    if start.len() >= 10 && (start.starts_with(b"GIF87a") || start.starts_with(b"GIF89a")) {
+        return Ok(Header {
+            width: u32::from(u16::from_le_bytes([start[6], start[7]])),
+            height: u32::from(u16::from_le_bytes([start[8], start[9]])),
+            bytes_per_pixel: 4,
+        });
+    }
+    if start.len() >= 26 && start.starts_with(b"BM") {
+        return Ok(Header {
+            width: le32(&start[18..]),
+            height: (le32(&start[22..]) as i32).unsigned_abs(),
+            bytes_per_pixel: 4,
+        });
+    }
+    ensure!(
+        start.starts_with(&[0xFF, 0xD8]),
+        "cannot identify image file '{}'",
+        path.display()
+    );
+    file.seek(SeekFrom::Start(2))?;
+    loop {
+        let mut marker = [0u8; 2];
+        file.read_exact(&mut marker)?;
+        if marker[0] != 0xFF {
+            bail!("No JPEG frame header in '{}'", path.display());
+        }
+        match marker[1] {
+            0xFF => {
+                file.seek(SeekFrom::Current(-1))?; // A fill byte.
+                continue;
+            }
+            0x01 | 0xD0..=0xD7 => continue,
+            _ => {}
+        }
+        let mut length = [0u8; 2];
+        file.read_exact(&mut length)?;
+        let length = u16::from_be_bytes(length);
+        ensure!(length >= 2, "Invalid JPEG segment in '{}'", path.display());
+        // Every SOF marker except DHT (C4), JPG (C8) and DAC (CC).
+        if matches!(marker[1], 0xC0..=0xCF) && !matches!(marker[1], 0xC4 | 0xC8 | 0xCC) {
+            let mut frame = [0u8; 5];
+            file.read_exact(&mut frame)?;
+            return Ok(Header {
+                width: u32::from(u16::from_be_bytes([frame[3], frame[4]])),
+                height: u32::from(u16::from_be_bytes([frame[1], frame[2]])),
+                bytes_per_pixel: 4,
+            });
+        }
+        ensure!(
+            marker[1] != 0xDA,
+            "No JPEG frame header in '{}'",
+            path.display()
+        );
+        file.seek(SeekFrom::Current(i64::from(length) - 2))?;
+    }
+}
+
+/// Estimated peak memory of converting an image of `file_bytes` with this header: the file
+/// read into memory, the decoder's output, and as much again for the RGBX buffer and the
+/// resize steps that exist alongside it, plus 16 MiB for the encoder and the thread. A
+/// 6000×4000 JPEG gives 218 MiB; its measured peak working set was about 195 MB.
+pub fn memory_estimate(file_bytes: u64, header: &Header) -> u64 {
+    let pixels = u64::from(header.width) * u64::from(header.height);
+    file_bytes + pixels * (u64::from(header.bytes_per_pixel) + 4) + (16 << 20)
+}
+
 /// 8-bit pixels with four bytes each: R, G, B and a fourth byte that nothing reads. Keeping
 /// four bytes lets an RGBA source go through without a copy and fast_image_resize use its
 /// U8x4 kernels; the fourth byte never influences R, G or B (see `resize`).
@@ -866,6 +969,77 @@ mod tests {
             .unwrap();
         let (_, output) = run(&path, MAX).unwrap();
         assert_near(decoded(&output).get_pixel(36, 10), [220, 20, 140]);
+    }
+    #[test]
+    fn probe_reads_the_dimensions_from_the_header_alone() {
+        let root = tempfile::tempdir().unwrap();
+        let header = |name: &str| probe(&root.path().join(name)).unwrap();
+        let rgb = halves(40, 20, [10, 200, 30], [220, 20, 140]);
+        // A JPEG with a large APP segment before its frame header, skipped with a seek.
+        save_jpeg(
+            &root.path().join("a.jpg"),
+            (40, 20),
+            rgb.as_raw(),
+            jpeg_encoder::ColorType::Rgb,
+            |e| e.add_app_segment(2, vec![7; 60_000]).unwrap(),
+        );
+        assert_eq!(
+            header("a.jpg"),
+            Header {
+                width: 40,
+                height: 20,
+                bytes_per_pixel: 4
+            }
+        );
+        let rgba16: Vec<u8> = vec![9; 8 * 6 * 8];
+        save_png(
+            &root.path().join("b.png"),
+            8,
+            6,
+            &rgba16,
+            image::ExtendedColorType::Rgba16,
+        );
+        assert_eq!(
+            (header("b.png").width, header("b.png").bytes_per_pixel),
+            (8, 8)
+        );
+        save_png(
+            &root.path().join("c.png"),
+            5,
+            3,
+            &[1; 15],
+            image::ExtendedColorType::L8,
+        );
+        assert_eq!(
+            header("c.png"),
+            Header {
+                width: 5,
+                height: 3,
+                bytes_per_pixel: 1
+            }
+        );
+        image::codecs::bmp::BmpEncoder::new(&mut File::create(root.path().join("d.bmp")).unwrap())
+            .write_image(rgb.as_raw(), 40, 20, image::ExtendedColorType::Rgb8)
+            .unwrap();
+        assert_eq!((header("d.bmp").width, header("d.bmp").height), (40, 20));
+        let mut gif =
+            image::codecs::gif::GifEncoder::new(File::create(root.path().join("e.gif")).unwrap());
+        gif.encode_frames([image::Frame::new(RgbaImage::new(24, 16))])
+            .unwrap();
+        drop(gif);
+        assert_eq!((header("e.gif").width, header("e.gif").height), (24, 16));
+        fs::write(root.path().join("f.png"), b"not an image").unwrap();
+        assert!(probe(&root.path().join("f.png")).is_err());
+        // 6000×4000 from a 10 MB file: about 209 MiB.
+        let estimate = memory_estimate(
+            10_000_000,
+            &Header {
+                width: 6000,
+                height: 4000,
+                bytes_per_pixel: 4,
+            },
+        );
+        assert_eq!(estimate >> 20, 208);
     }
     #[test]
     fn an_animated_gif_gives_its_first_frame() {

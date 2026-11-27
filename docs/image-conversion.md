@@ -160,14 +160,48 @@ enabled.
 
 ## Engine integration and diagnostics
 
-An image job runs on a worker thread in the same converter slot as a copy: Pause waits
-for the current image, Force stop sets `cancel`, waits for the current step to finish,
-removes the partial staging file and requeues the job; app close does the same and a
-restored queue converts the image again from the start. Staging, publication, checkpoints
+Each image job runs on its own worker thread at below-normal priority, and several run at
+once up to the parallel limit (see
+[rust-engine.md](rust-engine.md#parallel-image-and-copy-jobs)): Pause waits for the images
+in flight, Force stop sets `cancel` on all of them, waits for their current steps to finish,
+removes the partial staging files and requeues the jobs; app close does the same and a
+restored queue converts those images again from the start. Before an image starts,
+`probe` reads its dimensions from the header and `memory_estimate` gives the memory the
+budget counts for it. Staging, publication, checkpoints
 and Keep original modified time are unchanged. `job_started` has null `converter_pid`
 and `executable`; `conversion_staged` has an `image` object with the format, source and
 output sizes, bytes, EXIF length, `huffman_optimized` and `read_ms`, `decode_ms`,
 `resize_ms`, `encode_ms`, `write_ms` (see [debugging.md](debugging.md)).
+
+## Parallel conversion
+
+`convert` keeps no global state, so images convert side by side, one thread each. Benchmark
+on a 6-core/12-thread i5-12400F with 32 GB, release build, inputs in the OS cache, Resume to
+Finished (finalization included); the photo-like inputs are generated (smooth colour fields,
+texture and noise; JPEG quality 92, about 2.1 MB per 3000×2000 file):
+
+| Batch | Before (`d0c149e`, sequential) | Fixed 1 | Fixed 8 | Auto |
+| --- | --- | --- | --- | --- |
+| 8 real photos of `input/` (copied) | 2.18 s | 1.29 s | 0.50 s | 0.49 s |
+| 300 × 640×480 PNG | 151.3 s | 3.62 s | 1.02 s | 1.13 s |
+| 2000 × 640×480 PNG | ≈ 90 min (estimated) | 19.8 s | 5.4 s | 5.0 s |
+| 300 × 3000×2000 JPEG | 155.6 s | 24.5 s | 4.7 s | 4.3 s |
+| 2000 × 3000×2000 JPEG | ≈ 90 min (estimated) | 162.8 s | 31.2 s | 27.1 s |
+
+Share of the batch spent writing checkpoints:
+
+| Batch | Before | After (Auto) |
+| --- | --- | --- |
+| 300 small PNG | 72 % (906 writes × 120 ms) | 2 % (5 writes, 24 ms) |
+| 2000 small PNG | ≈ 97 % (850 ms per write) | 0.9 % (10 writes, 51 ms) |
+| 300 large JPEG | 72 % (906 writes × 123 ms) | 0.4 % (9 writes, 17 ms) |
+| 2000 large JPEG | ≈ 97 % | 0.5 % (32 writes, 151 ms) |
+
+Most of the gain at Fixed 1 is the checkpoint: before, each file cost three full writes of
+the pretty-printed session plus up to two 50 ms polls. The 2000-file runs before were stopped
+after 150 s (84 and 85 files, 1.8 s per file) and extrapolated. Auto used up to 10–11
+threads; with 6 physical cores, Auto over Fixed 1 is 5.7–6.0× on large JPEGs and 3.2–3.9× on
+small PNGs, whose finalization (about 2 s for 2000 hard links) does not run in parallel.
 
 ## Re-checking parity with Pillow
 

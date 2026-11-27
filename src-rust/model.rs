@@ -50,10 +50,29 @@ pub struct Config {
     /// Absent from sessions written before shutdown support; those load with it off.
     #[serde(default)]
     pub shutdown: ShutdownSettings,
+    /// How many image and copy jobs run at once. Sessions written before parallel
+    /// conversion load with Auto.
+    #[serde(default)]
+    pub parallel: Parallel,
 }
 
 fn converting() -> bool {
     true
+}
+
+/// How many image and copy jobs may run at the same time (`crate::parallel`). Videos,
+/// metadata remuxes and archives always run alone.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Parallel {
+    /// A limit that follows the load of other programs and the free memory.
+    #[default]
+    Auto,
+    /// Exactly this many (at least 1; 1 is the sequential behaviour of earlier versions).
+    Fixed(u8),
+}
+impl Parallel {
+    /// The highest fixed number the setting offers.
+    pub const MAX_FIXED: u8 = 32;
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -372,6 +391,12 @@ mod tests {
         assert!(config.ffprobe.to_string_lossy().contains("ffprobe"));
         assert!(config.ffmpeg.to_string_lossy().contains("ffmpeg"));
         assert!(config.convert); // Older sessions always converted.
+        assert_eq!(config.parallel, Parallel::Auto);
+        let fixed: Config = serde_json::from_value(serde_json::json!({
+            "input":"C:/in","output":"C:/out","handbrake":"","preset":"","quality":85,
+            "resolution":[2000,2000],"reorganize":false,"rename":false,"parallel":{"Fixed":4}}))
+        .unwrap();
+        assert_eq!(fixed.parallel, Parallel::Fixed(4));
     }
     #[test]
     fn sessions_from_the_pillow_worker_load_and_are_saved_without_python() {

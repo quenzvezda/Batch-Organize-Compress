@@ -6,15 +6,22 @@ use std::{
     path::Path,
 };
 
-pub fn save(session: &Session, path: &Path) -> Result<()> {
+/// Write the checkpoint atomically: a flushed temporary file beside it replaces it. Compact
+/// JSON through a 64 KiB buffer; serde_json writes every token separately, and unbuffered
+/// that was one system call each (830 ms for 2000 jobs, 9 ms buffered; see
+/// docs/rust-engine.md#checkpoints). Returns the bytes written.
+pub fn save(session: &Session, path: &Path) -> Result<u64> {
     let parent = path.parent().context("Session needs a parent folder")?;
     fs::create_dir_all(parent)?;
-    let mut temp = tempfile::NamedTempFile::new_in(parent)?;
-    serde_json::to_writer_pretty(&mut temp, session)?;
-    temp.flush()?;
+    let temp = tempfile::NamedTempFile::new_in(parent)?;
+    let mut writer = std::io::BufWriter::with_capacity(1 << 16, temp);
+    serde_json::to_writer(&mut writer, session)?;
+    writer.flush()?;
+    let temp = writer.into_inner().map_err(|e| e.into_error())?;
     temp.as_file().sync_all()?;
+    let bytes = temp.as_file().metadata()?.len();
     temp.persist(path).map_err(|e| e.error)?;
-    Ok(())
+    Ok(bytes)
 }
 
 pub fn load(path: &Path) -> Result<Session> {

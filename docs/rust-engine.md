@@ -62,29 +62,32 @@ external media tools.
   Sources are preserved. Natural order follows natsort's default key, as the legacy
   modules sort. All eight Convert/Re-organize/Rename combinations are compared against
   the actual legacy Python Re-organize/Rename functions using disposable fixtures.
-- Images are converted in the app by `image_convert::convert` on a worker thread in
-  the converter slot, like a copy: decode, Pillow-compatible RGB conversion and
-  `thumbnail` resize, JPEG with the source's EXIF, written only to the supplied staging
-  file and flushed. Details and the measured parity with the former Pillow worker are in
+- Images are converted in the app by `image_convert::convert` on worker threads, like
+  copies: decode, Pillow-compatible RGB conversion and `thumbnail` resize, JPEG with the
+  source's EXIF, written only to the supplied staging file and flushed. Several images or
+  copies run at once (see [Parallel image and copy jobs](#parallel-image-and-copy-jobs)).
+  Details and the measured parity with the former Pillow worker are in
   [image-conversion.md](image-conversion.md).
 - Rust invokes HandBrakeCLI directly with the supplied input, staging path and
   named preset. Separate threads continuously drain its stdout and stderr into a
   bounded diagnostic buffer so a full pipe does not block encoding.
-- **Pause** enters Pausing, finishes the active conversion (including the date
-  remux), writes its checkpoint, then enters Paused. No new job is scheduled in that
+- **Pause** enters Pausing, finishes every job in flight (a video including its date
+  remux), writes the checkpoint, then enters Paused. No new job is scheduled in that
   state. Nothing is lost.
 - **Force stop** (engine command `StopAndRequeue`, logged as `stop_requeue`) asks for
-  confirmation, then terminates/reaps the process (or, for an image or a copy, stops the
-  worker thread after its current step or buffer), removes its partial staging file and
-  requeues the job; the batch becomes Paused. Normal window close performs the same
-  cleanup and saves.
+  confirmation, then stops every job in flight: it terminates/reaps a process, and asks all
+  image and copy workers to stop at once (each ends after its current step or buffer),
+  removes their partial staging files and requeues the jobs; the batch becomes Paused.
+  Normal window close performs the same cleanup and saves.
 - Windows converters are assigned to a kill-on-close Job Object. This closes the
   process group if the owning host exits. There is still a short spawn-to-assignment
   window; this first version does not claim atomic process creation/assignment.
 - The checkpoint is `%LOCALAPPDATA%\BatchMover\rust-session.json`, separate from
   legacy Python sessions. An existing checkout `sessions/rust-session.json` is
-  retained for compatibility. Each update flushes a temporary file and replaces the checkpoint.
-  Interrupted jobs restart from their beginning. Completed jobs remain completed.
+  retained for compatibility. Each write flushes a temporary file and replaces the
+  checkpoint; during steady progress it is written at most once a second, state changes at
+  once (see [Checkpoints](#checkpoints)). Interrupted jobs restart from their beginning.
+  Completed jobs remain completed.
 - New sessions (schema 2) stage conversions and copies in a sibling workspace:
   `<output parent>/.batch-mover-temp/<session UUID>/converted`. Auto-extract unpacks each
   archive into its own `extracted/<job UUID>` folder in the same workspace (see Auto-extract
@@ -103,8 +106,13 @@ external media tools.
   data for Retry failed; Edit setup or a new scan discards the old owned workspace.
   Cleanup errors are reported, not silently ignored. Version-1 checkpoints retain
   their recorded destination paths and use conservative known-file cleanup.
-- Source size/modification time is checked before dispatch. This is a lightweight
-  change check, not a content hash or a lock against external modification.
+- Source size/modification time is checked before a job converts: for an image on its
+  worker thread, right before the conversion; for other jobs on the engine thread before
+  they start. This is a lightweight change check, not a content hash or a lock against
+  external modification.
+- Several image or copy jobs run at once, each on its own worker thread; a video, a
+  metadata remux or an archive always runs alone (see
+  [Parallel image and copy jobs](#parallel-image-and-copy-jobs)).
 
 ## Chinese, Japanese and Korean names
 
@@ -130,21 +138,22 @@ again after Start (Retry failed) keeps its row and gains its files. Each row has
 (DIR, ARC, ROOT), the name, where its files go, a small progress bar, `done/total`
 (converted or published files), a status chip (Pending, Extracting N%, Extracted,
 Converting, Copying, Paused, Converted/Copied while finalization still has to publish
-them, Done, Needs attention, or the archive's failure) and the failed count. The row that
-holds the running file is highlighted, with a spinner beside its chip; the open group's
-header and the running file's row in a group show the spinner too, and so does "Now
-converting …".
+them, Done, Needs attention, or the archive's failure) and the failed count. Every row that
+holds a running file is highlighted, with a spinner beside its chip; the open group's
+header and each running file's row in a group show the spinner too, and so does the line
+above the tabs: "Now converting …" for one file, or **Converting 8 files · auto (limit 8)
+· photo 0042.jpg** while several images run, naming the file that started last (its
+tooltip lists them all).
 
-The active row does not blink between two files. The engine reports a finished file in
-the same snapshot as the start of the next one (it starts the next job before it
-publishes, so the GUI never receives a running batch with nothing running; before, that
-gap lasted a whole checkpoint save, about 120–220 ms with 300 files, longer than the GUI's
-100 ms repaint). The GUI also holds the activity across any snapshot that still has such a
-gap (a file that fails to start, one already published before a crash, later parallel
-workers; `groups::Activity`): the file that ran last stays named in "Now converting …"
-until the next one starts, and its group stays highlighted with its Converting/Copying
-chip while it has pending files, until a file of another group starts. All of it ends
-when the batch pauses, finishes or stops, or nothing is left to run. The spinners turn
+The active rows do not blink between two files. The engine reports a finished file in
+the same snapshot as the start of the next one (it starts the next jobs before it
+publishes, so the GUI never receives a running batch with nothing running). The GUI also
+holds the activity across any snapshot that still has such a gap (a file that fails to
+start, one already published before a crash, a moment without a free slot;
+`groups::Activity`): the file that ran last stays named until the next one starts, and
+its group stays highlighted with its Converting/Copying chip while it has pending files,
+until a file of another group starts. All of it ends when the batch pauses, finishes or
+stops, or nothing is left to run. The spinners turn
 only while the batch runs or is pausing, at about 30 frames a second and only while
 visible; paused, finished or idle, the window repaints at its usual 100 ms. Status chips
 and counts sit in fixed columns (counts right-aligned, a reserved spinner slot), so rows
@@ -160,11 +169,13 @@ lists the archive itself first, so its error and attempts stay one click away.
 The Images, Videos and Failed tabs keep their global counts. In the overview they choose
 the groups shown and what each row counts (Failed lists only groups with failures, with
 their failed count); in a group they filter its files. **Show current**, beside "Now
-converting …", opens the running file's group, selects the file and scrolls to it, and
-switches to All files when the current tab hides it.
+converting …", opens the group of the file that started last, selects the file and
+scrolls to it, and switches to All files when the current tab hides it.
 
 The groups are built once per engine snapshot (`groups::Overview`, linear in the number of
-jobs), not per frame; progress events only move the active row. Both lists draw only the
+jobs), not per frame; progress events only move the active rows. While images run in
+parallel the engine sends a snapshot at most every 100 ms (each finished or started file
+alone would be dozens a second); state changes are sent at once. Both lists draw only the
 visible rows (`ScrollArea::show_rows`), so queues with thousands of files scroll smoothly.
 The open group is remembered by name across snapshots and closes when it disappears (Edit
 setup, a new scan). Per-group actions (retry the failed files of one folder, open its
@@ -181,18 +192,193 @@ tooltip, also while it is disabled.
 | Ready | ✏ Edit setup, **▶ Start** |
 | Running | ⏹ Force stop, **⏸ Pause** |
 | Finalizing | **⏸ Pause** |
-| Pausing | ⏹ Force stop, disabled **⏸ Pausing… 42%** (the current video's progress; images show no percent) |
+| Pausing | ⏹ Force stop, disabled **⏸ Pausing…** |
 | Paused | 🗁 (Open output folder), ↻ Retry failed (when jobs failed), ✏ Edit setup, **▶ Resume** |
 | Finished | Restore queue, 🗁, ↻ Retry failed (when jobs failed), **Scan folders** |
 
-**Pause** finishes the current file, including the recording-date remux, then pauses;
-nothing is lost. **Force stop** discards the current file now. It first asks in an
-in-app window that names the file and its progress, e.g. *Force stop ORGE_女巫 (4).mp4
-at 42%?*, with **Force stop** and **Keep converting**. Escape or a click outside keeps
-converting. During the remux the window says the encode is kept and only the date
-restore runs again. If the file finishes before the answer, nothing is stopped and a
-notice says so. The icons come from egui's bundled emoji/icon fonts, so no extra
+**Pause** finishes the files in progress, including the recording-date remux, then
+pauses; nothing is lost. No file starts once the engine has applied it. For a video this
+can take minutes, so while pausing the status line says what it waits for and what Force
+stop would cost: *Pausing · waiting for ORGE_女巫 (4).mp4 to finish (42%)* with *Force stop
+discards it; it restarts from the beginning when you resume.* below; *Pausing · finishing 8
+files* while several run; *… to finish (restoring its recording date)* during the remux,
+whose Force stop keeps the encode; *… to finish extracting (42%)* for an archive. A long
+name is cut to one line (the full text is in its tooltip), and the button keeps the same
+width in every state, so the bar does not move.
+
+**Feedback and repeated clicks.** A click shows its result at once: Pause switches the bar
+to Pausing before the engine has answered. Every command the GUI sends is counted, and the
+engine answers each one with `Event::Handled` (the number handled so far) after its
+snapshot or error; until then the buttons that send a command stay disabled and a spinner
+turns, so a second click cannot queue the same command again. Before, any snapshot of
+steady progress counted as the answer, so a Pause still queued in the engine showed an
+enabled Pause button again. **Force stop** discards the files in progress now. It first asks
+in an in-app window that names the file and its progress, e.g. *Force stop ORGE_女巫
+(4).mp4 at 42%?*, with **Force stop** and **Keep converting**; with several files it asks
+*Force stop 8 files?* and names up to three (*IMG_0045.jpg, IMG_0046.jpg, IMG_0047.jpg and
+5 more*). Escape or a click outside keeps converting. During the remux the window says the
+encode is kept and only the date restore runs again. If a single named file finishes
+before the answer, nothing is stopped and a notice says so. Several images end and start
+all the time, so that window lists the files running at each moment and stops those; it
+closes with the notice only once none runs. The icons come from egui's bundled emoji/icon fonts, so no extra
 system font is needed.
+
+## Parallel image and copy jobs
+
+Image and copy jobs run side by side; a video (HandBrake), its metadata remux and an archive
+extraction always run alone. The engine dispatches in plan order: it starts the first
+pending job, then the next, while the job is an image or a copy, fewer than the limit run,
+and its memory estimate fits. A pending video or archive waits until every job in flight
+has finished (drain), then runs with nothing beside it, and no image starts while it runs.
+Output names come from the plan, so the order in which files finish changes no name or
+number. A job's worker thread runs at below-normal CPU priority (`SetThreadPriority`, not
+background mode, which would also lower its disk priority), so programs at normal priority
+get the processors first.
+
+**Setting.** *Parallel images*, a section of its own in the setup sidebar: **Auto
+(adaptive)**, the default, or a fixed number from 1 to the logical processors (1 is the
+sequential behaviour of earlier versions). It is part of the batch's `Config` (`parallel`,
+`"Auto"` or `{"Fixed": n}`); sessions written before it load as Auto. A global
+`settings.json` is a separate, later task.
+
+Like *Shut down when finished*, it stays editable while a queue exists, also while it runs.
+The section title shows the setting and, while the batch runs in Auto, the limit in effect,
+e.g. *Parallel images · Auto · now 8*. A change sends `Command::SetParallel`, applied in any
+state: it is checkpointed at once and logged (`parallel_setting_changed`); a lower limit
+stops no running job, dispatch just starts no new one until fewer run; during a run the new
+limit is sent and logged (`parallel_limit_changed`, reason `setting`): a fixed number as it
+is, Auto from the latest load sample. Without a queue the setting goes with the next scan.
+
+**Adaptive limit** (`src-rust/parallel.rs`, pure logic with an injectable sampler). Every
+second the engine samples system CPU (`GetSystemTimes`), this process's CPU
+(`GetProcessTimes`) and free physical memory (`GlobalMemoryStatusEx`). The load of *other*
+programs is `system − own`, in processors: `other`. With `cores` logical processors and
+`max = min(cores − 1, 16)`:
+
+- a run (Start, Resume, Retry) starts at `round(cores − other)`, from the load since the
+  previous sample (taken also while the queue waited), clamped to `1..=max`;
+- the limit drops at once to `round(cores − other)` when it is above that;
+- it rises by one per interval while `limit + 1 ≤ cores − other − 0.5`, not for two
+  intervals after a decrease (hysteresis: a band of one processor in which it stays);
+- free memory below the reserve (a tenth of the total, at least 1 GiB) halves it at once;
+  below twice the reserve it does not rise;
+- it never goes below 1. A lower limit stops nothing: running jobs finish, and no new one
+  starts until fewer run.
+
+**Memory budget.** Before an image starts, `image_convert::probe` reads its dimensions from
+the header (on the prober threads, see [Engine loop and command
+latency](#engine-loop-and-command-latency)) (a JPEG's frame header, skipping other segments with a seek; PNG, GIF and BMP
+from their first bytes) and `memory_estimate` gives `file bytes + width × height ×
+(decoded bytes per pixel + 4) + 16 MiB` (a 6000×4000 JPEG of 10 MB: about 209 MiB; its
+measured peak is about 195 MB). A copy counts 2 MiB. A job starts only when the estimates of
+the jobs in flight plus its own fit into the free memory minus the reserve; the jobs in
+flight are counted in full even when part of their memory is already allocated (and missing
+from the free memory), which errs towards fewer jobs. With nothing in flight one job always
+starts.
+
+**Wake-up.** An image or copy worker sets its done flag and wakes the engine loop
+(`Command::Wake`, internal) when it ends, so the engine collects it and starts the next one
+at once instead of at its next 50 ms poll; processes (HandBrake, ffmpeg, 7-Zip) and progress
+are still polled. At most one Wake is queued at a time (see below). Finalization publishes
+files for up to 100 ms per loop turn and goes on without waiting.
+
+Measured on a 6-core/12-thread i5-12400F with 32 GB (release build, files in the OS cache):
+
+| Batch | Before (`d0c149e`) | Fixed 1 | Fixed 8 | Auto |
+| --- | --- | --- | --- | --- |
+| 8 real photos (`input/`, 0.3–18 MB) | 2.18 s | 1.29 s | 0.50 s | 0.49 s |
+| 300 × 640×480 PNG | 151.3 s | 3.62 s | 1.02 s | 1.13 s |
+| 2000 × 640×480 PNG | ≈ 90 min (estimated) | 19.8 s | 5.4 s | 5.0 s |
+| 300 × 3000×2000 JPEG | 155.6 s | 24.5 s | 4.7 s | 4.3 s |
+| 2000 × 3000×2000 JPEG | ≈ 90 min (estimated) | 162.8 s | 31.2 s | 27.1 s |
+
+Times run from Resume to Finished, finalization included. The 2000-file runs before were
+stopped after 150 s (84 and 85 files done, 1.8 s per file, almost all of it checkpoint
+writes) and extrapolated. Details and the checkpoint share are in
+[image-conversion.md](image-conversion.md#parallel-conversion).
+
+## Engine loop and command latency
+
+The engine thread runs one loop: wait up to 50 ms for a message, take **every** queued
+message, handle the commands in the order sent, then one tick (collect ended jobs, then
+dispatch or finalize). The GUI's commands and the workers' Wakes share one queue.
+
+- **Coalesced Wake.** A worker (or a prober thread) queues a `Command::Wake` only when none
+  is queued (`coalesced_wake`: an `AtomicBool` the loop clears right before it collects, so
+  a job that ends after that queues the next one). Wakes in the queue are only counted.
+- **Commands first.** A command never waits for more than the part of a tick that is
+  running: dispatch checks the queue before each job start and finalization before each
+  published file, and hands back to the loop when a command arrived. A Pause therefore
+  applies before the next start; no job starts after it.
+- **No disk access for images on the engine thread.** An image's header (for its memory
+  estimate) is read ahead of dispatch by four prober threads (`Prober`): dispatch asks for
+  the next pending images, about twice the limit ahead, and waits, woken by the prober,
+  while the next image's estimate is not read yet. The checks before a conversion
+  (`prepare_job`: source unchanged, output not taken, stale staging removed) run on the
+  image's worker thread; a source that changed then fails as `conversion_failed`, and an
+  output found already published from its staging file (a crash before the checkpoint
+  recorded it) is Staged and completed by finalization. Force stop keeps such a staging
+  file (`published_kept`). The workspace and the output folder are checked once per run
+  instead of at every dispatch. Video, remux, archive and copy starts still do their file
+  checks on the engine thread.
+
+**Root cause of the unresponsive Pause** (log of a real run, 6-core/12-thread i5-12400F, 300
+3000×2000 JPEGs of 11 MB on a SATA hard disk, Auto with 11 in flight): the loop handled
+one message per turn and every ending image queued its own Wake. Each turn started the
+free slots, and each start read the image header on the engine thread, 146 ms on average
+(291 ms at most) because the disk was busy with the 11 images being read. A turn that
+refilled several slots took up to 1.4 s and queued as many Wakes as it started jobs, so the
+queue grew during the whole run; a Pause clicked 10 s in waited 36.6 s, behind about 300
+Wakes, and was applied when nearly the whole batch had started. Closing the window seemed to
+work only because closing tears the workers down.
+
+Measured with the same harness click (temporary LOCALAPPDATA, input written past the file
+cache, release build; `command_received.queued_ms`, `loop_stats`):
+
+| | Before | After |
+| --- | --- | --- |
+| Pause: queued / applied (Pausing) | 36 598 ms / 36 606 ms (16 024 ms with a video first) | 0 ms / 3–10 ms |
+| Pause → Paused (11 images in flight) | 36 940 ms | 0.35–1.0 s (the images in flight finish) |
+| Force stop: queued / applied | 19 604 ms / 19 653 ms | 0 ms / 0.3–0.8 s (workers end their current step) |
+| Tick mean / max | 120.7 ms / 1 378 ms | 0.3–0.6 ms / 19–31 ms (340 ms when a video's encode ends) |
+| Job start on the engine thread, mean / max | 153 ms / 332 ms | 0.1 ms / 0.3 ms |
+| Header read, mean | 146 ms (engine thread) | 410–530 ms (prober threads, four at once) |
+
+Throughput is unchanged (about 6.5 images a second; the disk is the limit). The remaining
+longer ticks are a video's: syncing its finished encode and starting the remux (about
+300 ms on that disk), and reading its recording date with ffprobe before the encode.
+
+## Checkpoints
+
+The whole session is written as compact JSON through a 64 KiB buffer into a temporary file
+that is flushed (`sync_all`) and then replaces the checkpoint. Before, serde_json wrote
+pretty-printed JSON straight to the file, one system call per token: 120 ms per write with
+300 jobs, 830 ms with 2000, three writes per file. Buffered, a write takes about 4.5 ms
+(300 jobs) and 9 ms (2000 jobs); compact instead of pretty saves another 10 % in time and
+size (1.65 MB for 2000 jobs). Writing only the changed jobs was not worth a new format at
+that cost.
+
+**Throttling.** Steady progress — an image or copy finished or failed, a file or empty
+folder published — is written with the next write, at most once a second
+(`Actor::save_later`). Starting a job needs no write at all (a restored Running job is
+Pending anyway). Written at once (`Actor::save`): every command (Start, Resume, Pause,
+Force stop, Retry, Edit setup, close, a changed shutdown or Parallel images setting), batch state changes (Running → Finalizing →
+Finished, Pausing → Paused, errors that pause the batch), every video, remux and archive
+step, archives appended after Start, and the completion marker. A batch of 2000 small
+images now writes about 10 checkpoints (51 ms in all, 0.9 % of 5.5 s) instead of 6000.
+
+**Crash semantics.** A crash loses at most a second of progress records, never a file:
+
+- An image or copy that is staged on disk but not yet recorded as Staged is Pending after a
+  restore (Running becomes Pending). Before a job starts, `prepare_job` removes whatever
+  staging file it has, complete or partial, so the converter's `create_new` never meets a
+  stale file and the job is converted again.
+- A published file whose Completed state is not yet written keeps its staging hard link:
+  staging files of published jobs are removed only after the write that records them
+  Completed. After a crash the checkpoint says Staged, the staging file exists, and
+  finalization finds the output already linked to it and marks it Completed.
+- A video's encode and remux, archives and every state change are written at once, as
+  before.
 
 ## Completion sound
 

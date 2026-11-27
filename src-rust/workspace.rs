@@ -122,6 +122,7 @@ mod tests {
             keep_modified_time: false,
             sound: SoundSettings::silent(),
             shutdown: ShutdownSettings::default(),
+            parallel: Parallel::default(),
         })
         .unwrap();
         create(&s).unwrap();

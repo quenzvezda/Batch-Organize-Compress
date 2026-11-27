@@ -89,6 +89,7 @@ fn real_image_pipeline_publishes_and_restores_completed_job() {
             enabled: true,
             delay_minutes: 5,
         },
+        parallel: Parallel::default(),
     };
     fs::create_dir_all(&config.output).unwrap();
     let planned = planner::plan(config).unwrap();
@@ -294,6 +295,7 @@ fn encode_clip(
         keep_modified_time,
         sound: SoundSettings::silent(),
         shutdown: ShutdownSettings::default(),
+        parallel: Parallel::default(),
     };
     fs::create_dir_all(&config.output).unwrap();
     let engine = Engine::spawn(root.join("session.json"));
@@ -487,6 +489,7 @@ fn real_handbrake_pipeline_reports_encode_progress() {
         keep_modified_time: false,
         sound: SoundSettings::silent(),
         shutdown: ShutdownSettings::default(),
+        parallel: Parallel::default(),
     };
     fs::create_dir_all(&config.output).unwrap();
     let planned = planner::plan(config).unwrap();
@@ -585,6 +588,7 @@ if sys.argv[5]=='true': rename_files(str(target))
                 keep_modified_time: false,
                 sound: SoundSettings::silent(),
                 shutdown: ShutdownSettings::default(),
+                parallel: Parallel::default(),
             })
             .unwrap();
             for job in &s.jobs {
@@ -768,6 +772,7 @@ fn matrix_config(
         keep_modified_time: false,
         sound: SoundSettings::silent(),
         shutdown: ShutdownSettings::default(),
+        parallel: Parallel::default(),
     }
 }
 
@@ -1783,9 +1788,14 @@ fn real_7zip_tries_the_vault_passwords_in_order() {
             "Wrong-pw-1",
         ],
     );
-    let text = fs::read_to_string(&checkpoint).unwrap();
+    let saved: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&checkpoint).unwrap()).unwrap();
     assert!(
-        text.contains("\"attempts\": 3"),
+        saved["jobs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|job| job["attempts"] == 3),
         "attempt counts are checkpointed"
     );
 }

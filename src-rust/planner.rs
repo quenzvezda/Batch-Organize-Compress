@@ -522,6 +522,7 @@ mod tests {
             keep_modified_time: false,
             sound: SoundSettings::silent(),
             shutdown: ShutdownSettings::default(),
+            parallel: Parallel::default(),
         }
     }
     /// Write each file (with its relative path as content) and create each empty folder.

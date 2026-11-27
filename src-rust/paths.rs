@@ -263,6 +263,7 @@ mod tests {
             keep_modified_time: false,
             sound: crate::model::SoundSettings::silent(),
             shutdown: crate::model::ShutdownSettings::default(),
+            parallel: crate::model::Parallel::default(),
         }
     }
     #[test]

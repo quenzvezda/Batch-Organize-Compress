@@ -18,6 +18,35 @@ use std::{
 /// error paths.
 pub struct Conversion(Task);
 
+/// Called by a copy or image worker thread when it has ended, so the engine collects the
+/// result at once instead of at its next poll. Processes are still polled.
+pub type Wake = Arc<dyn Fn() + Send + Sync>;
+
+/// Runs on a worker thread around its work: below-normal CPU priority first, then the work,
+/// then `finished` and `wake`, so `done` is true by the time the engine is woken.
+fn worker<T: Send + 'static>(
+    name: &str,
+    finished: Arc<AtomicBool>,
+    wake: Option<Wake>,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> std::io::Result<thread::JoinHandle<T>> {
+    thread::Builder::new().name(name.into()).spawn(move || {
+        crate::parallel::below_normal();
+        // Also on a panic, so the engine collects the failure without waiting for a poll.
+        struct Done(Arc<AtomicBool>, Option<Wake>);
+        impl Drop for Done {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+                if let Some(wake) = &self.1 {
+                    wake();
+                }
+            }
+        }
+        let _done = Done(finished, wake);
+        work()
+    })
+}
+
 enum Task {
     Process(Process),
     Copy(Copy),
@@ -68,10 +97,16 @@ impl Conversion {
         }
     }
     pub fn spawn(job: &Job, config: &Config) -> Result<Self> {
+        Self::spawn_with(job, config, None)
+    }
+    /// Like `spawn`; a copy or an image calls `wake` once its thread has ended.
+    pub fn spawn_with(job: &Job, config: &Config, wake: Option<Wake>) -> Result<Self> {
         let mut command = match job.kind {
-            Kind::Copy => return Copy::start(job).map(|copy| Self(Task::Copy(copy))),
+            Kind::Copy => return Copy::start(job, wake).map(|copy| Self(Task::Copy(copy))),
             Kind::Archive => anyhow::bail!("Archives are extracted through archive::Archiver"),
-            Kind::Image => return ImageJob::start(job, config).map(|i| Self(Task::Image(i))),
+            Kind::Image => {
+                return ImageJob::start(job, config, wake, None).map(|i| Self(Task::Image(i)));
+            }
             Kind::Video => {
                 let preset: serde_json::Value =
                     serde_json::from_reader(std::fs::File::open(&config.preset)?)?;
@@ -98,6 +133,19 @@ impl Conversion {
     /// converter: Windows job object, drained output, stop and reap. Stdin must be set.
     pub fn start(command: &mut Command) -> Result<Self> {
         Process::start(command).map(|p| Self(Task::Process(p)))
+    }
+    /// An image conversion whose worker thread first runs `prepare` (the engine's checks of
+    /// the source, the output and the staging file), so none of that file system work runs on
+    /// the engine's thread. `prepare` returning true means the output is already published
+    /// from this staging file (a crash before its checkpoint): the conversion is skipped and
+    /// the staging file left as it is.
+    pub fn spawn_image(
+        job: &Job,
+        config: &Config,
+        wake: Option<Wake>,
+        prepare: impl FnOnce() -> Result<bool> + Send + 'static,
+    ) -> Result<Self> {
+        ImageJob::start(job, config, wake, Some(Box::new(prepare))).map(|i| Self(Task::Image(i)))
     }
     /// Like `start`, with `input` written to the process's stdin, which is then closed. For a
     /// secret that must not appear on the command line; a second read gets end of input.
@@ -128,8 +176,18 @@ impl Conversion {
                     Some(upstream) => upstream.try_wait()?.is_some(),
                     None => true,
                 }),
-            Task::Copy(c) => Ok(c.worker.as_ref().is_none_or(|w| w.is_finished())),
-            Task::Image(i) => Ok(i.worker.as_ref().is_none_or(|w| w.is_finished())),
+            Task::Copy(c) => Ok(c.worker.is_none() || c.finished.load(Ordering::Acquire)),
+            Task::Image(i) => Ok(i.worker.is_none() || i.finished.load(Ordering::Acquire)),
+        }
+    }
+    /// Ask a copy or image conversion to stop without waiting for it (it ends after its
+    /// current buffer or step); `stop` then waits. Several jobs stop at the same time this
+    /// way. A process is only ended by `stop`.
+    pub fn cancel(&self) {
+        match &self.0 {
+            Task::Process(_) => {}
+            Task::Copy(c) => c.stop.store(true, Ordering::Relaxed),
+            Task::Image(i) => i.cancel.store(true, Ordering::Relaxed),
         }
     }
     /// Latest HandBrake progress line in the captured output, or the copied share.
@@ -140,7 +198,8 @@ impl Conversion {
             Task::Image(_) => None,
         }
     }
-    /// What a finished image conversion produced, once `finish` collected it.
+    /// What a finished image conversion produced, once `finish` collected it. `None` also
+    /// when it found its output already published (`spawn_image`).
     pub fn image_outcome(&self) -> Option<&image_convert::Outcome> {
         match &self.0 {
             Task::Image(i) => i.outcome.as_ref(),
@@ -408,6 +467,8 @@ const COPY_BUFFER: usize = 1 << 20;
 /// blocks the engine's command handling nor delays Force stop beyond one buffer.
 struct Copy {
     worker: Option<thread::JoinHandle<Result<()>>>,
+    /// Set by the thread when it has ended.
+    finished: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     copied: Arc<AtomicU64>,
     total: u64,
@@ -417,7 +478,7 @@ struct Copy {
 impl Copy {
     /// Copy `job.input` byte for byte. The staging file gets the source's modified time,
     /// as legacy `copy2` gave it, and is flushed to disk before the copy counts as done.
-    fn start(job: &Job) -> Result<Self> {
+    fn start(job: &Job, wake: Option<Wake>) -> Result<Self> {
         let source = File::open(&job.input).context("Cannot open the source file")?;
         let target = File::options()
             .write(true)
@@ -426,7 +487,7 @@ impl Copy {
             .context("Cannot create the staging file")?;
         let (input, size, modified) = (job.input.clone(), job.source_size, job.source_modified);
         let time = job.source_time()?;
-        Ok(Self::spawn(source, target, size, move |target| {
+        Self::spawn(source, target, size, wake, move |target| {
             ensure!(
                 target.metadata()?.len() == size
                     && crate::planner::fingerprint(&input)? == (size, modified),
@@ -436,18 +497,20 @@ impl Copy {
             target
                 .set_modified(time)
                 .context("Cannot keep the source's modified time")
-        }))
+        })
     }
     fn spawn(
         mut source: impl Read + Send + 'static,
         mut target: File,
         total: u64,
+        wake: Option<Wake>,
         check: impl FnOnce(&File) -> Result<()> + Send + 'static,
-    ) -> Self {
+    ) -> Result<Self> {
         let stop = Arc::new(AtomicBool::new(false));
         let copied = Arc::new(AtomicU64::new(0));
+        let finished = Arc::new(AtomicBool::new(false));
         let (stopped, count) = (stop.clone(), copied.clone());
-        let worker = thread::spawn(move || {
+        let worker = worker("copy", finished.clone(), wake, move || {
             let mut buffer = vec![0; COPY_BUFFER];
             loop {
                 ensure!(!stopped.load(Ordering::Relaxed), "The copy was stopped");
@@ -464,14 +527,16 @@ impl Copy {
             }
             check(&target)?;
             target.sync_all().context("Cannot flush the staging file")
-        });
-        Self {
+        })
+        .context("Cannot start the copy")?;
+        Ok(Self {
             worker: Some(worker),
+            finished,
             stop,
             copied,
             total,
             started: Instant::now(),
-        }
+        })
     }
     /// Share copied so far, with an estimate once a second of copying has passed.
     fn progress(&self) -> Option<VideoProgress> {
@@ -510,23 +575,41 @@ impl Copy {
 /// Converts an image into its staging JPEG on a worker thread (`image_convert::convert`),
 /// so a large picture neither blocks the engine's command handling nor needs a process.
 struct ImageJob {
-    worker: Option<thread::JoinHandle<Result<image_convert::Outcome>>>,
+    /// `Ok(None)`: the output was already published, nothing was converted.
+    worker: Option<thread::JoinHandle<Result<Option<image_convert::Outcome>>>>,
+    /// Set by the thread when it has ended.
+    finished: Arc<AtomicBool>,
     cancel: Arc<AtomicBool>,
     outcome: Option<image_convert::Outcome>,
 }
 
+/// Checks a worker runs before its conversion (`Conversion::spawn_image`).
+type Prepare = Box<dyn FnOnce() -> Result<bool> + Send>;
+
 impl ImageJob {
-    fn start(job: &Job, config: &Config) -> Result<Self> {
+    fn start(
+        job: &Job,
+        config: &Config,
+        wake: Option<Wake>,
+        prepare: Option<Prepare>,
+    ) -> Result<Self> {
         let (input, output) = (job.input.clone(), job.staging.clone());
         let (quality, [width, height]) = (config.quality, config.resolution);
         let cancel = Arc::new(AtomicBool::new(false));
+        let finished = Arc::new(AtomicBool::new(false));
         let stop = cancel.clone();
-        let worker = thread::Builder::new()
-            .name("image-convert".into())
-            .spawn(move || image_convert::convert(&input, &output, quality, (width, height), &stop))
-            .context("Cannot start the image conversion")?;
+        let worker = worker("image-convert", finished.clone(), wake, move || {
+            if let Some(prepare) = prepare
+                && prepare()?
+            {
+                return Ok(None);
+            }
+            image_convert::convert(&input, &output, quality, (width, height), &stop).map(Some)
+        })
+        .context("Cannot start the image conversion")?;
         Ok(Self {
             worker: Some(worker),
+            finished,
             cancel,
             outcome: None,
         })
@@ -545,7 +628,7 @@ impl ImageJob {
                 .unwrap_or_default();
             anyhow::anyhow!("The image decoder failed unexpectedly: {message}")
         })??;
-        self.outcome = Some(outcome);
+        self.outcome = outcome;
         Ok(())
     }
     /// Returns once the worker ended, so no file of the conversion is open any more.
@@ -733,15 +816,18 @@ impl Conversion {
         let staging = staging.to_path_buf();
         let cancel = Arc::new(AtomicBool::new(false));
         let stop = cancel.clone();
-        let worker = thread::spawn(move || {
+        let finished = Arc::new(AtomicBool::new(false));
+        let worker = worker("image-fixture", finished.clone(), None, move || {
             let _partial = File::create_new(&staging).unwrap();
             while !stop.load(Ordering::Relaxed) {
                 thread::sleep(std::time::Duration::from_millis(5));
             }
             anyhow::bail!(image_convert::STOPPED)
-        });
+        })
+        .unwrap();
         Self(Task::Image(ImageJob {
             worker: Some(worker),
+            finished,
             cancel,
             outcome: None,
         }))
@@ -760,9 +846,9 @@ impl Conversion {
             }
         }
         let target = File::create_new(staging).unwrap();
-        Self(Task::Copy(Copy::spawn(Slow(total), target, total, |_| {
-            Ok(())
-        })))
+        Self(Task::Copy(
+            Copy::spawn(Slow(total), target, total, None, |_| Ok(())).unwrap(),
+        ))
     }
 }
 

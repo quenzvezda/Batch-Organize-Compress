@@ -79,8 +79,17 @@ Next: toward an installable app (agreed order):
    optimization pass); on the 32 benchmark samples the total size is +0.16 % against
    Pillow (16-bit grey PNG excluded), with identical dimensions and EXIF. Python is no
    longer needed at runtime. Research, results and the deliberate differences:
-   [image-conversion.md](image-conversion.md). Stage 2, not started: cheaper checkpoints
-   and adaptive parallel image conversion.
+   [image-conversion.md](image-conversion.md). Stage 2 — done: checkpoints
+   are buffered compact JSON written at most once a second during progress (state changes
+   at once), and images and copies convert in parallel under an adaptive limit that yields
+   to other programs and free memory; videos and archives still run alone. A batch of 300
+   3000×2000 JPEGs went from 156 s to 4.3 s. See
+   [rust-engine.md](rust-engine.md#parallel-image-and-copy-jobs) and
+   [image-conversion.md](image-conversion.md#parallel-conversion). Follow-up — done
+   : Pause and Force stop answer within milliseconds during a parallel run on
+   a busy hard disk (they waited up to 36 s behind the workers' wake-ups), the Pausing
+   status names the file it waits for, and Parallel images stays editable while a queue
+   runs. See [rust-engine.md](rust-engine.md#engine-loop-and-command-latency).
 4. **First-run setup.** Detect 7-Zip, HandBrakeCLI and ffmpeg/ffprobe (Python is no
    longer needed), offer downloads from the official sources with SHA-256 verification,
    and write the chosen paths into `settings.json`. 7-Zip may be bundled; HandBrakeCLI
@@ -378,8 +387,8 @@ from the same source without those files, which is what the fixture matrix compa
 - No `creation_time` step: the bytes are unchanged, so the tag is too.
 - Progress uses the existing `Event::Progress`: one task, the copied share in tenths of
   a percent, and an estimate after the first second, without fps. The queue shows
-  "Copying 42%", the progress line "Now copying …", and **Pausing… 42%** works as for
-  videos. A small file finishes before the first update.
+  "Copying 42%", the progress line "Now copying …", and the Pausing status line
+  (*Pausing · waiting for … to finish (42%)*) works as for videos. A small file finishes before the first update.
 - **Pause** waits for the current copy. **Force stop** sets the stop flag and waits for
   the worker to close the staging file (at most one buffer), then the engine removes the
   partial file, the job becomes Pending and the batch Paused. Closing the app does the

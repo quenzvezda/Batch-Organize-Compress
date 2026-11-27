@@ -3,19 +3,24 @@ use crate::{
     diagnostics::Log,
     metadata::{self, Media},
     model::*,
-    paths, planner,
+    parallel, paths, planner,
     power::{self, Abort, PendingShutdown, Power},
     session, sound, vault,
-    worker::Conversion,
+    worker::{Conversion, Wake},
     workspace,
 };
 use anyhow::{Context, Result, ensure};
 use serde_json::json;
 use std::{
-    collections::HashMap,
+    cell::RefCell,
+    collections::{HashMap, HashSet, VecDeque},
     fs,
     path::PathBuf,
-    sync::mpsc::{self, Receiver, Sender},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver, Sender},
+    },
     thread,
     time::{Duration, Instant, SystemTime},
 };
@@ -36,6 +41,9 @@ pub enum Command {
     /// Change the loaded batch's shutdown setting. Allowed in every state; it only affects
     /// a finish that has not happened yet and never reschedules a pending shutdown.
     SetShutdown(ShutdownSettings),
+    /// Change the loaded batch's Parallel images setting. Allowed in every state: running
+    /// jobs go on, and the next dispatch respects the new limit.
+    SetParallel(Parallel),
     /// Abort the system shutdown scheduled after the batch finished.
     CancelShutdown,
     /// Stop the engine thread (application close). Never shuts down the computer.
@@ -47,6 +55,11 @@ pub enum Command {
         event: &'static str,
         data: serde_json::Value,
     },
+    /// Internal: a copy or image worker thread ended or an image header was read, so the
+    /// engine collects it now instead of at its next poll. At most one is queued at a time
+    /// (see `Engine::with_archiver`). Changes no state and is not logged.
+    #[doc(hidden)]
+    Wake,
 }
 impl Command {
     fn name(&self) -> &'static str {
@@ -61,9 +74,11 @@ impl Command {
             Self::RetryFailed => "retry_failed",
             Self::CloseQueue => "close_queue",
             Self::SetShutdown(_) => "set_shutdown",
+            Self::SetParallel(_) => "set_parallel",
             Self::CancelShutdown => "cancel_shutdown",
             Self::Shutdown => "shutdown",
             Self::Log { .. } => "log",
+            Self::Wake => "wake",
         }
     }
 }
@@ -94,12 +109,52 @@ pub enum Event {
     ShutdownNotPending,
     /// The abort was not confirmed, so the shutdown may still happen.
     ShutdownCancelFailed(String),
+    /// The parallel limit for image and copy jobs: at the start of a run, when Auto changes
+    /// it and when the setting changes during a run. `auto` is false for a fixed number.
+    Parallel {
+        limit: usize,
+        auto: bool,
+    },
+    /// The engine has handled this many commands (every command but `Log` and `Wake`), in
+    /// the order they were sent, whether they succeeded or not. Sent after the command's
+    /// snapshot or error, so the GUI knows its click was answered.
+    Handled(u64),
     Error(String),
     Closed,
 }
 
+/// A command and when it was sent, so the engine logs how long it waited in the queue.
+pub struct Envelope {
+    command: Command,
+    sent: Instant,
+}
+
+/// The sending side of the engine's command queue. Each command carries its send time.
+#[derive(Clone)]
+pub struct Commands(Sender<Envelope>);
+impl Commands {
+    pub fn send(&self, command: Command) -> std::result::Result<(), Stopped> {
+        self.0
+            .send(Envelope {
+                command,
+                sent: Instant::now(),
+            })
+            .map_err(|_| Stopped)
+    }
+}
+
+/// The engine thread has ended, so a command could not be sent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Stopped;
+impl std::fmt::Display for Stopped {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("The conversion engine has stopped.")
+    }
+}
+impl std::error::Error for Stopped {}
+
 pub struct Engine {
-    pub commands: Sender<Command>,
+    pub commands: Commands,
     pub events: Receiver<Event>,
     thread: Option<thread::JoinHandle<()>>,
 }
@@ -128,15 +183,44 @@ impl Engine {
         archiver: Box<dyn Archiver>,
     ) -> Self {
         let (commands, receive) = mpsc::channel();
+        let commands = Commands(commands);
         let (send, events) = mpsc::channel();
+        let woken = Arc::new(AtomicBool::new(false));
+        let wake = coalesced_wake(commands.clone(), woken.clone());
         let thread = thread::spawn(move || {
             Actor {
                 checkpoint,
                 receive,
                 send,
                 session: None,
-                active: None,
-                progress: None,
+                active: Vec::new(),
+                progress: HashMap::new(),
+                reserved: HashMap::new(),
+                prober: Prober::spawn(Some(wake.clone())),
+                wake: Some(wake),
+                woken,
+                inbox: VecDeque::new(),
+                handled: 0,
+                checkpoints: RefCell::default(),
+                unlink: RefCell::default(),
+                save_interval: SAVE_INTERVAL,
+                snapshot_interval: SNAPSHOT_INTERVAL,
+                finalize_slice: FINALIZE_SLICE,
+                snapshot: Default::default(),
+                snapshot_due: Default::default(),
+                urgent: Default::default(),
+                sampler: Box::new(parallel::System::default()),
+                sampled: None,
+                load: None,
+                controller: parallel::Controller::new(
+                    parallel::cores(),
+                    parallel::auto_max(parallel::cores()),
+                ),
+                cores: parallel::cores(),
+                dispatching: false,
+                memory_wait: false,
+                peak: 0,
+                again: false,
                 log: None,
                 pending_plan: None,
                 audio: None,
@@ -150,6 +234,8 @@ impl Engine {
                 shutdown: None,
                 extraction: None,
                 remembered: HashMap::new(),
+                waited: None,
+                stats: LoopStats::default(),
             }
             .run()
         });
@@ -161,6 +247,19 @@ impl Engine {
     }
 }
 
+/// The wake-up given to workers and the prober: one `Command::Wake` in the queue at a time,
+/// however many of them end. The loop clears `woken` before it collects (`tick`), so a job
+/// that ends after that queues the next one. Before, every ending job queued a Wake of its
+/// own and the loop took one message per tick: with several jobs started per tick the queue
+/// grew without end, and a Pause waited behind it (36 s in a measured batch).
+fn coalesced_wake(commands: Commands, woken: Arc<AtomicBool>) -> Wake {
+    Arc::new(move || {
+        if !woken.swap(true, Ordering::AcqRel) {
+            let _ = commands.send(Command::Wake);
+        }
+    })
+}
+
 impl Drop for Engine {
     fn drop(&mut self) {
         let _ = self.commands.send(Command::Shutdown);
@@ -170,14 +269,132 @@ impl Drop for Engine {
     }
 }
 
+/// During steady progress the checkpoint is written at most this often; state transitions
+/// are written at once (`Actor::save` versus `Actor::save_later`).
+const SAVE_INTERVAL: Duration = Duration::from_secs(1);
+/// During steady progress snapshots reach the GUI at most this often (its repaint interval).
+const SNAPSHOT_INTERVAL: Duration = Duration::from_millis(100);
+/// Load samples for the parallel limit are taken this often.
+const SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
+/// Finalization publishes files for at most this long per tick, then handles commands.
+const FINALIZE_SLICE: Duration = Duration::from_millis(100);
+
+/// Checkpoint writes since the engine started, for `checkpoint_stats`.
+#[derive(Default)]
+struct Checkpoints {
+    last: Option<Instant>,
+    /// A change waits for the next write.
+    due: bool,
+    saves: u64,
+    /// Requests that did not write at once but with a later write.
+    coalesced: u64,
+    total: Duration,
+    max: Duration,
+    bytes: u64,
+}
+
+/// How the engine loop kept up during a run, logged as `loop_stats` when the batch stops
+/// being active (Paused, Finished, Stopped).
+#[derive(Default)]
+struct LoopStats {
+    ticks: u64,
+    tick_total: Duration,
+    tick_max: Duration,
+    /// The longest of each part of a tick: the throttled checkpoint and load sample,
+    /// collecting ended jobs, and dispatch or finalization.
+    save_max: Duration,
+    collect_max: Duration,
+    dispatch_max: Duration,
+    /// Commands handled and the longest a command waited in the queue.
+    commands: u64,
+    wait_max: Duration,
+    /// Wake messages received from workers.
+    wakes: u64,
+    /// Job starts (on the engine thread) and their total and longest time.
+    starts: u64,
+    start_total: Duration,
+    start_max: Duration,
+    /// Dispatches that stopped because the next image's header was not read yet.
+    estimate_waits: u64,
+    /// Dispatches and finalization slices cut short for a command that arrived meanwhile.
+    yielded: u64,
+    /// The state at the previous tick, to notice the end of a run.
+    state: Option<BatchState>,
+}
+impl LoopStats {
+    fn tick(&mut self, took: Duration) {
+        self.ticks += 1;
+        self.tick_total += took;
+        self.tick_max = self.tick_max.max(took);
+    }
+    fn data(&self, probes: &Probed) -> serde_json::Value {
+        let ms = |d: Duration| (d.as_secs_f64() * 10000.0).round() / 10.0;
+        let mean = |total: Duration, n: u64| {
+            if n > 0 { ms(total / n as u32) } else { 0.0 }
+        };
+        json!({"ticks":self.ticks,"tick_mean_ms":mean(self.tick_total,self.ticks),"tick_max_ms":ms(self.tick_max),
+            "save_max_ms":ms(self.save_max),"collect_max_ms":ms(self.collect_max),"dispatch_max_ms":ms(self.dispatch_max),
+            "commands":self.commands,"command_wait_max_ms":ms(self.wait_max),"wakes":self.wakes,
+            "starts":self.starts,"start_mean_ms":mean(self.start_total,self.starts),"start_max_ms":ms(self.start_max),
+            "estimate_waits":self.estimate_waits,"yielded":self.yielded,
+            "probes":probes.count,"probe_mean_ms":mean(probes.total,probes.count),"probe_max_ms":ms(probes.max)})
+    }
+}
+
 struct Actor {
     checkpoint: PathBuf,
-    receive: Receiver<Command>,
+    receive: Receiver<Envelope>,
+    /// How long the command being handled waited in the queue.
+    waited: Option<Duration>,
+    /// Tick and command timings of the current run (`loop_stats`).
+    stats: LoopStats,
     send: Sender<Event>,
     session: Option<Session>,
-    active: Option<(usize, Conversion)>,
-    /// Last progress sent for the active conversion, to send only changes.
-    progress: Option<VideoProgress>,
+    /// Jobs in flight, in the order they started: any number of image and copy jobs, or a
+    /// single video, metadata remux or archive (`exclusive`).
+    active: Vec<(usize, Conversion)>,
+    /// Last progress sent per job in flight, to send only changes.
+    progress: HashMap<usize, VideoProgress>,
+    /// Estimated memory of each image or copy job in flight (`parallel::fits`).
+    reserved: HashMap<usize, u64>,
+    /// Given to copy and image workers, which wake the loop when they end.
+    wake: Option<Wake>,
+    /// Set while a `Command::Wake` is queued; cleared by `tick` before it collects.
+    woken: Arc<AtomicBool>,
+    /// Commands taken from the queue and not handled yet: all of them are taken at each
+    /// turn of the loop, and while dispatching or finalizing (`command_waiting`).
+    inbox: VecDeque<Envelope>,
+    /// Commands handled so far (`Event::Handled`).
+    handled: u64,
+    /// Reads image headers for the memory estimate ahead of dispatch, off this thread.
+    prober: Prober,
+    checkpoints: RefCell<Checkpoints>,
+    /// Staging files of published jobs, removed once a checkpoint records them completed: a
+    /// crash before that finds the output linked to its staging file and goes on.
+    unlink: RefCell<Vec<PathBuf>>,
+    save_interval: Duration,
+    snapshot_interval: Duration,
+    finalize_slice: Duration,
+    /// When the last snapshot was sent, and whether a change waits for the next one.
+    snapshot: std::cell::Cell<Option<Instant>>,
+    snapshot_due: std::cell::Cell<bool>,
+    /// A change for the snapshot at the end of this tick (`note`).
+    urgent: std::cell::Cell<bool>,
+    sampler: Box<dyn parallel::Sampler>,
+    sampled: Option<Instant>,
+    /// The latest load sample.
+    load: Option<parallel::Load>,
+    controller: parallel::Controller,
+    cores: usize,
+    /// Dispatching in a running batch since the last start; a new run starts the
+    /// controller from the latest sample.
+    dispatching: bool,
+    /// A job waits for memory; logged once per wait.
+    memory_wait: bool,
+    /// Most jobs in flight at once in this run, for the stats.
+    peak: usize,
+    /// More work is ready at once (finalization was cut at its time slice).
+    again: bool,
     log: Option<Log>,
     pending_plan: Option<(uuid::Uuid, Config, paths::Review)>,
     audio: Option<sound::Player>,
@@ -216,6 +433,132 @@ struct Extraction {
     /// The listing without a password failed because the headers are encrypted. A listing
     /// with a password then proves that password right before anything is extracted.
     headers_encrypted: bool,
+}
+
+/// Image headers read for the memory estimate (`estimate`), and how long the reads took.
+#[derive(Default)]
+struct Probed {
+    estimates: HashMap<uuid::Uuid, u64>,
+    count: u64,
+    total: Duration,
+    max: Duration,
+}
+
+/// Reads the headers of the next pending images for their memory estimate on threads of its
+/// own, ahead of dispatch, and wakes the loop when one is read. On a hard disk busy with the
+/// images in flight one such read took 150 ms on average (300 ms at most); on the engine
+/// thread that was most of each job start, and every command waited behind it. Several
+/// threads read at once, so the reads do not cap how fast jobs start (one thread allowed
+/// about seven starts a second on that disk).
+struct Prober {
+    /// `None` reads at once on the calling thread (tests, which expect the first tick to
+    /// start jobs).
+    requests: Option<Sender<Job>>,
+    shared: Arc<Mutex<Probed>>,
+    /// Jobs asked for and not started yet.
+    requested: HashSet<uuid::Uuid>,
+    /// `estimate`; tests pass a slow one, standing in for a busy disk.
+    estimator: fn(&Job) -> u64,
+}
+impl Prober {
+    const THREADS: usize = 4;
+    fn spawn(wake: Option<Wake>) -> Self {
+        Self::spawn_with(wake, estimate)
+    }
+    fn spawn_with(wake: Option<Wake>, estimator: fn(&Job) -> u64) -> Self {
+        let (requests, receive) = mpsc::channel::<Job>();
+        let receive = Arc::new(Mutex::new(receive));
+        let shared = Arc::new(Mutex::new(Probed::default()));
+        let mut spawned = 0;
+        for _ in 0..Self::THREADS {
+            let (receive, results, wake) = (receive.clone(), shared.clone(), wake.clone());
+            // Not joined: each ends with the engine's sender, after at most one header read.
+            let thread = thread::Builder::new()
+                .name("image-probe".into())
+                .spawn(move || {
+                    loop {
+                        let job = match receive.lock().map(|r| r.recv()) {
+                            Ok(Ok(job)) => job,
+                            _ => return,
+                        };
+                        let started = Instant::now();
+                        // A header that makes the reader panic still gets an estimate, so
+                        // dispatch never waits for one that does not come.
+                        let estimate =
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                estimator(&job)
+                            }))
+                            .unwrap_or(job.source_size + (16 << 20));
+                        let took = started.elapsed();
+                        let mut probed = results.lock().unwrap_or_else(|e| e.into_inner());
+                        probed.estimates.insert(job.id, estimate);
+                        probed.count += 1;
+                        probed.total += took;
+                        probed.max = probed.max.max(took);
+                        drop(probed);
+                        if let Some(wake) = &wake {
+                            wake();
+                        }
+                    }
+                });
+            spawned += usize::from(thread.is_ok());
+        }
+        Self {
+            // Without a thread the engine reads the headers itself, as before.
+            requests: (spawned > 0).then_some(requests),
+            shared,
+            requested: HashSet::new(),
+            estimator,
+        }
+    }
+    #[cfg(test)]
+    fn inline() -> Self {
+        Self {
+            requests: None,
+            shared: Arc::default(),
+            requested: HashSet::new(),
+            estimator: estimate,
+        }
+    }
+    /// Ask for the estimate of `job` once.
+    fn request(&mut self, job: &Job) {
+        if !self.requested.insert(job.id) {
+            return;
+        }
+        let job = match &self.requests {
+            Some(requests) => match requests.send(job.clone()) {
+                Ok(()) => return,
+                Err(error) => error.0,
+            },
+            None => job.clone(),
+        };
+        let estimate = (self.estimator)(&job);
+        let mut probed = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        probed.estimates.insert(job.id, estimate);
+    }
+    /// The estimate of `job` once its header was read.
+    fn estimate(&self, job: &Job) -> Option<u64> {
+        let probed = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        probed.estimates.get(&job.id).copied()
+    }
+    /// The job started (or will be asked for again after a retry).
+    fn forget(&mut self, job: uuid::Uuid) {
+        self.requested.remove(&job);
+        let mut probed = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        probed.estimates.remove(&job);
+    }
+    /// The read times since the previous call.
+    fn take_stats(&self) -> Probed {
+        let mut probed = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        let taken = Probed {
+            estimates: HashMap::new(),
+            count: probed.count,
+            total: probed.total,
+            max: probed.max,
+        };
+        (probed.count, probed.total, probed.max) = (0, Duration::ZERO, Duration::ZERO);
+        taken
+    }
 }
 
 /// Last part of a tool's captured output, for diagnostics.
@@ -376,6 +719,50 @@ impl Actor {
             }
         }
     }
+    /// Parallel images changed while a queue exists. Running jobs go on; dispatch respects
+    /// the new limit from its next turn. During a run the new limit is logged and sent: a
+    /// fixed number as it is, Auto from the latest load sample.
+    fn set_parallel(&mut self, parallel: Parallel) -> Result<()> {
+        let parallel = match parallel {
+            Parallel::Auto => Parallel::Auto,
+            Parallel::Fixed(n) => Parallel::Fixed(n.clamp(1, Parallel::MAX_FIXED)),
+        };
+        let s = self
+            .session
+            .as_mut()
+            .context("No queue is loaded; the setting applies to the next scan")?;
+        let from = s.config.parallel;
+        s.config.parallel = parallel;
+        let state = s.state;
+        self.record(
+            "INFO",
+            "parallel_setting_changed",
+            None,
+            json!({"from":from,"to":parallel,"state":state,"in_flight":self.active.len()}),
+        )?;
+        if self.dispatching && from != parallel {
+            match parallel {
+                Parallel::Auto => {
+                    let mut decision = self.controller.start(self.load);
+                    decision.reason = parallel::Reason::Setting;
+                    self.record_limit(&decision)?;
+                }
+                Parallel::Fixed(n) => {
+                    let _ = self.send.send(Event::Parallel {
+                        limit: usize::from(n),
+                        auto: false,
+                    });
+                    self.record(
+                        "INFO",
+                        "parallel_limit_changed",
+                        None,
+                        json!({"mode":"Fixed","from":null,"to":n,"reason":"setting","cores":self.cores,"in_flight":self.active.len()}),
+                    )?;
+                }
+            }
+        }
+        self.save()
+    }
     fn set_shutdown(&mut self, settings: ShutdownSettings) -> Result<()> {
         if let Err(error) = settings.validate() {
             // Reported instead of failing the command: a command error pauses a running batch.
@@ -473,7 +860,7 @@ impl Actor {
     }
     fn request_plan(&mut self, config: Config, approved: Option<paths::Review>) -> Result<()> {
         ensure!(
-            self.active.is_none()
+            self.active.is_empty()
                 && self
                     .session
                     .as_ref()
@@ -920,7 +1307,7 @@ impl Actor {
                 match self.next_attempt(index)? {
                     // Still the running archive, also while pausing: Pause waits for it.
                     Ok(process) => {
-                        self.active = Some((index, process));
+                        self.active.push((index, process));
                         return self.save();
                     }
                     Err(failure) => self.fail_archive(index, failure, exit, &output)?,
@@ -928,7 +1315,7 @@ impl Actor {
             }
             Err(failure) => self.fail_archive(index, failure, exit, &output)?,
         }
-        self.finish_step()
+        self.finish_step(index)
     }
     /// An archive extracted again after the batch started (Retry failed): plan its files on
     /// their own and append them to the queue (`planner::plan_archive`), so they are converted
@@ -1165,10 +1552,13 @@ impl Actor {
             } else {
                 ensure!(size > 0, "Converter produced an empty file");
             }
-            fs::OpenOptions::new()
-                .write(true)
-                .open(&job.staging)?
-                .sync_all()?;
+            // The copy and image workers flushed their file already; HandBrake does not.
+            if job.kind == Kind::Video {
+                fs::OpenOptions::new()
+                    .write(true)
+                    .open(&job.staging)?
+                    .sync_all()?;
+            }
             Ok(())
         });
         let remux = result.is_ok() && job.kind == Kind::Video && job.creation_time.is_some();
@@ -1187,7 +1577,7 @@ impl Actor {
                 Ok(process) => {
                     let s = self.session.as_mut().context("Missing session")?;
                     s.jobs[index].state = JobState::Running;
-                    self.active = Some((index, process));
+                    self.active.push((index, process));
                 }
                 Err(error) => self.fail_remux(index, &error, "")?,
             }
@@ -1209,7 +1599,7 @@ impl Actor {
                 data,
             )?;
         }
-        self.finish_step()?;
+        self.finish_step(index)?;
         let job = &self.session.as_ref().context("Missing session")?.jobs[index];
         if failed && job.staging.exists() {
             fs::remove_file(&job.staging)?;
@@ -1258,29 +1648,50 @@ impl Actor {
             )?;
             self.record("INFO", "conversion_staged", Some(job_id), data)?;
         }
-        self.finish_step()
+        self.finish_step(index)
     }
-    /// Whether `tick` goes on to dispatch a pending job: the batch runs and one is left.
-    fn dispatches_next(&self) -> bool {
-        self.session.as_ref().is_some_and(|s| {
-            s.state == BatchState::Running && s.jobs.iter().any(|j| j.state == JobState::Pending)
-        })
-    }
-    /// Settle a pause once no step is running, then checkpoint.
-    fn finish_step(&mut self) -> Result<()> {
+    /// A step of the job at `index` ended: settle a pause once nothing runs, then
+    /// checkpoint. At once for a state change, a video or an archive; an image or a copy
+    /// within `save_interval`, because one that is staged but not yet in the checkpoint is
+    /// only converted again after a crash.
+    fn finish_step(&mut self, index: usize) -> Result<()> {
+        let mut transition = false;
         if let Some(s) = &mut self.session
-            && self.active.is_none()
+            && self.active.is_empty()
             && s.state == BatchState::Pausing
         {
             s.state = BatchState::Paused;
+            transition = true;
         }
-        // Keep the staging hard link until completion is durably recorded.
-        self.save()
+        let steady = self
+            .session
+            .as_ref()
+            .is_some_and(|s| matches!(s.jobs[index].kind, Kind::Image | Kind::Copy));
+        if transition || !steady {
+            self.save()
+        } else {
+            self.save_later()
+        }
     }
     /// Prepare and launch the next step of a pending job. `None` means its output was
     /// already published before a crash.
     fn start_job(&mut self, index: usize) -> Result<Option<Conversion>> {
         let s = self.session.as_mut().context("Missing session")?;
+        if s.jobs[index].kind == Kind::Image {
+            // Checked on the worker thread: on a hard disk busy with the images in flight
+            // these few file system calls took up to 350 ms on the engine thread. A source
+            // that changed fails the job when it is collected (`conversion_failed`); an
+            // output already published from its staging file is Staged, and finalization
+            // finds it linked and completes it.
+            let job = s.jobs[index].clone();
+            return Conversion::spawn_image(
+                &s.jobs[index],
+                &s.config,
+                self.wake.clone(),
+                move || prepare_job(&job),
+            )
+            .map(Some);
+        }
         if prepare_job(&s.jobs[index])? {
             return Ok(None);
         }
@@ -1310,13 +1721,14 @@ impl Actor {
             self.read_creation_time(index)?;
         }
         let s = self.session.as_ref().context("Missing session")?;
-        Conversion::spawn(&s.jobs[index], &s.config).map(Some)
+        Conversion::spawn_with(&s.jobs[index], &s.config, self.wake.clone()).map(Some)
     }
     /// Stop an extraction whose output has not grown for `stall_timeout`, and fail it.
     fn watch_stall(&mut self, index: usize) -> Result<()> {
-        let Some((_, process)) = self.active.as_mut() else {
+        let Some(at) = self.active.iter().position(|(i, _)| *i == index) else {
             return Ok(());
         };
+        let process = &self.active[at].1;
         let seen = process.output_len();
         match self.stall {
             Some((bytes, since)) if bytes == seen => {
@@ -1329,7 +1741,7 @@ impl Actor {
                 return Ok(());
             }
         }
-        let (_, mut process) = self.active.take().context("Missing extraction")?;
+        let (_, mut process) = self.active.remove(at);
         process.stop()?;
         let output = process.output();
         self.stall = None;
@@ -1347,7 +1759,7 @@ impl Actor {
             ),
         );
         self.fail_archive(index, failure, None, &output)?;
-        self.finish_step()?;
+        self.finish_step(index)?;
         self.publish();
         Ok(())
     }
@@ -1363,21 +1775,102 @@ impl Actor {
         }
         Ok(())
     }
+    /// Send the session to the GUI now: after a command, a state change, or a video's or an
+    /// archive's step.
     fn publish(&self) {
         if let Some(s) = &self.session {
             let _ = self.send.send(Event::Snapshot(Box::new(s.clone())));
+            self.snapshot.set(Some(Instant::now()));
+            self.snapshot_due.set(false);
+            self.urgent.set(false);
         }
     }
+    /// Steady progress of image and copy jobs: send it with the next snapshot, at most every
+    /// `snapshot_interval`, so many short jobs in flight do not flood the GUI.
+    fn publish_soon(&self) {
+        if self
+            .snapshot
+            .get()
+            .is_none_or(|t| t.elapsed() >= self.snapshot_interval)
+        {
+            self.publish();
+        } else {
+            self.snapshot_due.set(true);
+        }
+    }
+    fn publish_due(&self) {
+        if self.snapshot_due.get() {
+            self.publish_soon();
+        }
+    }
+    /// Write the checkpoint now. Then remove the staging files of the jobs it records
+    /// completed.
     fn save(&self) -> Result<()> {
-        if let Some(s) = &self.session {
-            session::save(s, &self.checkpoint)?;
-            self.record("INFO","checkpoint_saved",None,json!({"state":s.state,"completed":s.completed(),"failed":s.failed(),
-                "staged":s.jobs.iter().filter(|j|j.state==JobState::Staged).count(),"total":s.jobs.len(),"checkpoint":self.checkpoint}))?;
+        let Some(s) = &self.session else {
+            return Ok(());
+        };
+        let started = Instant::now();
+        let bytes = session::save(s, &self.checkpoint)?;
+        let took = started.elapsed();
+        {
+            let mut c = self.checkpoints.borrow_mut();
+            c.last = Some(Instant::now());
+            c.due = false;
+            c.saves += 1;
+            c.total += took;
+            c.max = c.max.max(took);
+            c.bytes = bytes;
+        }
+        let unlink = std::mem::take(&mut *self.unlink.borrow_mut());
+        for path in unlink {
+            if path.exists() {
+                fs::remove_file(&path)?;
+            }
+        }
+        self.record("INFO","checkpoint_saved",None,json!({"state":s.state,"completed":s.completed(),"failed":s.failed(),
+            "staged":s.jobs.iter().filter(|j|j.state==JobState::Staged).count(),"total":s.jobs.len(),"checkpoint":self.checkpoint,
+            "save_ms":took.as_secs_f64()*1000.0,"bytes":bytes}))
+    }
+    /// Steady progress (an image or copy started or ended, a file published): write the
+    /// checkpoint now if the last write is `save_interval` old, otherwise with the next one.
+    fn save_later(&self) -> Result<()> {
+        let mut c = self.checkpoints.borrow_mut();
+        if c.last.is_none_or(|t| t.elapsed() >= self.save_interval) {
+            drop(c);
+            return self.save();
+        }
+        c.coalesced += 1;
+        c.due = true;
+        Ok(())
+    }
+    /// The throttled write, once its interval has passed.
+    fn save_due(&self) -> Result<()> {
+        if self.checkpoints.borrow().due {
+            self.save_later()?;
         }
         Ok(())
     }
+    /// Checkpoint writes so far, logged when a batch finishes.
+    fn record_checkpoint_stats(&self) -> Result<()> {
+        let c = self.checkpoints.borrow();
+        let data = json!({"saves":c.saves,"coalesced":c.coalesced,
+            "total_ms":(c.total.as_secs_f64()*1000.0).round(),
+            "mean_ms":if c.saves>0 {c.total.as_secs_f64()*1000.0/c.saves as f64} else {0.0},
+            "max_ms":c.max.as_secs_f64()*1000.0,"bytes":c.bytes,
+            "interval_ms":self.save_interval.as_millis() as u64,"peak_in_flight":self.peak});
+        drop(c);
+        self.record("INFO", "checkpoint_stats", None, data)
+    }
+    /// Stop every job in flight (they are asked to stop at the same time), remove their
+    /// partial files and requeue them; the batch becomes Paused.
     fn stop(&mut self) -> Result<()> {
-        if let Some((index, mut process)) = self.active.take() {
+        for (_, process) in &self.active {
+            process.cancel();
+        }
+        let active = std::mem::take(&mut self.active);
+        self.progress.clear();
+        self.reserved.clear();
+        for (index, mut process) in active {
             let job_id = self.session.as_ref().map(|s| s.jobs[index].id);
             self.record(
                 "INFO",
@@ -1406,6 +1899,16 @@ impl Actor {
                 // its password attempts too (a password that already worked goes first).
                 self.extraction = None;
                 archive::remove_folder(&partial)?;
+            } else if job.step == Step::Convert
+                && job.output.exists()
+                && same_file::is_same_file(&partial, &job.output).unwrap_or(false)
+            {
+                // An image found already published (`start_job`): its staging file is the
+                // published output, so it is kept and finalization completes the job.
+                job.state = JobState::Staged;
+                let data = json!({"staging":job.staging,"output":job.output,"state":job.state});
+                self.record("INFO", "published_kept", job_id, data)?;
+                continue;
             } else if partial.exists() {
                 fs::remove_file(&partial)?;
             }
@@ -1413,6 +1916,12 @@ impl Actor {
             let data =
                 json!({"staging":job.staging,"partial":partial,"step":job.step,"state":job.state});
             self.record("INFO", "partial_removed_requeued", job_id, data)?;
+        }
+        // A job whose result an error left uncollected is not in flight any more either.
+        if let Some(s) = &mut self.session {
+            for job in s.jobs.iter_mut().filter(|j| j.state == JobState::Running) {
+                job.state = JobState::Pending;
+            }
         }
         if let Some(s) = &mut self.session
             && matches!(
@@ -1431,11 +1940,21 @@ impl Actor {
             self.record(level, event, None, data)?;
             return Ok(false);
         }
+        if let Command::Wake = command {
+            self.stats.wakes += 1;
+            return Ok(false); // `run` ticks right after every command.
+        }
         let command_name = command.name();
+        let waited = self.waited.take();
+        self.stats.commands += 1;
+        self.stats.wait_max = self.stats.wait_max.max(waited.unwrap_or_default());
+        let queued_ms = waited.map(|d| (d.as_secs_f64() * 10000.0).round() / 10.0);
         let details = match &command {
-            Command::Plan(config) => json!({"command":command_name,"config":config}),
+            Command::Plan(config) => {
+                json!({"command":command_name,"config":config,"queued_ms":queued_ms})
+            }
             _ => {
-                json!({"command":command_name,"before_state":self.session.as_ref().map(|s|s.state)})
+                json!({"command":command_name,"before_state":self.session.as_ref().map(|s|s.state),"queued_ms":queued_ms})
             }
         };
         self.record("INFO", "command_received", None, details)?;
@@ -1475,7 +1994,7 @@ impl Actor {
                     let _ = self.send.send(Event::PlanCancelled);
                 }
             }
-            Command::Log { .. } => {}
+            Command::Log { .. } | Command::Wake => {}
             Command::Shutdown => {
                 self.stop()?;
                 self.audio.take();
@@ -1485,7 +2004,7 @@ impl Actor {
             }
             Command::Start(mut s) => {
                 ensure!(
-                    self.active.is_none()
+                    self.active.is_empty()
                         && self.session.as_ref().is_none_or(|s| matches!(
                             s.state,
                             BatchState::Finished | BatchState::Stopped
@@ -1515,7 +2034,7 @@ impl Actor {
                 if let Some(s) = &mut self.session
                     && matches!(s.state, BatchState::Running | BatchState::Finalizing)
                 {
-                    s.state = if self.active.is_some() {
+                    s.state = if !self.active.is_empty() {
                         BatchState::Pausing
                     } else {
                         BatchState::Paused
@@ -1539,6 +2058,7 @@ impl Actor {
             }
             Command::StopAndRequeue => self.stop()?,
             Command::SetShutdown(settings) => self.set_shutdown(settings)?,
+            Command::SetParallel(parallel) => self.set_parallel(parallel)?,
             Command::CancelShutdown => self.cancel_shutdown()?,
             Command::RetryFailed => {
                 let mut replanned = None;
@@ -1553,7 +2073,7 @@ impl Actor {
                     // and appends only its own files (`append_archive`); failed files rerun.
                     let replan = failed_archives > 0 && s.replannable();
                     ensure!(
-                        self.active.is_none()
+                        self.active.is_empty()
                             && (matches!(s.state, BatchState::Finished | BatchState::Paused)
                                 || (replan && s.state == BatchState::Ready)),
                         "Pause before retrying"
@@ -1612,7 +2132,7 @@ impl Actor {
             }
             Command::CloseQueue => {
                 ensure!(
-                    self.active.is_none(),
+                    self.active.is_empty(),
                     "Stop or pause the converter before closing the queue"
                 );
                 if let Some(s) = &mut self.session {
@@ -1639,7 +2159,36 @@ impl Actor {
         }
         Ok(false)
     }
+    /// One round of the engine: collect the jobs that ended and send the progress of the
+    /// others, then publish staged files while finalizing, or start pending jobs up to the
+    /// limit while running. Snapshots of steady progress are coalesced (`publish_soon`).
     fn tick(&mut self) -> Result<()> {
+        let started = Instant::now();
+        let result = self.tick_inner();
+        self.stats.tick(started.elapsed());
+        self.end_of_run()?;
+        result
+    }
+    /// Log `loop_stats` once the batch is no longer active, and start counting anew.
+    fn end_of_run(&mut self) -> Result<()> {
+        let state = self.session.as_ref().map(|s| s.state);
+        let active = |s: Option<BatchState>| {
+            matches!(
+                s,
+                Some(BatchState::Running | BatchState::Pausing | BatchState::Finalizing)
+            )
+        };
+        if active(self.stats.state) && !active(state) {
+            let probes = self.prober.take_stats();
+            let data = self.stats.data(&probes);
+            self.stats = LoopStats::default();
+            self.record("INFO", "loop_stats", None, data)?;
+        }
+        self.stats.state = state;
+        Ok(())
+    }
+    fn tick_inner(&mut self) -> Result<()> {
+        self.again = false;
         // Still running past the deadline: the shutdown was cancelled or blocked elsewhere.
         if self
             .shutdown
@@ -1647,68 +2196,411 @@ impl Actor {
         {
             self.clear_shutdown_record("deadline_passed")?;
         }
-        if self.active.is_none() {
-            self.progress = None;
-        }
-        if let Some((index, process)) = self.active.as_mut() {
-            let index = *index;
-            if !process.done()? {
-                let Some(job) = self.session.as_ref().map(|s| &s.jobs[index]) else {
-                    return Ok(());
-                };
-                let progress = match job.kind {
-                    Kind::Video | Kind::Copy => process.progress(),
-                    Kind::Archive => {
-                        archive::progress(&process.output()).map(|percent| VideoProgress {
-                            task: 1,
-                            tasks: 1,
-                            percent,
-                            fps: None,
-                            avg_fps: None,
-                            eta_seconds: None,
-                        })
-                    }
-                    Kind::Image => None,
-                };
-                if let Some(progress) = progress
-                    && self.progress != Some(progress)
-                {
-                    self.progress = Some(progress);
-                    let _ = self.send.send(Event::Progress {
-                        job: job.id,
-                        progress,
-                    });
-                }
-                if job.kind == Kind::Archive {
-                    return self.watch_stall(index);
-                }
-                return Ok(());
+        let phase = Instant::now();
+        self.save_due()?;
+        self.sample_load()?;
+        self.stats.save_max = self.stats.save_max.max(phase.elapsed());
+        // Before collecting: a worker that ends after this queues a new Wake.
+        self.woken.swap(false, Ordering::AcqRel);
+        let phase = Instant::now();
+        self.collect()?;
+        self.stats.collect_max = self.stats.collect_max.max(phase.elapsed());
+        let state = self.session.as_ref().map(|s| s.state);
+        let phase = Instant::now();
+        let result = match state {
+            Some(BatchState::Finalizing) if self.active.is_empty() => self.finalize(),
+            Some(BatchState::Running) => self.dispatch(),
+            _ => {
+                self.dispatching = false;
+                Ok(())
             }
-            self.progress = None;
+        };
+        self.stats.dispatch_max = self.stats.dispatch_max.max(phase.elapsed());
+        // Every path publishes, an error too (`run` stops, which publishes). A job that ended
+        // is reported with the jobs started after it in the same snapshot, so the GUI never
+        // sees a running batch with nothing running between two files.
+        if self.urgent.get() {
+            self.publish();
+        } else {
+            self.publish_due();
+        }
+        result
+    }
+    /// A change for the next snapshot: at the end of this tick when `urgent` (a state change,
+    /// a video's or an archive's step), otherwise within `snapshot_interval`.
+    fn note(&self, urgent: bool) {
+        if urgent {
+            self.urgent.set(true);
+        } else {
+            self.snapshot_due.set(true);
+        }
+    }
+    /// Collect the jobs in flight that ended, and send the progress of the others.
+    fn collect(&mut self) -> Result<()> {
+        let mut ended = Vec::new();
+        let mut extracting = None;
+        let mut at = 0;
+        while at < self.active.len() {
+            if self.active[at].1.done()? {
+                ended.push(self.active.remove(at));
+                continue;
+            }
+            let index = self.active[at].0;
+            let Some(job) = self.session.as_ref().map(|s| &s.jobs[index]) else {
+                return Ok(());
+            };
+            let process = &self.active[at].1;
+            let progress = match job.kind {
+                Kind::Video | Kind::Copy => process.progress(),
+                Kind::Archive => {
+                    archive::progress(&process.output()).map(|percent| VideoProgress {
+                        task: 1,
+                        tasks: 1,
+                        percent,
+                        fps: None,
+                        avg_fps: None,
+                        eta_seconds: None,
+                    })
+                }
+                Kind::Image => None,
+            };
+            if let Some(progress) = progress
+                && self.progress.get(&index) != Some(&progress)
+            {
+                self.progress.insert(index, progress);
+                let _ = self.send.send(Event::Progress {
+                    job: job.id,
+                    progress,
+                });
+            }
+            if job.kind == Kind::Archive {
+                extracting = Some(index);
+            }
+            at += 1;
+        }
+        let before = self.session.as_ref().map(|s| s.state);
+        for (index, process) in ended {
+            self.progress.remove(&index);
+            self.reserved.remove(&index);
             self.stall = None;
-            let (_, process) = self.active.take().context("Missing conversion")?;
             let job = &self.session.as_ref().context("Missing session")?.jobs[index];
+            self.note(exclusive(job));
             match (job.kind, job.step) {
                 (Kind::Archive, _) => self.finish_archive(index, process)?,
                 (_, Step::Convert) => self.finish_conversion(index, process)?,
                 (_, Step::Metadata) => self.finish_remux(index, process)?,
             }
-            if self.active.is_some() {
-                self.publish();
-                return Ok(()); // The video moved on to its metadata remux.
-            }
-            // When the next job starts below in this same tick, its snapshot reports both, so
-            // the GUI never sees a running batch with nothing running between two files: that
-            // gap lasts a whole checkpoint save. Every path below publishes, an error too
-            // (`run` stops, which publishes).
-            if !self.dispatches_next() {
-                self.publish();
-            }
         }
-        let Some(s) = &mut self.session else {
+        // The pause settled with the last of several jobs: the checkpoint has them all.
+        if self.session.as_ref().map(|s| s.state) != before {
+            self.note(true);
+            self.save()?;
+        }
+        match extracting {
+            Some(index) => self.watch_stall(index),
+            None => Ok(()),
+        }
+    }
+    /// Take a load sample every `SAMPLE_INTERVAL`, and let the controller adjust the limit
+    /// while an Auto batch dispatches. Logs only a change of the limit.
+    fn sample_load(&mut self) -> Result<()> {
+        if self.sampled.is_some_and(|t| t.elapsed() < SAMPLE_INTERVAL) {
+            return Ok(());
+        }
+        self.sampled = Some(Instant::now());
+        let Some(load) = self.sampler.sample() else {
             return Ok(());
         };
-        if s.state == BatchState::Finalizing {
+        self.load = Some(load);
+        let auto = self.dispatching
+            && self.session.as_ref().is_some_and(|s| {
+                s.state == BatchState::Running && s.config.parallel == Parallel::Auto
+            });
+        if auto && let Some(decision) = self.controller.update(load) {
+            self.record_limit(&decision)?;
+        }
+        Ok(())
+    }
+    fn record_limit(&self, decision: &parallel::Decision) -> Result<()> {
+        let _ = self.send.send(Event::Parallel {
+            limit: decision.to,
+            auto: true,
+        });
+        let load = decision.load;
+        let percent = |share: f64| (share * 1000.0).round() / 10.0;
+        self.record(
+            "INFO",
+            "parallel_limit_changed",
+            None,
+            json!({"mode":"Auto","from":decision.from,"to":decision.to,"reason":decision.reason.name(),
+                "other_load_percent":load.map(|l| percent((l.system - l.own).max(0.0))),
+                "system_percent":load.map(|l| percent(l.system)),"own_percent":load.map(|l| percent(l.own)),
+                "available_memory_mb":load.map(|l| l.available_memory >> 20),
+                "cores":self.cores,"max":self.controller.max(),"in_flight":self.active.len()}),
+        )
+    }
+    /// How many image and copy jobs may run now.
+    fn limit(&self) -> usize {
+        match self.session.as_ref().map(|s| s.config.parallel) {
+            Some(Parallel::Fixed(n)) => usize::from(n.max(1)),
+            _ => self.controller.limit(),
+        }
+    }
+    /// A running batch: start pending jobs in plan order. Image and copy jobs run side by
+    /// side up to the limit and the memory budget; a video, a metadata remux or an archive
+    /// waits until nothing runs and then runs alone. Nothing pending and nothing running
+    /// moves on to the planning of the extracted files or to Finalizing.
+    fn dispatch(&mut self) -> Result<()> {
+        let s = self.session.as_ref().context("Missing session")?;
+        if !s.jobs.iter().any(|j| j.state == JobState::Pending) {
+            if !self.active.is_empty() {
+                return Ok(()); // The last jobs in flight finish first.
+            }
+            self.dispatching = false;
+            if s.extracting {
+                return self.finish_extraction();
+            }
+            let s = self.session.as_mut().context("Missing session")?;
+            s.state = BatchState::Finalizing;
+            self.save()?;
+            self.note(true);
+            return Ok(());
+        }
+        self.look_ahead();
+        loop {
+            // A command that arrived meanwhile goes first: a Pause stops the next start.
+            if self.command_waiting() {
+                self.stats.yielded += 1;
+                self.again = true;
+                break;
+            }
+            let s = self.session.as_ref().context("Missing session")?;
+            if s.state != BatchState::Running {
+                break; // A failed archive or remux start can end the run.
+            }
+            let Some(index) = s.jobs.iter().position(|j| j.state == JobState::Pending) else {
+                break;
+            };
+            let job = &s.jobs[index];
+            let alone = exclusive(job);
+            if alone && !self.active.is_empty() {
+                break; // Drain the jobs in flight first.
+            }
+            let estimate = if alone {
+                0
+            } else {
+                if self.active.iter().any(|(i, _)| exclusive(&s.jobs[*i])) {
+                    break;
+                }
+                if self.dispatching && self.active.len() >= self.limit() {
+                    break;
+                }
+                let estimate = match job.kind {
+                    Kind::Copy => parallel::COPY_ESTIMATE,
+                    _ => match self.prober.estimate(job) {
+                        Some(estimate) => estimate,
+                        None => {
+                            // The prober wakes the loop once the header is read.
+                            self.prober.request(job);
+                            self.stats.estimate_waits += 1;
+                            break;
+                        }
+                    },
+                };
+                if !self.active.is_empty() {
+                    let reserved = self.reserved.values().sum();
+                    let memory = self.sampler.memory();
+                    if !parallel::fits(estimate, reserved, memory) {
+                        if !self.memory_wait {
+                            self.memory_wait = true;
+                            let data = json!({"estimate_mb":estimate>>20,"reserved_mb":reserved>>20,
+                                "available_memory_mb":memory.map(|m| m.0>>20),"in_flight":self.active.len()});
+                            self.record("INFO", "parallel_memory_wait", Some(job.id), data)?;
+                        }
+                        break;
+                    }
+                }
+                self.memory_wait = false;
+                estimate
+            };
+            // Once per run, not per dispatch: on a hard disk busy with the jobs in flight
+            // these few file system calls took up to 800 ms. Each job's own staging folder is
+            // still created before it starts (`prepare_job`), and publication checks the
+            // output folder again.
+            if !self.dispatching {
+                ensure!(
+                    s.config.output.is_dir(),
+                    "Output folder was removed or replaced. Restore it before resuming."
+                );
+                workspace::create(s)?;
+                self.begin_run()?;
+                if !alone && self.active.len() >= self.limit() {
+                    break;
+                }
+            }
+            if alone {
+                self.start_alone(index)?;
+                break;
+            }
+            let start = Instant::now();
+            self.start_file(index, estimate)?;
+            let took = start.elapsed();
+            self.stats.starts += 1;
+            self.stats.start_total += took;
+            self.stats.start_max = self.stats.start_max.max(took);
+            self.note(false);
+            let s = self.session.as_ref().context("Missing session")?;
+            if s.jobs[index].state != JobState::Running {
+                self.save_later()?; // Completed or failed at its start.
+            }
+        }
+        self.peak = self.peak.max(self.active.len());
+        Ok(())
+    }
+    /// Ask the prober for the estimates of the next pending images in plan order, about two
+    /// rounds of the limit ahead, so they are read by the time a slot is free.
+    fn look_ahead(&mut self) {
+        let ahead = (2 * self.limit()).clamp(4, 32);
+        let Some(s) = &self.session else {
+            return;
+        };
+        let next: Vec<&Job> = s
+            .jobs
+            .iter()
+            .filter(|j| j.state == JobState::Pending && j.kind == Kind::Image && !exclusive(j))
+            .take(ahead)
+            .collect();
+        for job in next {
+            self.prober.request(job);
+        }
+    }
+    /// Take the commands queued now into the inbox (Wakes are only counted) and say whether
+    /// one waits. Called between two job starts and two published files. At most `DRAIN`
+    /// at a time, so a sender that never stops cannot keep the loop here.
+    fn command_waiting(&mut self) -> bool {
+        const DRAIN: usize = 1024;
+        for _ in 0..DRAIN {
+            let Ok(envelope) = self.receive.try_recv() else {
+                break;
+            };
+            if matches!(envelope.command, Command::Wake) {
+                self.stats.wakes += 1;
+            } else {
+                self.inbox.push_back(envelope);
+            }
+        }
+        !self.inbox.is_empty()
+    }
+    /// The first dispatch of a run (Start, Resume, a retry): log the workspace and take the
+    /// limit from the load measured since the previous sample.
+    fn begin_run(&mut self) -> Result<()> {
+        self.dispatching = true;
+        self.peak = 0;
+        let s = self.session.as_ref().context("Missing session")?;
+        let (id, workspace) = (s.id, workspace::root(&s.config.output, s.id, s.version));
+        let parallel = s.config.parallel;
+        if let Some(log) = &self.log {
+            log.event(
+                "INFO",
+                "workspace_ready",
+                Some(id),
+                None,
+                json!({"workspace":workspace}),
+            )?;
+        }
+        match parallel {
+            Parallel::Auto => {
+                if let Some(load) = self.sampler.sample() {
+                    self.load = Some(load);
+                }
+                self.sampled = Some(Instant::now());
+                let decision = self.controller.start(self.load);
+                self.record_limit(&decision)
+            }
+            Parallel::Fixed(n) => {
+                let _ = self.send.send(Event::Parallel {
+                    limit: usize::from(n.max(1)),
+                    auto: false,
+                });
+                self.record(
+                "INFO",
+                "parallel_limit_changed",
+                None,
+                json!({"mode":"Fixed","from":null,"to":n.max(1),"reason":"fixed","cores":self.cores}),
+                )
+            }
+        }
+    }
+    /// Start an archive, a video or a metadata remux, which runs alone. Checkpointed at once.
+    fn start_alone(&mut self, index: usize) -> Result<()> {
+        let s = self.session.as_ref().context("Missing session")?;
+        if s.jobs[index].kind == Kind::Archive {
+            match self.start_archive(index)? {
+                Ok(process) => {
+                    let s = self.session.as_mut().context("Missing session")?;
+                    s.jobs[index].state = JobState::Running;
+                    self.active.push((index, process));
+                    self.started = Some(Instant::now());
+                    self.stall = None;
+                }
+                Err(failure) => self.fail_archive(index, failure, None, "")?,
+            }
+        } else {
+            self.start_file(index, 0)?;
+        }
+        self.note(true);
+        self.save()
+    }
+    /// Start a video, image or copy job (or a kept encode's remux): Running, or Completed
+    /// when its output was published before a crash, or Failed when it cannot start.
+    fn start_file(&mut self, index: usize, estimate: u64) -> Result<()> {
+        if let Some(s) = &self.session {
+            self.prober.forget(s.jobs[index].id);
+        }
+        let result = self.start_job(index);
+        let in_flight = self.active.len() + usize::from(matches!(result, Ok(Some(_))));
+        let s = self.session.as_mut().context("Missing session")?;
+        let job = &mut s.jobs[index];
+        match result {
+            Ok(Some(process)) => {
+                if let Some(log) = &self.log
+                    && job.step == Step::Convert
+                {
+                    log.event("INFO","job_started",Some(s.id),Some(job.id),json!({"converter_pid":process.id(),"input":job.input,"staging":job.staging,"output":job.output,"kind":job.kind,
+                    "executable":match job.kind { Kind::Video => Some(&s.config.handbrake), Kind::Image | Kind::Copy | Kind::Archive => None },
+                    "bytes":job.source_size,"in_flight":in_flight,"estimate_mb":estimate>>20}))?;
+                }
+                job.state = JobState::Running;
+                self.active.push((index, process));
+                if estimate > 0 {
+                    self.reserved.insert(index, estimate);
+                }
+            }
+            Ok(None) => job.state = JobState::Completed,
+            Err(error) if job.step == Step::Metadata => self.fail_remux(index, &error, "")?,
+            Err(error) => {
+                if let Some(log) = &self.log {
+                    log.event(
+                        "ERROR",
+                        "job_start_failed",
+                        Some(s.id),
+                        Some(job.id),
+                        json!({"input":job.input,"error":format!("{error:#}")}),
+                    )?;
+                }
+                job.state = JobState::Failed(format!("{error:#}"));
+            }
+        }
+        Ok(())
+    }
+    /// Publish staged files, then the empty folders, for up to `finalize_slice`, then hand
+    /// back to the loop for commands (`again`). A published file is checkpointed within
+    /// `save_interval`; its staging hard link is removed only after that write. With
+    /// nothing left the batch finishes.
+    fn finalize(&mut self) -> Result<()> {
+        let slice = Instant::now() + self.finalize_slice;
+        loop {
+            let s = self.session.as_mut().context("Missing session")?;
             if let Some(index) = s.jobs.iter().position(|j| j.state == JobState::Staged) {
                 let job = &mut s.jobs[index];
                 if let Some(log) = &self.log {
@@ -1745,126 +2637,58 @@ impl Actor {
                 if let Err(error) = publish_output(job, &s.config.output) {
                     s.state = BatchState::Paused;
                     self.save()?;
-                    self.publish();
+                    self.note(true);
                     return Err(error); // Keep converted data for a finalization retry.
                 }
                 job.state = JobState::Completed;
                 let data = json!({"staging":job.staging,"output":job.output,
                     "keep_modified_time":keep,"kind":job.kind});
                 let job_id = job.id;
+                self.unlink.borrow_mut().push(job.staging.clone());
                 self.record("INFO", "output_published", Some(job_id), data)?;
-                self.save()?;
-                let job = &self.session.as_ref().context("Missing session")?.jobs[index];
-                if job.staging.exists() {
-                    fs::remove_file(&job.staging)?;
-                }
-                self.publish();
-                return Ok(());
-            }
-            // Empty folders of a copy-only batch, after the files, one per tick like them.
-            if let Some(folder) = s.folders.first().cloned() {
+                self.save_later()?;
+                self.note(false);
+            } else if let Some(folder) = s.folders.first().cloned() {
+                // Empty folders of a copy-only batch, after the files.
                 let existed = folder.is_dir();
                 if let Err(error) = publish_folder(&folder, &s.config.output) {
                     s.state = BatchState::Paused;
                     self.save()?;
-                    self.publish();
+                    self.note(true);
                     return Err(error);
                 }
                 s.folders.remove(0);
                 let data = json!({"folder":folder,"existed":existed,"left":s.folders.len()});
                 self.record("INFO", "folder_published", None, data)?;
+                self.save_later()?;
+                self.note(false);
+            } else {
+                s.state = BatchState::Finished;
                 self.save()?;
-                self.publish();
+                let finished = self.session.as_ref().context("Missing session")?;
+                // Kept only while Retry failed can still run something: failed files and
+                // failed archives, which can be extracted again after the batch finished too.
+                let retained = finished.retryable() > 0;
+                if !retained {
+                    cleanup_workspace(&self.log, finished)?;
+                }
+                self.record("INFO","batch_finished",None,json!({"completed":finished.completed(),"failed":finished.failed(),"workspace_retained":retained}))?;
+                // Writes the completion marker first, a checkpoint the stats count.
+                self.notify_completion()?;
+                self.record_checkpoint_stats()?;
+                self.note(true);
                 return Ok(());
             }
-            s.state = BatchState::Finished;
-            self.save()?;
-            let finished = self.session.as_ref().context("Missing session")?;
-            // Kept only while Retry failed can still run something: failed files and failed
-            // archives, which can be extracted again after the batch finished too.
-            let retained = finished.retryable() > 0;
-            if !retained {
-                cleanup_workspace(&self.log, finished)?;
+            if Instant::now() >= slice {
+                self.again = true;
+                return Ok(());
             }
-            self.record("INFO","batch_finished",None,json!({"completed":finished.completed(),"failed":finished.failed(),"workspace_retained":retained}))?;
-            self.notify_completion()?;
-            self.publish();
-            return Ok(());
-        }
-        if s.state != BatchState::Running {
-            return Ok(());
-        }
-        let Some(index) = s.jobs.iter().position(|j| j.state == JobState::Pending) else {
-            if s.extracting {
-                return self.finish_extraction();
-            }
-            s.state = BatchState::Finalizing;
-            self.save()?;
-            self.publish();
-            return Ok(());
-        };
-        ensure!(
-            s.config.output.is_dir(),
-            "Output folder was removed or replaced. Restore it before resuming."
-        );
-        workspace::create(s)?;
-        if let Some(log) = &self.log {
-            log.event(
-                "INFO",
-                "workspace_ready",
-                Some(s.id),
-                None,
-                json!({"workspace":workspace::root(&s.config.output,s.id,s.version)}),
-            )?;
-        }
-        if s.jobs[index].kind == Kind::Archive {
-            match self.start_archive(index)? {
-                Ok(process) => {
-                    let s = self.session.as_mut().context("Missing session")?;
-                    s.jobs[index].state = JobState::Running;
-                    self.active = Some((index, process));
-                    self.started = Some(Instant::now());
-                    self.stall = None;
-                }
-                Err(failure) => self.fail_archive(index, failure, None, "")?,
-            }
-            self.save()?;
-            self.publish();
-            return Ok(());
-        }
-        let result = self.start_job(index);
-        let s = self.session.as_mut().context("Missing session")?;
-        let job = &mut s.jobs[index];
-        match result {
-            Ok(Some(process)) => {
-                if let Some(log) = &self.log
-                    && job.step == Step::Convert
-                {
-                    log.event("INFO","job_started",Some(s.id),Some(job.id),json!({"converter_pid":process.id(),"input":job.input,"staging":job.staging,"output":job.output,"kind":job.kind,
-                    "executable":match job.kind { Kind::Video => Some(&s.config.handbrake), Kind::Image | Kind::Copy | Kind::Archive => None },
-                    "bytes":job.source_size}))?;
-                }
-                job.state = JobState::Running;
-                self.active = Some((index, process));
-            }
-            Ok(None) => job.state = JobState::Completed,
-            Err(error) if job.step == Step::Metadata => self.fail_remux(index, &error, "")?,
-            Err(error) => {
-                if let Some(log) = &self.log {
-                    log.event(
-                        "ERROR",
-                        "job_start_failed",
-                        Some(s.id),
-                        Some(job.id),
-                        json!({"input":job.input,"error":format!("{error:#}")}),
-                    )?;
-                }
-                job.state = JobState::Failed(format!("{error:#}"));
+            if self.command_waiting() {
+                self.stats.yielded += 1;
+                self.again = true;
+                return Ok(());
             }
         }
-        self.save()?;
-        self.publish();
-        Ok(())
     }
     fn run(mut self) {
         let directory = self
@@ -1904,14 +2728,16 @@ impl Actor {
                     json!({"error":message}),
                 );
                 let _ = self.send.send(Event::Error(message.clone()));
-                while let Ok(command) = self.receive.recv() {
+                while let Ok(Envelope { command, .. }) = self.receive.recv() {
                     if matches!(command, Command::Shutdown) {
                         break;
                     }
-                    if matches!(command, Command::Log { .. }) {
+                    if matches!(command, Command::Log { .. } | Command::Wake) {
                         continue;
                     }
                     let _ = self.send.send(Event::Error(message.clone()));
+                    self.handled += 1;
+                    let _ = self.send.send(Event::Handled(self.handled));
                 }
                 let _ = self.send.send(Event::Closed);
                 return;
@@ -1927,28 +2753,58 @@ impl Actor {
                 "Cannot restore the scheduled shutdown: {error:#}"
             )));
         }
-        loop {
-            let result = match self.receive.recv_timeout(Duration::from_millis(50)) {
-                Ok(command) => self.command(command),
-                Err(mpsc::RecvTimeoutError::Timeout) => Ok(false),
-                Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    let _ = self.stop();
-                    break;
-                }
+        // The baseline of the first load sample, so a batch started soon after has one.
+        let _ = self.sampler.sample();
+        self.sampled = Some(Instant::now());
+        'run: loop {
+            // Copy and image workers and the prober wake the loop (`Command::Wake`); processes
+            // and progress are polled. More work ready at once does not wait at all.
+            let wait = if self.again || !self.inbox.is_empty() {
+                Duration::ZERO
+            } else {
+                Duration::from_millis(50)
             };
-            match result {
-                Ok(true) => break,
-                Err(error) => {
-                    let _ = self.record(
-                        "ERROR",
-                        "engine_error",
-                        None,
-                        json!({"error":format!("{error:#}"),"source":"command"}),
-                    );
-                    let _ = self.stop();
-                    let _ = self.send.send(Event::Error(format!("{error:#}")));
+            match self.receive.recv_timeout(wait) {
+                Ok(envelope) => self.inbox.push_back(envelope),
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    if self.inbox.is_empty() {
+                        let _ = self.stop();
+                        break;
+                    }
                 }
-                _ => {}
+            }
+            // Every queued command before the next tick, in the order sent; Wakes only
+            // wake the loop.
+            self.command_waiting();
+            while let Some(Envelope { command, sent }) = self.inbox.pop_front() {
+                if matches!(command, Command::Wake) {
+                    self.stats.wakes += 1;
+                    continue;
+                }
+                let counted = !matches!(command, Command::Log { .. });
+                self.waited = Some(sent.elapsed());
+                let close = match self.command(command) {
+                    Ok(close) => close,
+                    Err(error) => {
+                        let _ = self.record(
+                            "ERROR",
+                            "engine_error",
+                            None,
+                            json!({"error":format!("{error:#}"),"source":"command"}),
+                        );
+                        let _ = self.stop();
+                        let _ = self.send.send(Event::Error(format!("{error:#}")));
+                        false
+                    }
+                };
+                if counted {
+                    self.handled += 1;
+                    let _ = self.send.send(Event::Handled(self.handled));
+                }
+                if close {
+                    break 'run;
+                }
             }
             if let Err(error) = self.poll_audio() {
                 let _ = self
@@ -2018,6 +2874,22 @@ fn cleanup_workspace(log: &Option<Log>, s: &Session) -> Result<()> {
         )?;
     }
     result
+}
+
+/// A video, a metadata remux or an archive: it runs with no other job.
+fn exclusive(job: &Job) -> bool {
+    matches!(job.kind, Kind::Video | Kind::Archive) || job.step == Step::Metadata
+}
+
+/// Estimated memory of an image or copy job, for the memory budget. An image whose header
+/// cannot be read is counted by its file size; its conversion fails quickly anyway.
+fn estimate(job: &Job) -> u64 {
+    match job.kind {
+        Kind::Copy => parallel::COPY_ESTIMATE,
+        _ => crate::image_convert::probe(&job.input).map_or(job.source_size + (16 << 20), |h| {
+            crate::image_convert::memory_estimate(job.source_size, &h)
+        }),
+    }
 }
 
 fn prepare_job(job: &Job) -> Result<bool> {
@@ -2174,6 +3046,21 @@ mod tests {
     fn at(seconds: u64) -> SystemTime {
         SystemTime::UNIX_EPOCH + Duration::from_secs(seconds)
     }
+    /// Load samples the test hands out one per call, and the free memory it reports.
+    #[derive(Clone, Default)]
+    struct FakeSampler {
+        loads: Arc<Mutex<Vec<parallel::Load>>>,
+        memory: Arc<Mutex<Option<(u64, u64)>>>,
+    }
+    impl parallel::Sampler for FakeSampler {
+        fn sample(&mut self) -> Option<parallel::Load> {
+            let mut loads = self.loads.lock().unwrap();
+            (!loads.is_empty()).then(|| loads.remove(0))
+        }
+        fn memory(&mut self) -> Option<(u64, u64)> {
+            *self.memory.lock().unwrap()
+        }
+    }
     fn actor(root: &std::path::Path) -> Actor {
         actor_with(root, FakePower::default()).0
     }
@@ -2185,8 +3072,33 @@ mod tests {
             receive,
             send,
             session: None,
-            active: None,
-            progress: None,
+            active: Vec::new(),
+            progress: HashMap::new(),
+            reserved: HashMap::new(),
+            wake: None,
+            woken: Arc::default(),
+            inbox: VecDeque::new(),
+            handled: 0,
+            prober: Prober::inline(),
+            checkpoints: RefCell::default(),
+            unlink: RefCell::default(),
+            // Every change is written at once, as the tests read the checkpoint after each
+            // step; the throttle has tests of its own.
+            save_interval: Duration::ZERO,
+            snapshot_interval: Duration::ZERO,
+            finalize_slice: FINALIZE_SLICE,
+            snapshot: Default::default(),
+            snapshot_due: Default::default(),
+            urgent: Default::default(),
+            sampler: Box::new(FakeSampler::default()),
+            sampled: None,
+            load: None,
+            controller: parallel::Controller::new(12, 11),
+            cores: 12,
+            dispatching: false,
+            memory_wait: false,
+            peak: 0,
+            again: false,
             log: None,
             pending_plan: None,
             audio: None,
@@ -2200,6 +3112,8 @@ mod tests {
             shutdown: None,
             extraction: None,
             remembered: HashMap::new(),
+            waited: None,
+            stats: LoopStats::default(),
         };
         (actor, events)
     }
@@ -2220,6 +3134,12 @@ mod tests {
     fn run_until_settled(a: &mut Actor) {
         for _ in 0..4 {
             a.tick().unwrap();
+            // A worker thread may not have ended yet: wait for it like the loop does.
+            let deadline = std::time::Instant::now() + Duration::from_secs(20);
+            while !a.active.is_empty() && std::time::Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(5));
+                a.tick().unwrap();
+            }
         }
     }
     fn records(root: &std::path::Path, event: &str) -> Vec<serde_json::Value> {
@@ -2261,6 +3181,8 @@ mod tests {
             keep_modified_time: false,
             sound: SoundSettings::silent(),
             shutdown: ShutdownSettings::default(),
+            // The tests below assume one job at a time; parallel tests set their own.
+            parallel: Parallel::Fixed(1),
         }
     }
     #[test]
@@ -2291,7 +3213,7 @@ mod tests {
         .unwrap();
         assert!(config.output.is_dir());
         assert_eq!(a.session.as_ref().unwrap().state, BatchState::Ready);
-        assert!(a.active.is_none()); // Confirmation scans only; it does not start a converter.
+        assert!(a.active.is_empty()); // Confirmation scans only; it does not start a converter.
     }
     #[test]
     fn changed_output_requires_a_fresh_confirmation() {
@@ -2515,9 +3437,9 @@ mod tests {
         s.state = BatchState::Running;
         s.jobs[0].state = JobState::Running;
         a.session = Some(s);
-        a.active = Some((0, Conversion::sleeping_fixture()));
+        a.active = vec![(0, Conversion::sleeping_fixture())];
         a.command(Command::StopAndRequeue).unwrap();
-        assert!(a.active.is_none());
+        assert!(a.active.is_empty());
         let s = session::load(&a.checkpoint).unwrap();
         assert_eq!(s.state, BatchState::Paused);
         assert_eq!(s.jobs[0].state, JobState::Pending);
@@ -2587,7 +3509,7 @@ mod tests {
         s.state = BatchState::Running;
         s.jobs[0].state = JobState::Running;
         a.session = Some(s);
-        a.active = Some((0, Conversion::sleeping_fixture()));
+        a.active = vec![(0, Conversion::sleeping_fixture())];
         a.command(Command::StopAndRequeue).unwrap();
         a.tick().unwrap();
         assert_eq!(a.session.as_ref().unwrap().state, BatchState::Paused);
@@ -2964,14 +3886,14 @@ mod tests {
         s.jobs[0].creation_time = creation_time.map(Into::into);
         s.state = BatchState::Running;
         a.session = Some(s);
-        a.active = Some((0, Conversion::exit_fixture(0, "")));
+        a.active = vec![(0, Conversion::exit_fixture(0, ""))];
     }
     /// Tick like the engine loop until no step runs and the batch rests.
     fn settle(a: &mut Actor) {
         let deadline = std::time::Instant::now() + Duration::from_secs(20);
         loop {
             a.tick().unwrap();
-            let busy = a.active.is_some()
+            let busy = !a.active.is_empty()
                 || a.session.as_ref().is_some_and(|s| {
                     matches!(
                         s.state,
@@ -3247,9 +4169,9 @@ mod tests {
         let s = a.session.as_mut().unwrap();
         s.jobs[0].step = Step::Metadata;
         fs::write(metadata::remux_path(&staging), b"partial").unwrap();
-        a.active = Some((0, Conversion::sleeping_fixture()));
+        a.active = vec![(0, Conversion::sleeping_fixture())];
         a.command(Command::StopAndRequeue).unwrap();
-        assert!(a.active.is_none());
+        assert!(a.active.is_empty());
         let restored = session::load(&a.checkpoint).unwrap();
         assert_eq!(restored.state, BatchState::Paused);
         assert_eq!(
@@ -3413,7 +4335,7 @@ mod tests {
         a.command(Command::Plan(config)).unwrap();
         a.command(Command::Resume).unwrap();
         a.tick().unwrap(); // The first image starts.
-        assert!(a.active.is_some());
+        assert!(!a.active.is_empty());
         a.command(Command::Pause).unwrap();
         settle(&mut a);
         let s = a.session.as_ref().unwrap();
@@ -3429,14 +4351,14 @@ mod tests {
         let s = a.session.as_mut().unwrap();
         s.jobs[1].state = JobState::Running;
         let staging = s.jobs[1].staging.clone();
-        a.active = Some((1, Conversion::unfinished_image_fixture(&staging)));
+        a.active = vec![(1, Conversion::unfinished_image_fixture(&staging))];
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         while !staging.exists() {
             assert!(std::time::Instant::now() < deadline);
             thread::sleep(Duration::from_millis(5));
         }
         a.command(Command::StopAndRequeue).unwrap();
-        assert!(a.active.is_none());
+        assert!(a.active.is_empty());
         assert!(!staging.exists());
         let restored = session::load(&a.checkpoint).unwrap();
         assert_eq!(restored.state, BatchState::Paused);
@@ -3620,7 +4542,7 @@ mod tests {
         s.jobs[0].state = JobState::Running;
         let (staging, size) = (s.jobs[0].staging.clone(), s.jobs[0].source_size);
         a.session = Some(s);
-        a.active = Some((0, Conversion::slow_copy_fixture(&staging, size)));
+        a.active = vec![(0, Conversion::slow_copy_fixture(&staging, size))];
         a.command(Command::Pause).unwrap();
         assert_eq!(a.session.as_ref().unwrap().state, BatchState::Pausing);
         settle(&mut a);
@@ -3639,7 +4561,7 @@ mod tests {
         s.jobs[0].state = JobState::Running;
         let (staging, id) = (s.jobs[0].staging.clone(), s.jobs[0].id);
         a.session = Some(s);
-        a.active = Some((0, Conversion::slow_copy_fixture(&staging, 1 << 30)));
+        a.active = vec![(0, Conversion::slow_copy_fixture(&staging, 1 << 30))];
         for _ in 0..30 {
             a.tick().unwrap();
             thread::sleep(Duration::from_millis(10));
@@ -3653,7 +4575,7 @@ mod tests {
         let started = std::time::Instant::now();
         a.command(Command::StopAndRequeue).unwrap();
         assert!(started.elapsed() < Duration::from_secs(2));
-        assert!(a.active.is_none());
+        assert!(a.active.is_empty());
         let restored = session::load(&a.checkpoint).unwrap();
         assert_eq!(restored.state, BatchState::Paused);
         assert_eq!(restored.jobs[0].state, JobState::Pending);
@@ -4171,7 +5093,7 @@ mod tests {
         a.command(Command::Pause).unwrap();
         assert_eq!(session(&a).state, BatchState::Pausing); // Waits for the archive.
         a.command(Command::StopAndRequeue).unwrap();
-        assert!(a.active.is_none());
+        assert!(a.active.is_empty());
         assert!(!staging.exists());
         let restored = session::load(&a.checkpoint).unwrap();
         assert_eq!(restored.state, BatchState::Paused);
@@ -4811,7 +5733,7 @@ mod tests {
         let staging = archive_job(&a, "entries.zip").staging.clone();
         assert!(staging.join("partial.bin").is_file());
         a.command(Command::StopAndRequeue).unwrap();
-        assert!(a.active.is_none() && a.extraction.is_none());
+        assert!(a.active.is_empty() && a.extraction.is_none());
         assert!(!staging.exists());
         let s = session(&a);
         assert_eq!(s.state, BatchState::Paused);
@@ -5022,7 +5944,7 @@ mod tests {
         a.command(Command::Resume).unwrap();
         a.tick().unwrap();
         // Archive jobs come first, so it extracts before b.txt and c.txt.
-        assert_eq!(a.active.as_ref().map(|(i, _)| *i), Some(0));
+        assert_eq!(a.active.first().map(|(i, _)| *i), Some(0));
         let deadline = std::time::Instant::now() + Duration::from_secs(20);
         while archive_job(&a, "secret.zip").state != JobState::Completed {
             a.tick().unwrap();
@@ -5087,5 +6009,835 @@ mod tests {
             b"arrived meanwhile"
         );
         assert_eq!(fs::read(output.join("loose.txt")).unwrap(), b"loose.txt");
+    }
+
+    // ---- Parallel image and copy jobs, checkpoint throttling, crash recovery ----
+
+    /// `n` PNG images of `size`×`size` (half in "A", half in "B") planned with `parallel`.
+    fn planned_many(root: &std::path::Path, n: usize, size: u32, parallel: Parallel) -> Session {
+        let input = root.join("in");
+        for i in 0..n {
+            let folder = input.join(if i % 2 == 0 { "A" } else { "B" });
+            fs::create_dir_all(&folder).unwrap();
+            image::RgbImage::from_fn(size, size, |x, y| {
+                image::Rgb([(x + i as u32) as u8, y as u8, 80])
+            })
+            .save(folder.join(format!("{i:02}.png")))
+            .unwrap();
+        }
+        fs::create_dir_all(root.join("out")).unwrap();
+        planner::plan(Config {
+            resolution: [64, 64],
+            parallel,
+            ..config(root)
+        })
+        .unwrap()
+    }
+    /// The logged events of `names`, in order, with their job IDs.
+    fn timeline(root: &std::path::Path, names: &[&str]) -> Vec<(String, String)> {
+        let mut found = Vec::new();
+        for entry in fs::read_dir(root.join("logs")).unwrap() {
+            for line in fs::read_to_string(entry.unwrap().path()).unwrap().lines() {
+                let r: serde_json::Value = serde_json::from_str(line).unwrap();
+                if names.contains(&r["event"].as_str().unwrap()) {
+                    found.push((
+                        r["sequence"].as_u64().unwrap(),
+                        r["event"].as_str().unwrap().to_owned(),
+                        r["job_id"].as_str().unwrap_or("").to_owned(),
+                    ));
+                }
+            }
+        }
+        found.sort();
+        found.into_iter().map(|(_, e, j)| (e, j)).collect()
+    }
+    fn states(a: &Actor) -> Vec<JobState> {
+        a.session
+            .as_ref()
+            .unwrap()
+            .jobs
+            .iter()
+            .map(|j| j.state.clone())
+            .collect()
+    }
+    #[test]
+    fn images_run_side_by_side_up_to_a_fixed_limit_in_plan_order() {
+        let root = tempfile::tempdir().unwrap();
+        let (mut a, _events) = media_actor(root.path(), &FakeMedia::default());
+        let s = planned_many(root.path(), 6, 120, Parallel::Fixed(3));
+        let ids: Vec<String> = s.jobs.iter().map(|j| j.id.to_string()).collect();
+        a.session = Some(s);
+        a.command(Command::Resume).unwrap();
+        a.tick().unwrap();
+        // One tick starts three, the first three of the plan.
+        assert_eq!(
+            a.active.iter().map(|(i, _)| *i).collect::<Vec<_>>(),
+            [0, 1, 2]
+        );
+        settle(&mut a);
+        let s = a.session.as_ref().unwrap();
+        assert_eq!((s.state, s.completed()), (BatchState::Finished, 6));
+        // Never more than three in flight, and they started in plan order.
+        let started = records(root.path(), "job_started");
+        assert!(
+            started
+                .iter()
+                .all(|r| r["data"]["in_flight"].as_u64().unwrap() <= 3)
+        );
+        let order: Vec<_> = started
+            .iter()
+            .map(|r| r["job_id"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(order, ids);
+        // Output names come from the plan, whatever order the files finish in.
+        for job in &s.jobs {
+            assert!(job.output.is_file(), "{}", job.output.display());
+        }
+        let limit = records(root.path(), "parallel_limit_changed");
+        assert_eq!(
+            (
+                limit[0]["data"]["mode"].as_str(),
+                limit[0]["data"]["to"].as_u64()
+            ),
+            (Some("Fixed"), Some(3))
+        );
+    }
+    #[test]
+    fn a_video_waits_for_the_images_in_flight_and_runs_alone() {
+        let root = tempfile::tempdir().unwrap();
+        let (mut a, _events) = media_actor(root.path(), &FakeMedia::default());
+        let mut s = planned_many(root.path(), 4, 64, Parallel::Fixed(8));
+        // Turn the third job (B/01) into a video; HandBrake does not exist, so it fails
+        // as soon as it starts, which is all the order needs.
+        let video = 2;
+        s.jobs[video].kind = Kind::Video;
+        let ids: Vec<String> = s.jobs.iter().map(|j| j.id.to_string()).collect();
+        a.session = Some(s);
+        a.command(Command::Resume).unwrap();
+        a.tick().unwrap();
+        // The two images before the video start; the video and the image after it wait.
+        assert_eq!(a.active.iter().map(|(i, _)| *i).collect::<Vec<_>>(), [0, 1]);
+        assert_eq!(states(&a)[video], JobState::Pending);
+        assert_eq!(states(&a)[3], JobState::Pending);
+        settle(&mut a);
+        let events = timeline(
+            root.path(),
+            &["job_started", "job_start_failed", "conversion_staged"],
+        );
+        let at = |event: &str, job: usize| {
+            events
+                .iter()
+                .position(|(e, j)| e == event && *j == ids[job])
+                .unwrap()
+        };
+        // The video started once both images were collected, and before the last image.
+        let video_at = at("job_start_failed", video);
+        assert!(at("conversion_staged", 0) < video_at && at("conversion_staged", 1) < video_at);
+        assert!(video_at < at("job_started", 3));
+        assert!(matches!(states(&a)[video], JobState::Failed(_)));
+        assert_eq!(a.session.as_ref().unwrap().completed(), 3);
+    }
+    #[test]
+    fn auto_takes_its_limit_from_the_load_and_drops_it_when_other_programs_need_the_cpu() {
+        let root = tempfile::tempdir().unwrap();
+        let (mut a, _events) = media_actor(root.path(), &FakeMedia::default());
+        let sampler = FakeSampler::default();
+        a.sampler = Box::new(sampler.clone());
+        let load = |other: f64, own: f64| parallel::Load {
+            system: (other + own) / 12.0,
+            own: own / 12.0,
+            available_memory: 16 << 30,
+            total_memory: 32 << 30,
+        };
+        // Other programs keep 8 of 12 processors busy when the run starts: 4 at once.
+        sampler.loads.lock().unwrap().push(load(8.0, 0.0));
+        let s = planned_many(root.path(), 8, 120, Parallel::Auto);
+        a.session = Some(s);
+        a.command(Command::Resume).unwrap();
+        a.tick().unwrap();
+        assert_eq!((a.limit(), a.active.len()), (4, 4));
+        // The load spikes: the limit drops at once; running jobs are not stopped.
+        sampler.loads.lock().unwrap().push(load(11.5, 0.5));
+        a.sampled = None;
+        a.tick().unwrap();
+        assert_eq!(a.limit(), 1);
+        settle(&mut a);
+        assert_eq!(a.session.as_ref().unwrap().completed(), 8);
+        let changes = records(root.path(), "parallel_limit_changed");
+        let reasons: Vec<_> = changes
+            .iter()
+            .map(|r| {
+                (
+                    r["data"]["reason"].as_str().unwrap().to_owned(),
+                    r["data"]["to"].as_u64().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            reasons[..2],
+            [("start".into(), 4), ("other_load".into(), 1)]
+        );
+        assert!(changes[1]["data"]["other_load_percent"].as_f64().unwrap() > 90.0);
+        assert!(changes[1]["data"]["available_memory_mb"].as_u64().is_some());
+        // After the drop no more than one job was started while others ran.
+        let started = records(root.path(), "job_started");
+        assert!(started[4..].iter().all(|r| r["data"]["in_flight"] == 1));
+    }
+    #[test]
+    fn a_job_that_would_exceed_the_memory_budget_waits_but_one_always_runs() {
+        let root = tempfile::tempdir().unwrap();
+        let (mut a, _events) = media_actor(root.path(), &FakeMedia::default());
+        let sampler = FakeSampler::default();
+        // 1.2 GiB free of 8: 0.2 GiB above the 1 GiB reserve.
+        *sampler.memory.lock().unwrap() = Some((1228 << 20, 8 << 30));
+        a.sampler = Box::new(sampler.clone());
+        let s = planned_many(root.path(), 4, 64, Parallel::Fixed(4));
+        a.session = Some(s);
+        a.command(Command::Resume).unwrap();
+        a.tick().unwrap();
+        // Each image is estimated at about 16 MiB: twelve would fit, so all four start.
+        assert_eq!(a.active.len(), 4);
+        settle(&mut a);
+        // Now only 20 MiB above the reserve: one at a time, never none.
+        *sampler.memory.lock().unwrap() = Some((1044 << 20, 8 << 30));
+        let root = tempfile::tempdir().unwrap();
+        let (mut b, _events) = media_actor(root.path(), &FakeMedia::default());
+        b.sampler = Box::new(sampler.clone());
+        b.session = Some(planned_many(root.path(), 4, 64, Parallel::Fixed(4)));
+        b.command(Command::Resume).unwrap();
+        b.tick().unwrap();
+        assert_eq!(b.active.len(), 1);
+        settle(&mut b);
+        assert_eq!(b.session.as_ref().unwrap().completed(), 4);
+        let started = records(root.path(), "job_started");
+        assert!(started.iter().all(|r| r["data"]["in_flight"] == 1));
+        // Logged once per wait, not once per tick.
+        let waits = records(root.path(), "parallel_memory_wait");
+        assert!((1..=3).contains(&waits.len()), "{}", waits.len());
+    }
+    #[test]
+    fn pause_waits_for_every_job_in_flight_and_checkpoints_them_all() {
+        let root = tempfile::tempdir().unwrap();
+        let (mut a, _events) = media_actor(root.path(), &FakeMedia::default());
+        a.save_interval = Duration::from_secs(3600); // Only transitions are written.
+        a.session = Some(planned_many(root.path(), 6, 120, Parallel::Fixed(3)));
+        a.command(Command::Resume).unwrap();
+        a.tick().unwrap();
+        assert_eq!(a.active.len(), 3);
+        a.command(Command::Pause).unwrap();
+        assert_eq!(a.session.as_ref().unwrap().state, BatchState::Pausing);
+        settle(&mut a);
+        let expected = [vec![JobState::Staged; 3], vec![JobState::Pending; 3]].concat();
+        assert_eq!(states(&a), expected);
+        assert_eq!(a.session.as_ref().unwrap().state, BatchState::Paused);
+        // The checkpoint has all three, although the throttle held back their own writes.
+        let restored = session::load(&a.checkpoint).unwrap();
+        assert_eq!(
+            restored
+                .jobs
+                .iter()
+                .map(|j| j.state.clone())
+                .collect::<Vec<_>>(),
+            expected
+        );
+    }
+    #[test]
+    fn force_stop_cancels_every_job_in_flight_and_requeues_them() {
+        let root = tempfile::tempdir().unwrap();
+        let (mut a, _events) = media_actor(root.path(), &FakeMedia::default());
+        let mut s = planned_many(root.path(), 4, 64, Parallel::Fixed(3));
+        workspace::create(&s).unwrap();
+        s.state = BatchState::Running;
+        let mut staging = Vec::new();
+        for index in 0..3 {
+            s.jobs[index].state = JobState::Running;
+            staging.push(s.jobs[index].staging.clone());
+            a.active.push((
+                index,
+                Conversion::unfinished_image_fixture(&s.jobs[index].staging),
+            ));
+        }
+        a.session = Some(s);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !staging.iter().all(|p| p.exists()) {
+            assert!(std::time::Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(5));
+        }
+        let started = std::time::Instant::now();
+        a.command(Command::StopAndRequeue).unwrap();
+        // Asked to stop together: one fixture step, not three in a row.
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(a.active.is_empty() && a.reserved.is_empty());
+        assert!(staging.iter().all(|p| !p.exists()));
+        let restored = session::load(&a.checkpoint).unwrap();
+        assert_eq!(restored.state, BatchState::Paused);
+        assert!(restored.jobs.iter().all(|j| j.state == JobState::Pending));
+        assert_eq!(records(root.path(), "partial_removed_requeued").len(), 3);
+        // Resume converts them from the start.
+        a.session = Some(restored);
+        a.command(Command::Resume).unwrap();
+        settle(&mut a);
+        assert_eq!(a.session.as_ref().unwrap().completed(), 4);
+    }
+    #[test]
+    fn a_crash_between_staging_and_checkpoint_converts_the_image_again() {
+        let root = tempfile::tempdir().unwrap();
+        let mut s = planned_many(root.path(), 3, 64, Parallel::Fixed(3));
+        workspace::create(&s).unwrap();
+        let path = root.path().join("session.json");
+        // Job 0 was recorded Running, job 1 not even that; both staged a file before the
+        // crash. A half-written staging file is as stale as a complete one.
+        s.jobs[0].state = JobState::Running;
+        s.state = BatchState::Running;
+        session::save(&s, &path).unwrap();
+        fs::write(&s.jobs[0].staging, b"converted before the crash").unwrap();
+        fs::write(&s.jobs[1].staging, b"half").unwrap();
+        let restored = session::load(&path).unwrap();
+        assert_eq!(restored.state, BatchState::Paused);
+        assert!(restored.jobs.iter().all(|j| j.state == JobState::Pending));
+        let (mut a, _events) = media_actor(root.path(), &FakeMedia::default());
+        a.session = Some(restored);
+        a.command(Command::Resume).unwrap();
+        settle(&mut a);
+        let s = a.session.as_ref().unwrap();
+        assert_eq!(
+            (s.state, s.completed(), s.failed()),
+            (BatchState::Finished, 3, 0)
+        );
+        // Converted again, not the stale bytes (create_new would have refused them).
+        for job in &s.jobs {
+            assert_eq!(image::image_dimensions(&job.output).unwrap(), (64, 64));
+        }
+    }
+    #[test]
+    fn a_crash_after_publishing_before_the_checkpoint_finishes_on_restore() {
+        let root = tempfile::tempdir().unwrap();
+        let (mut a, _events) = media_actor(root.path(), &FakeMedia::default());
+        a.save_interval = Duration::from_secs(3600);
+        a.finalize_slice = Duration::ZERO; // One file per tick.
+        let mut s = planned_many(root.path(), 3, 64, Parallel::Fixed(3));
+        workspace::create(&s).unwrap();
+        for job in &mut s.jobs {
+            fs::write(&job.staging, b"converted").unwrap();
+            job.state = JobState::Staged;
+        }
+        s.state = BatchState::Finalizing;
+        a.session = Some(s);
+        a.save().unwrap();
+        a.tick().unwrap();
+        let s = a.session.as_ref().unwrap();
+        assert_eq!(s.completed(), 1);
+        let first = s.jobs[0].clone();
+        // Published, but the throttle holds back its checkpoint, so its staging hard link
+        // stays: a crash now finds the output linked to it.
+        assert!(first.output.is_file() && first.staging.is_file());
+        let restored = session::load(&a.checkpoint).unwrap();
+        assert!(restored.jobs.iter().all(|j| j.state == JobState::Staged));
+        // Without a crash the link goes with the next write.
+        a.save().unwrap();
+        assert!(first.output.is_file() && !first.staging.exists());
+        assert_eq!(
+            session::load(&a.checkpoint).unwrap().jobs[0].state,
+            JobState::Completed
+        );
+        // The crash instead: the checkpoint from before that write, and the files as they
+        // were then (the staging file still linked to the published output).
+        let root2 = tempfile::tempdir().unwrap();
+        let (mut b, _events) = media_actor(root2.path(), &FakeMedia::default());
+        let mut restored = restored;
+        fs::hard_link(&first.output, &restored.jobs[0].staging).unwrap();
+        restored.state = BatchState::Paused;
+        b.session = Some(restored);
+        b.command(Command::Resume).unwrap();
+        settle(&mut b);
+        let s = b.session.as_ref().unwrap();
+        assert_eq!((s.state, s.completed()), (BatchState::Finished, 3));
+        assert!(
+            s.jobs
+                .iter()
+                .all(|j| fs::read(&j.output).unwrap() == b"converted")
+        );
+        assert!(!workspace::root(&s.config.output, s.id, s.version).exists());
+    }
+    #[test]
+    fn checkpoints_are_throttled_during_progress_but_transitions_are_written() {
+        let root = tempfile::tempdir().unwrap();
+        let (mut a, events) = media_actor(root.path(), &FakeMedia::default());
+        a.save_interval = Duration::from_secs(3600);
+        a.snapshot_interval = Duration::from_secs(3600);
+        a.session = Some(planned_many(root.path(), 12, 32, Parallel::Fixed(4)));
+        a.command(Command::Resume).unwrap();
+        let resumed = session::load(&a.checkpoint).unwrap();
+        assert_eq!(resumed.state, BatchState::Paused); // Load turns Running into Paused.
+        settle(&mut a);
+        let s = a.session.as_ref().unwrap();
+        assert_eq!((s.state, s.completed()), (BatchState::Finished, 12));
+        // Resume, Finalizing, Finished and the completion marker: four writes for 12
+        // starts, 12 conversions and 12 publications.
+        let saved = records(root.path(), "checkpoint_saved");
+        let states: Vec<_> = saved.iter().map(|r| r["data"]["state"].clone()).collect();
+        assert_eq!(states, ["Running", "Finalizing", "Finished", "Finished"]);
+        assert!(
+            saved
+                .iter()
+                .all(|r| r["data"]["save_ms"].as_f64().is_some())
+        );
+        let stats = &records(root.path(), "checkpoint_stats")[0]["data"];
+        assert_eq!(stats["saves"], 4);
+        assert!(stats["coalesced"].as_u64().unwrap() >= 24, "{stats}");
+        assert_eq!(stats["peak_in_flight"], 4);
+        let finished = session::load(&a.checkpoint).unwrap();
+        assert_eq!(finished.completed(), 12);
+        // Snapshots: the command and the transitions, not one per job.
+        let seen = snapshots(&events);
+        assert!(seen.len() <= 6, "{}", seen.len());
+        assert_eq!(seen.last().unwrap().state, BatchState::Finished);
+        // With a short interval progress is written too, at most once per interval.
+        let root = tempfile::tempdir().unwrap();
+        let (mut b, _events) = media_actor(root.path(), &FakeMedia::default());
+        b.save_interval = Duration::from_millis(1);
+        b.session = Some(planned_many(root.path(), 6, 32, Parallel::Fixed(2)));
+        b.command(Command::Resume).unwrap();
+        settle(&mut b);
+        assert!(records(root.path(), "checkpoint_saved").len() > 4);
+    }
+    #[test]
+    fn copies_run_in_parallel_and_wake_the_engine_when_they_end() {
+        let root = tempfile::tempdir().unwrap();
+        let (mut a, _events) = media_actor(root.path(), &FakeMedia::default());
+        let mut s = planned_copy(root.path());
+        s.config.parallel = Parallel::Fixed(3);
+        let (wake, woken) = mpsc::channel();
+        a.wake = Some(std::sync::Arc::new(move || {
+            let _ = wake.send(());
+        }));
+        a.session = Some(s);
+        a.command(Command::Resume).unwrap();
+        a.tick().unwrap();
+        assert_eq!(a.active.len(), 3);
+        for _ in 0..3 {
+            woken.recv_timeout(Duration::from_secs(10)).unwrap();
+        }
+        // Woken means done: one tick collects all three.
+        assert!(a.active.iter_mut().all(|(_, c)| c.done().unwrap()));
+        a.tick().unwrap();
+        assert!(a.active.is_empty());
+        settle(&mut a);
+        let s = a.session.as_ref().unwrap();
+        assert_eq!((s.state, s.completed()), (BatchState::Finished, 3));
+    }
+
+    // ---- Command latency under load, Parallel images changed mid-run ----
+
+    #[test]
+    fn many_workers_queue_one_wake_until_the_loop_collects() {
+        let (send, receive) = mpsc::channel();
+        let woken = Arc::new(AtomicBool::new(false));
+        let wake = coalesced_wake(Commands(send), woken.clone());
+        let workers: Vec<_> = (0..8)
+            .map(|_| {
+                let wake = wake.clone();
+                thread::spawn(move || {
+                    for _ in 0..1000 {
+                        wake();
+                    }
+                })
+            })
+            .collect();
+        for worker in workers {
+            worker.join().unwrap();
+        }
+        // 8000 jobs ended: one Wake.
+        assert_eq!(receive.try_iter().count(), 1);
+        // The loop collects; the next ending queues the next one.
+        woken.swap(false, Ordering::AcqRel);
+        wake();
+        wake();
+        assert_eq!(receive.try_iter().count(), 1);
+    }
+
+    /// The engine loop on its own thread, as `Engine` runs it, with a command queue the test
+    /// holds, the coalesced wake-up and the threaded prober. Checkpoints and snapshots are
+    /// throttled as in the app.
+    fn running_engine(
+        root: &std::path::Path,
+        estimator: fn(&Job) -> u64,
+    ) -> (Commands, Wake, Receiver<Event>, thread::JoinHandle<()>) {
+        let (mut a, events) = actor_with(root, FakePower::default());
+        let (send, receive) = mpsc::channel();
+        let commands = Commands(send);
+        let woken = Arc::new(AtomicBool::new(false));
+        let wake = coalesced_wake(commands.clone(), woken.clone());
+        a.receive = receive;
+        a.woken = woken;
+        a.wake = Some(wake.clone());
+        a.prober = Prober::spawn_with(Some(wake.clone()), estimator);
+        a.save_interval = SAVE_INTERVAL;
+        a.snapshot_interval = SNAPSHOT_INTERVAL;
+        a.media = Box::new(FakeMedia::default());
+        (commands, wake, events, thread::spawn(move || a.run()))
+    }
+    /// Send `command` and wait for the engine to answer it (`Event::Handled`). Returns how
+    /// long that took and the last snapshot before the answer.
+    fn answered(
+        commands: &Commands,
+        events: &Receiver<Event>,
+        command: Command,
+    ) -> (Duration, Option<Session>) {
+        let sent = std::time::Instant::now();
+        commands.send(command).unwrap();
+        let mut last = None;
+        loop {
+            match events.recv_timeout(Duration::from_secs(10)).unwrap() {
+                Event::Snapshot(s) => last = Some(*s),
+                Event::Handled(_) => return (sent.elapsed(), last),
+                Event::Error(e) => panic!("{e}"),
+                _ => {}
+            }
+        }
+    }
+    /// Wait for a snapshot whose state is `state`.
+    fn until_state(events: &Receiver<Event>, state: BatchState) -> Session {
+        loop {
+            match events.recv_timeout(Duration::from_secs(20)).unwrap() {
+                Event::Snapshot(s) if s.state == state => return *s,
+                Event::Error(e) => panic!("{e}"),
+                _ => {}
+            }
+        }
+    }
+    /// Log records in sequence order.
+    fn log(root: &std::path::Path) -> Vec<serde_json::Value> {
+        let mut all: Vec<serde_json::Value> = fs::read_dir(root.join("logs"))
+            .unwrap()
+            .flat_map(|f| {
+                fs::read_to_string(f.unwrap().path())
+                    .unwrap()
+                    .lines()
+                    .map(|l| serde_json::from_str(l).unwrap())
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        all.sort_by_key(|r| r["sequence"].as_u64());
+        all
+    }
+    #[test]
+    fn pause_and_force_stop_answer_at_once_while_workers_flood_the_engine() {
+        let root = tempfile::tempdir().unwrap();
+        // Many tiny images, 16 at a time: jobs end and start all the time. Each header read
+        // takes 30 ms, as on a hard disk busy with the images in flight (150 ms measured).
+        let planned = planned_many(root.path(), 400, 8, Parallel::Fixed(16));
+        fn busy_disk(job: &Job) -> u64 {
+            thread::sleep(Duration::from_millis(30));
+            estimate(job)
+        }
+        let (commands, wake, events, engine) = running_engine(root.path(), busy_disk);
+        // Fake workers on top: 16 threads that each report an ending job every 20 µs, as
+        // hundreds of thousands of short jobs a second would.
+        let flooding = Arc::new(AtomicBool::new(true));
+        let floods: Vec<_> = (0..16)
+            .map(|_| {
+                let (wake, flooding) = (wake.clone(), flooding.clone());
+                thread::spawn(move || {
+                    while flooding.load(Ordering::Relaxed) {
+                        wake();
+                        thread::sleep(Duration::from_micros(20));
+                    }
+                })
+            })
+            .collect();
+        answered(&commands, &events, Command::Start(planned));
+        answered(&commands, &events, Command::Resume);
+        thread::sleep(Duration::from_millis(300));
+        let (took, shown) = answered(&commands, &events, Command::Pause);
+        // End to end, with the test's own threads on the same processors; the engine's own
+        // share is checked against 100 ms from the log below.
+        assert!(took < Duration::from_secs(1), "Pause took {took:?}");
+        let shown = shown.unwrap();
+        assert!(
+            matches!(shown.state, BatchState::Pausing | BatchState::Paused),
+            "{:?}",
+            shown.state
+        );
+        let paused = if shown.state == BatchState::Paused {
+            shown
+        } else {
+            until_state(&events, BatchState::Paused)
+        };
+        assert!(paused.jobs.iter().all(|j| j.state != JobState::Running));
+        // Some converted, many still pending: the pause stopped the batch midway.
+        let pending = paused
+            .jobs
+            .iter()
+            .filter(|j| j.state == JobState::Pending)
+            .count();
+        assert!(pending > 0 && pending < 400, "{pending}");
+        // No job started once the Pause was applied.
+        let records = log(root.path());
+        let applied = records
+            .iter()
+            .position(|r| r["event"] == "command_applied" && r["data"]["command"] == "pause")
+            .unwrap();
+        assert!(
+            records[applied..]
+                .iter()
+                .all(|r| r["event"] != "job_started"),
+            "a job started after the Pause"
+        );
+        // Force stop in the middle of the resumed run, still flooded.
+        answered(&commands, &events, Command::Resume);
+        thread::sleep(Duration::from_millis(200));
+        let (took, shown) = answered(&commands, &events, Command::StopAndRequeue);
+        assert!(took < Duration::from_secs(1), "Force stop took {took:?}");
+        let stopped = shown.unwrap();
+        assert_eq!(stopped.state, BatchState::Paused);
+        assert!(stopped.jobs.iter().all(|j| j.state != JobState::Running));
+        flooding.store(false, Ordering::Relaxed);
+        for flood in floods {
+            flood.join().unwrap();
+        }
+        commands.send(Command::Shutdown).unwrap();
+        engine.join().unwrap();
+        // Each command was applied within 100 ms of being sent: its wait in the queue plus
+        // its handling (the Pause writes a checkpoint, Force stop waits for 16 workers).
+        let records = log(root.path());
+        for (at, r) in records.iter().enumerate() {
+            // Shutdown ends the engine without a `command_applied`.
+            if r["event"] != "command_received" || r["data"]["command"] == "shutdown" {
+                continue;
+            }
+            let queued = r["data"]["queued_ms"].as_f64().unwrap();
+            let applied = records[at..]
+                .iter()
+                .find(|a| a["event"] == "command_applied")
+                .unwrap();
+            let handling =
+                applied["elapsed_ms"].as_f64().unwrap() - r["elapsed_ms"].as_f64().unwrap();
+            let command = &r["data"]["command"];
+            eprintln!("{command}: queued {queued} ms, applied after {handling} ms more");
+            if command != "restore" {
+                assert!(
+                    queued + handling < 100.0,
+                    "{command}: {queued} + {handling} ms"
+                );
+            }
+        }
+        let stats: Vec<_> = records
+            .iter()
+            .filter(|r| r["event"] == "loop_stats")
+            .collect();
+        assert!(!stats.is_empty());
+        assert!(stats[0]["data"]["wakes"].as_u64().unwrap() > 0);
+        assert!(stats[0]["data"]["probes"].as_u64().unwrap() > 0);
+    }
+    #[test]
+    fn a_dispatch_stops_for_a_command_that_arrives_meanwhile() {
+        let root = tempfile::tempdir().unwrap();
+        let (mut a, _events) = media_actor(root.path(), &FakeMedia::default());
+        let (send, receive) = mpsc::channel();
+        a.receive = receive;
+        a.session = Some(planned_many(root.path(), 6, 32, Parallel::Fixed(4)));
+        a.command(Command::Resume).unwrap();
+        // A Pause sent before the tick: dispatch takes it into the inbox and starts nothing.
+        Commands(send).send(Command::Pause).unwrap();
+        a.tick().unwrap();
+        assert!(a.active.is_empty());
+        assert!(a.again && a.inbox.len() == 1);
+        let Envelope { command, .. } = a.inbox.pop_front().unwrap();
+        a.command(command).unwrap();
+        assert_eq!(a.session.as_ref().unwrap().state, BatchState::Paused);
+        a.tick().unwrap();
+        assert!(a.active.is_empty());
+        assert!(records(root.path(), "job_started").is_empty());
+    }
+    #[test]
+    fn dispatch_waits_for_the_prober_and_is_woken_by_it() {
+        let root = tempfile::tempdir().unwrap();
+        let (mut a, _events) = media_actor(root.path(), &FakeMedia::default());
+        let (send, receive) = mpsc::channel();
+        a.receive = receive;
+        let woken = Arc::new(AtomicBool::new(false));
+        let wake = coalesced_wake(Commands(send), woken.clone());
+        a.woken = woken;
+        a.wake = Some(wake.clone());
+        a.prober = Prober::spawn(Some(wake));
+        a.session = Some(planned_many(root.path(), 4, 32, Parallel::Fixed(4)));
+        a.command(Command::Resume).unwrap();
+        // The headers are read on the prober's threads, which wake the loop; nothing on
+        // this thread waits for them.
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while a.active.len() < 4 {
+            assert!(std::time::Instant::now() < deadline);
+            if let Ok(Envelope { command, .. }) = a.receive.recv_timeout(Duration::from_secs(1)) {
+                assert!(matches!(command, Command::Wake));
+            }
+            a.tick().unwrap();
+        }
+        settle(&mut a);
+        assert_eq!(a.session.as_ref().unwrap().completed(), 4);
+        let started = records(root.path(), "job_started");
+        assert!(
+            started
+                .iter()
+                .all(|r| r["data"]["estimate_mb"].as_u64() == Some(16))
+        );
+    }
+    #[test]
+    fn force_stop_keeps_an_image_found_already_published() {
+        let root = tempfile::tempdir().unwrap();
+        let (mut a, _events) = media_actor(root.path(), &FakeMedia::default());
+        let mut s = planned_many(root.path(), 1, 32, Parallel::Fixed(2));
+        workspace::create(&s).unwrap();
+        // A crash after publishing, before the checkpoint said Completed: the restored job
+        // is Pending and its output is the staging file.
+        fs::write(&s.jobs[0].staging, b"converted").unwrap();
+        fs::create_dir_all(s.jobs[0].output.parent().unwrap()).unwrap();
+        fs::hard_link(&s.jobs[0].staging, &s.jobs[0].output).unwrap();
+        s.state = BatchState::Paused;
+        a.session = Some(s);
+        a.command(Command::Resume).unwrap();
+        a.tick().unwrap();
+        // Its worker finds the output published; Force stop comes before the collect.
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !a.active[0].1.done().unwrap() {
+            assert!(std::time::Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(5));
+        }
+        a.command(Command::StopAndRequeue).unwrap();
+        let job = job(&a).clone();
+        assert_eq!(job.state, JobState::Staged);
+        assert!(
+            job.staging.is_file() && same_file::is_same_file(&job.staging, &job.output).unwrap()
+        );
+        assert_eq!(records(root.path(), "published_kept").len(), 1);
+        a.command(Command::Resume).unwrap();
+        settle(&mut a);
+        let s = a.session.as_ref().unwrap();
+        assert_eq!((s.state, s.completed()), (BatchState::Finished, 1));
+        assert_eq!(fs::read(&s.jobs[0].output).unwrap(), b"converted");
+    }
+    #[test]
+    fn parallel_images_change_mid_run_for_the_next_dispatch_and_survive_a_restore() {
+        let root = tempfile::tempdir().unwrap();
+        let (mut a, events) = media_actor(root.path(), &FakeMedia::default());
+        a.session = Some(planned_many(root.path(), 12, 120, Parallel::Fixed(2)));
+        a.command(Command::Resume).unwrap();
+        a.tick().unwrap();
+        assert_eq!(a.active.len(), 2);
+        // Raised: the next dispatch starts up to four.
+        a.command(Command::SetParallel(Parallel::Fixed(4))).unwrap();
+        assert_eq!(a.limit(), 4);
+        a.tick().unwrap();
+        assert_eq!(a.active.len(), 4);
+        // Lowered: nothing in flight is stopped, and no job starts until fewer than one run.
+        a.command(Command::SetParallel(Parallel::Fixed(1))).unwrap();
+        assert_eq!(a.active.len(), 4);
+        let in_flight_before = records(root.path(), "job_started").len();
+        settle(&mut a);
+        let s = a.session.as_ref().unwrap();
+        assert_eq!((s.state, s.completed()), (BatchState::Finished, 12));
+        let started = records(root.path(), "job_started");
+        assert!(
+            started[in_flight_before..]
+                .iter()
+                .all(|r| r["data"]["in_flight"] == 1)
+        );
+        // Each change is logged, and during the run the new limit is sent and logged.
+        let changes = records(root.path(), "parallel_setting_changed");
+        assert_eq!(changes.len(), 2);
+        assert_eq!(changes[0]["data"]["from"], json!({"Fixed": 2}));
+        assert_eq!(changes[1]["data"]["to"], json!({"Fixed": 1}));
+        let limits: Vec<_> = records(root.path(), "parallel_limit_changed")
+            .iter()
+            .map(|r| (r["data"]["reason"].clone(), r["data"]["to"].clone()))
+            .collect();
+        assert_eq!(
+            limits,
+            [
+                (json!("fixed"), json!(2)),
+                (json!("setting"), json!(4)),
+                (json!("setting"), json!(1))
+            ]
+        );
+        let sent: Vec<_> = events
+            .try_iter()
+            .filter_map(|e| match e {
+                Event::Parallel { limit, auto } => Some((limit, auto)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(sent, [(2, false), (4, false), (1, false)]);
+        // Saved at once: a restore has the new setting.
+        assert_eq!(
+            session::load(&a.checkpoint).unwrap().config.parallel,
+            Parallel::Fixed(1)
+        );
+    }
+    #[test]
+    fn switching_to_auto_mid_run_takes_the_limit_from_the_load_and_a_paused_queue_keeps_it() {
+        let root = tempfile::tempdir().unwrap();
+        let (mut a, events) = media_actor(root.path(), &FakeMedia::default());
+        let sampler = FakeSampler::default();
+        a.sampler = Box::new(sampler.clone());
+        a.session = Some(planned_many(root.path(), 8, 120, Parallel::Fixed(1)));
+        a.command(Command::Resume).unwrap();
+        a.tick().unwrap();
+        assert_eq!(a.active.len(), 1);
+        // Other programs keep 9 of 12 processors busy: Auto allows three.
+        a.load = Some(parallel::Load {
+            system: 9.0 / 12.0,
+            own: 0.0,
+            available_memory: 16 << 30,
+            total_memory: 32 << 30,
+        });
+        a.command(Command::SetParallel(Parallel::Auto)).unwrap();
+        assert_eq!(a.limit(), 3);
+        a.tick().unwrap();
+        assert_eq!(a.active.len(), 3);
+        let change = records(root.path(), "parallel_limit_changed")
+            .pop()
+            .unwrap();
+        assert_eq!(
+            (
+                &change["data"]["mode"],
+                &change["data"]["reason"],
+                &change["data"]["to"]
+            ),
+            (&json!("Auto"), &json!("setting"), &json!(3))
+        );
+        assert!(events.try_iter().any(|e| matches!(
+            e,
+            Event::Parallel {
+                limit: 3,
+                auto: true
+            }
+        )));
+        // Paused, then changed back: stored only, and the next run starts with it.
+        a.command(Command::Pause).unwrap();
+        settle(&mut a);
+        assert_eq!(a.session.as_ref().unwrap().state, BatchState::Paused);
+        a.command(Command::SetParallel(Parallel::Fixed(2))).unwrap();
+        let restored = session::load(&a.checkpoint).unwrap();
+        assert_eq!(restored.config.parallel, Parallel::Fixed(2));
+        let root2 = tempfile::tempdir().unwrap();
+        let (mut b, _events) = media_actor(root2.path(), &FakeMedia::default());
+        b.session = Some(restored);
+        b.command(Command::Resume).unwrap();
+        b.tick().unwrap();
+        assert_eq!(b.active.len(), 2);
+        let first = &records(root2.path(), "parallel_limit_changed")[0]["data"];
+        assert_eq!(
+            (&first["reason"], &first["to"]),
+            (&json!("fixed"), &json!(2))
+        );
+        settle(&mut b);
+        // Out of range is clamped; without a queue the setting waits for the next scan.
+        b.command(Command::SetParallel(Parallel::Fixed(0))).unwrap();
+        assert_eq!(
+            b.session.as_ref().unwrap().config.parallel,
+            Parallel::Fixed(1)
+        );
+        b.session = None;
+        assert!(b.command(Command::SetParallel(Parallel::Auto)).is_err());
     }
 }

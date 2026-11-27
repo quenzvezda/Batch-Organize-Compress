@@ -67,8 +67,10 @@ pub struct Counts {
     pub staged: usize,
     pub failed: usize,
     pub pending: usize,
-    /// The running file, when it is in this group and filter.
+    /// A running file of this group and filter (the last in queue order).
     pub running: Option<usize>,
+    /// How many of its files run now (several image or copy jobs run in parallel).
+    pub in_flight: usize,
 }
 impl Counts {
     /// Completed, staged or failed: what the group's progress bar and `done/total` count.
@@ -84,7 +86,10 @@ impl Counts {
         match &job.state {
             JobState::Failed(_) => {}
             JobState::Pending => self.pending += 1,
-            JobState::Running => self.running = Some(index),
+            JobState::Running => {
+                self.running = Some(index);
+                self.in_flight += 1;
+            }
             JobState::Staged => self.staged += 1,
             JobState::Completed => self.completed += 1,
         }
@@ -204,8 +209,9 @@ pub struct Overview {
     pub groups: Vec<Group>,
     /// The group of each job, indexed like `Session::jobs`.
     pub of_job: Vec<usize>,
-    /// The job running now and its group.
-    pub running: Option<(usize, usize)>,
+    /// The jobs running now and their groups, in queue order: several image or copy jobs, or
+    /// one video or archive.
+    pub running: Vec<(usize, usize)>,
     /// Tab counts over the whole session, indexed like `Filter::ALL`.
     totals: [usize; 4],
 }
@@ -254,7 +260,7 @@ impl Overview {
             .collect();
         let mut of_job = Vec::with_capacity(s.jobs.len());
         let mut totals = [0; 4];
-        let mut running = None;
+        let mut running = Vec::new();
         for (index, (job, key)) in s.jobs.iter().zip(&keys).enumerate() {
             let at = position[key];
             of_job.push(at);
@@ -267,7 +273,7 @@ impl Overview {
                 group.jobs.push(index);
             }
             if job.state == JobState::Running {
-                running = Some((index, at));
+                running.push((index, at));
             }
             for filter in Filter::ALL {
                 if filter.matches(job) {
@@ -386,15 +392,23 @@ fn display(path: &Path) -> String {
         .unwrap_or(text)
 }
 
-/// The work the queue shows as in progress: the active group row, its chip, the spinners and
-/// "Now converting". A running batch can report no running job between two files (a file
-/// that fails to start, one already published before a crash, later parallel workers), so
-/// this is kept across such snapshots instead of blinking: the file that ran last stays the
-/// current one until the next starts, and its group stays active while it has pending files.
-/// It ends when the batch pauses, finishes or stops, or when nothing is left to run.
+/// The work the queue shows as in progress: the active group rows, their chips, the
+/// spinners and "Converting N files". Several image or copy jobs can run at once; every
+/// group with a running file is active, and the current file is the one that started last
+/// (`Show current` opens its group). A running batch can report no running job between two
+/// files (a file that fails to start, one already published before a crash, a moment
+/// without a free slot), so this is kept across such snapshots instead of blinking: the
+/// file that ran last stays the current one until the next starts, and its group stays
+/// active while it has pending files. It ends when the batch pauses, finishes or stops, or
+/// when nothing is left to run.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Activity {
     current: Option<Current>,
+    /// Groups with a running file, in queue order, or the current file's group between two
+    /// files.
+    groups: Vec<usize>,
+    /// The jobs running in the latest snapshot, to tell which one started last.
+    running: Vec<uuid::Uuid>,
 }
 
 /// The file the queue shows as current.
@@ -418,13 +432,43 @@ impl Activity {
     /// After each snapshot, with the overview built from it.
     pub fn sync(&mut self, s: &Session, overview: &Overview) {
         let previous = self.current.take();
+        let seen = std::mem::take(&mut self.running);
+        self.groups.clear();
         if !matches!(
             s.state,
             BatchState::Running | BatchState::Pausing | BatchState::Finalizing
         ) {
             return;
         }
-        if let Some((index, group)) = overview.running {
+        if !overview.running.is_empty() {
+            self.running = overview
+                .running
+                .iter()
+                .map(|&(i, _)| s.jobs[i].id)
+                .collect();
+            for &(_, group) in &overview.running {
+                if !self.groups.contains(&group) {
+                    self.groups.push(group);
+                }
+            }
+            // The latest start: a job that was not running before, the last in queue order
+            // (jobs start in that order); else the current one while it still runs; else the
+            // last running one.
+            let started = overview
+                .running
+                .iter()
+                .rev()
+                .find(|&&(i, _)| !seen.contains(&s.jobs[i].id));
+            let kept = previous.as_ref().and_then(|c| {
+                overview
+                    .running
+                    .iter()
+                    .find(|&&(i, _)| s.jobs[i].id == c.job)
+            });
+            let &(index, group) = started
+                .or(kept)
+                .or(overview.running.last())
+                .expect("running is not empty");
             let job = &s.jobs[index];
             self.current = Some(Current {
                 job: job.id,
@@ -451,14 +495,24 @@ impl Activity {
         current.index = index;
         current.running = false;
         current.group = (overview.groups[group].counts(Filter::All).pending > 0).then_some(group);
+        self.groups.extend(current.group);
         self.current = Some(current);
     }
     pub fn current(&self) -> Option<&Current> {
         self.current.as_ref()
     }
-    /// The group row to highlight.
+    /// The group of the current file while it is active.
     pub fn group(&self) -> Option<usize> {
         self.current.as_ref().and_then(|c| c.group)
+    }
+    /// Whether the group at `index` is highlighted: a file of it runs, or it held the last
+    /// file between two files.
+    pub fn is_active(&self, index: usize) -> bool {
+        self.groups.contains(&index)
+    }
+    /// How many files run in the latest snapshot.
+    pub fn running(&self) -> usize {
+        self.running.len()
     }
     /// The status chip of the group at `index`: between two files the active group keeps
     /// its in-progress chip instead of falling back to Pending for a moment.
@@ -484,7 +538,6 @@ impl Activity {
         }
     }
 }
-
 /// Which view of the queue is open: the overview, or one group. Kept by key across
 /// snapshots, so a growing or changing queue keeps the group open; a group that disappears
 /// (Edit setup, a new scan) returns to the overview.
@@ -539,6 +592,7 @@ mod tests {
             keep_modified_time: false,
             sound: SoundSettings::default(),
             shutdown: ShutdownSettings::default(),
+            parallel: Parallel::default(),
         }
     }
     fn job(output: &str, kind: Kind, state: JobState) -> Job {
@@ -678,7 +732,7 @@ mod tests {
             ]
         );
         let o = Overview::new(&s);
-        assert_eq!(o.running, Some((1, 0)));
+        assert_eq!(o.running, [(1, 0)]);
         assert_eq!(o.groups[3].counts(Filter::All).failed, 1);
         // Paused: a started group says so, an untouched one is still pending.
         s.jobs[1].state = Staged;
@@ -707,7 +761,7 @@ mod tests {
         s.jobs[0].state = Running;
         let o = Overview::new(&s);
         assert_eq!(o.groups[0].status(&s, Filter::All), Status::Extracting);
-        assert_eq!(o.running, Some((0, 0)));
+        assert_eq!(o.running, [(0, 0)]);
         // Extracted while other archives still extract: its files are not planned yet.
         s.jobs[0].state = Completed;
         let o = Overview::new(&s);
@@ -890,6 +944,59 @@ mod tests {
         assert_eq!(status[1], Status::Copying);
     }
 
+    #[test]
+    fn several_files_in_flight_make_every_group_active_and_the_last_started_current() {
+        let mut s = session(
+            vec![
+                job("A/1.jpg", Kind::Image, Running),
+                job("A/2.jpg", Kind::Image, Running),
+                job("B/1.jpg", Kind::Image, Running),
+                job("B/2.jpg", Kind::Image, Pending),
+                job("C/1.jpg", Kind::Image, Pending),
+            ],
+            false,
+        );
+        let mut activity = Activity::default();
+        let o = Overview::new(&s);
+        assert_eq!(o.running, [(0, 0), (1, 0), (2, 1)]);
+        assert_eq!(o.groups[0].counts(Filter::All).in_flight, 2);
+        activity.sync(&s, &o);
+        assert_eq!(activity.running(), 3);
+        assert!(activity.is_active(0) && activity.is_active(1) && !activity.is_active(2));
+        // The last one in queue order started last.
+        assert_eq!(activity.current().map(|c| c.index), Some(2));
+        assert_eq!(activity.group(), Some(1));
+        // A/1 is done and B/2 starts: B/2 is the latest start.
+        s.jobs[0].state = Staged;
+        s.jobs[3].state = Running;
+        activity.sync(&s, &Overview::new(&s));
+        assert_eq!(activity.current().map(|c| c.index), Some(3));
+        // B/1 is done, nothing new starts: B/2 stays current while it runs.
+        s.jobs[2].state = Staged;
+        activity.sync(&s, &Overview::new(&s));
+        assert_eq!(
+            activity.current().map(|c| (c.index, c.running)),
+            Some((3, true))
+        );
+        assert!(activity.is_active(0) && activity.is_active(1));
+        // A gap with nothing running: B/2 stays named, but no group is active, as neither A
+        // nor B has a pending file left.
+        s.jobs[1].state = Staged;
+        s.jobs[3].state = Staged;
+        let o = Overview::new(&s);
+        activity.sync(&s, &o);
+        assert_eq!(
+            activity.current().map(|c| (c.index, c.running)),
+            Some((3, false))
+        );
+        assert_eq!(activity.running(), 0);
+        assert!(!activity.is_active(0) && !activity.is_active(1));
+        // C/1 starts.
+        s.jobs[4].state = Running;
+        activity.sync(&s, &Overview::new(&s));
+        assert_eq!(activity.current().map(|c| c.index), Some(4));
+        assert!(activity.is_active(2));
+    }
     #[test]
     fn the_activity_ends_when_the_batch_rests_or_nothing_is_left() {
         let running = || {

@@ -5,6 +5,7 @@ pub mod groups;
 pub mod image_convert;
 pub mod metadata;
 pub mod model;
+pub mod parallel;
 pub mod paths;
 pub mod planner;
 pub mod power;

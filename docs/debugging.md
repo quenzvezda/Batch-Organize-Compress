@@ -44,6 +44,23 @@ Important events include commands received/applied, checkpoint state and counts,
 converter PID/executable/input/staging/output, conversion result, publication,
 cleanup result and engine errors.
 
+Responsiveness: `command_received` has `queued_ms`, how long the command waited in the
+engine's queue (0 to a few ms normally). When a click seemed to do nothing, compare the
+click time with `command_received`: a large `queued_ms` means the engine loop was busy. When
+a run stops being active (Paused, Finished, Stopped), `loop_stats` summarizes the engine
+loop since the previous one: `ticks`, `tick_mean_ms`, `tick_max_ms`, the longest part of a
+tick (`save_max_ms` for the throttled checkpoint and load sample, `collect_max_ms` for
+collecting ended jobs, `dispatch_max_ms` for dispatch or finalization), `commands`,
+`command_wait_max_ms`, `wakes` (worker wake-ups received; at most one is queued at a time),
+`starts` with `start_mean_ms`/`start_max_ms` (time on the engine thread per job start),
+`estimate_waits` (dispatch waited for an image header), `yielded` (dispatch or finalization
+handed back to the loop for a command), and `probes` with `probe_mean_ms`/`probe_max_ms`
+(image header reads on the prober threads; hundreds of milliseconds there mean a busy
+disk, which no longer delays commands). Filter with `-Event 'loop_stats' -Json` or
+`-Event 'command_*' -Json`. A `tick_max_ms` of several hundred milliseconds with a video is
+its encode being synced at the end; with images only it points at the engine thread
+waiting for the disk again.
+
 Images are converted inside the app on a worker thread (no Python or other process), so
 their `job_started` has `kind` `Image` and null `converter_pid` and `executable`.
 `conversion_staged` carries an `image` object: `format` (container and decoded layout,
@@ -61,6 +78,30 @@ and credentials must never be added to diagnostic fields: vault passwords go to 
 stdin, so the logged 7-Zip arguments never hold one, and archive records carry only
 attempt numbers and counts. Paths and filenames are local debugging data; review before
 sharing.
+
+Parallel images and checkpoints: every run (Start, Resume, Retry) logs one
+`parallel_limit_changed` with `reason` `start` (Auto) or `fixed` and `mode`; in Auto a
+later record appears only when the limit changes: `from`, `to`, `reason` (`headroom`,
+`other_load` or `memory`), `other_load_percent` (system minus this process, the share of all
+logical processors), `system_percent`, `own_percent`, `available_memory_mb`, `cores`, `max`
+and `in_flight`. A limit that drops while another program is busy and climbs by one per
+second afterwards is the controller working; a limit stuck at 1 with a high
+`other_load_percent` means something else keeps the processors busy. `parallel_memory_wait`
+(`estimate_mb`, `reserved_mb`, `available_memory_mb`, `in_flight`) means a job waited for
+memory; it is logged once per wait. `job_started` carries `in_flight` (counting itself) and
+`estimate_mb`. A change of Parallel images while a queue exists logs `parallel_setting_changed`
+(`from`, `to`, `state`, `in_flight`); during a run it is followed by `parallel_limit_changed`
+with `reason` `setting` (Auto: the limit from the latest load sample). An image's source
+check runs on its worker thread, so a source changed since the scan shows up as
+`conversion_failed` (`Source changed since planning: …`), not `job_start_failed`; an image
+whose output was already published before a crash is logged `conversion_staged` without an
+`image` object and completed at finalization, and a Force stop in that moment logs
+`published_kept` instead of `partial_removed_requeued`. `workspace_ready` is logged once per run. `checkpoint_saved` has `save_ms`
+and `bytes`; during steady progress it appears at most once a second. When a batch
+finishes, `checkpoint_stats` summarizes the writes since the app started: `saves`,
+`coalesced` (requests that waited for a later write), `total_ms`, `mean_ms`, `max_ms`,
+`bytes`, `interval_ms` and `peak_in_flight` of the last run. Filter with
+`-Event 'parallel_*' -Json` or `-Event 'checkpoint_stats' -Json`.
 
 Path confirmations emit `path_confirmation_requested` and
 `path_confirmation_answered` with a request UUID, the reviewed output and the
