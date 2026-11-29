@@ -60,7 +60,7 @@ UI improvement after milestone 6:
 
 Next: toward an installable app (agreed order):
 
-1. **Remembered user settings** — done. `%LOCALAPPDATA%\BatchMover\settings.json` holds the
+1. **Remembered user settings** — done (`082d48d`). `%LOCALAPPDATA%\BatchMover\settings.json` holds the
    sidebar choices as defaults for the next scan: last input/output folders, Convert,
    Auto-extract, JPEG quality, dimensions, preset, Re-organize, Rename, Keep original
    modified time, completion sound, the shutdown *delay*, Parallel images, the vault
@@ -78,7 +78,7 @@ Next: toward an installable app (agreed order):
    in the setup column) could scroll the column away, through egui's drag-to-scroll; the
    setup column and queue lists now scroll by wheel and scroll bar only. See
    [rust-engine.md](rust-engine.md#remembered-settings).
-2. **Installer-ready default paths** — done (not committed yet). The app writes nothing
+2. **Installer-ready default paths** — done (`67415b2`). The app writes nothing
    beside its executable: settings, the checkpoint with its lock and `pending-shutdown.json`,
    logs, the default vault and the fallback preset are in `%LOCALAPPDATA%\BatchMover`;
    batches write only to the destination, its `.batch-mover-temp` workspace and the system
