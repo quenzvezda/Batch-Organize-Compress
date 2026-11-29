@@ -85,11 +85,13 @@ Next: toward an installable app (agreed order):
    to other programs and free memory; videos and archives still run alone. A batch of 300
    3000×2000 JPEGs went from 156 s to 4.3 s. See
    [rust-engine.md](rust-engine.md#parallel-image-and-copy-jobs) and
-   [image-conversion.md](image-conversion.md#parallel-conversion). Follow-up — done
-   : Pause and Force stop answer within milliseconds during a parallel run on
+   [image-conversion.md](image-conversion.md#parallel-conversion). Follow-up — done:
+   Pause and Force stop answer within milliseconds during a parallel run on
    a busy hard disk (they waited up to 36 s behind the workers' wake-ups), the Pausing
    status names the file it waits for, and Parallel images stays editable while a queue
    runs. See [rust-engine.md](rust-engine.md#engine-loop-and-command-latency).
+   Follow-up — done: JPEGs that zune-jpeg mis-decodes or refuses (e.g. separate scans) convert
+   through jpeg-decoder; see [image-conversion.md](image-conversion.md#jpeg-decoders-and-layouts).
 4. **First-run setup.** Detect 7-Zip, HandBrakeCLI and ffmpeg/ffprobe (Python is no
    longer needed), offer downloads from the official sources with SHA-256 verification,
    and write the chosen paths into `settings.json`. 7-Zip may be bundled; HandBrakeCLI

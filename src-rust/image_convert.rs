@@ -7,6 +7,7 @@
 //! can run on any worker thread. It checks `cancel` between its steps (read, decode, resize,
 //! encode, write); a step itself is not interrupted.
 mod huffman;
+mod jpeg;
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde::Serialize;
@@ -25,11 +26,24 @@ pub const MAX_PIXELS: u64 = 2 * 89_478_485;
 /// The error of a conversion that `cancel` stopped. No output file is left behind.
 pub const STOPPED: &str = "The image conversion was stopped";
 
+/// The decoder that read the source.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Decoder {
+    /// zune-jpeg, for JPEG.
+    Zune,
+    /// jpeg-decoder, for the JPEG layouts zune-jpeg gets wrong (`jpeg::choose`).
+    JpegDecoder,
+    /// The `image` crate, for PNG, GIF and BMP.
+    Image,
+}
+
 /// What one conversion produced, with the time of each step in milliseconds.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Outcome {
     /// Container and decoded pixel layout, e.g. `Jpeg/YCbCr` or `Png/Rgba8`.
     pub format: String,
+    pub decoder: Decoder,
     pub source_width: u32,
     pub source_height: u32,
     pub width: u32,
@@ -95,6 +109,7 @@ pub fn convert(
     write(output, &jpeg)?;
     Ok(Outcome {
         format: decoded.format,
+        decoder: decoded.decoder,
         source_width,
         source_height,
         width: pixels.width,
@@ -130,8 +145,10 @@ pub struct Header {
     pub width: u32,
     pub height: u32,
     /// Bytes per pixel of the decoder's own output before the RGBX conversion: 4 for a
-    /// JPEG (zune-jpeg decodes to RGBA), channels × bytes per channel for PNG, 4 for GIF
-    /// and BMP.
+    /// JPEG (zune-jpeg decodes to RGBA; jpeg-decoder, for the layouts it reads, stays
+    /// within it with its component planes), 16 for a lossless JPEG (jpeg-decoder's 16-bit
+    /// planes and copies: a 6000×4000 one peaked at 456 MiB), channels × bytes per channel
+    /// for PNG, 4 for GIF and BMP.
     pub bytes_per_pixel: u32,
 }
 
@@ -206,7 +223,7 @@ pub fn probe(path: &Path) -> Result<Header> {
             return Ok(Header {
                 width: u32::from(u16::from_be_bytes([frame[3], frame[4]])),
                 height: u32::from(u16::from_be_bytes([frame[1], frame[2]])),
-                bytes_per_pixel: 4,
+                bytes_per_pixel: if marker[1] == 0xC3 { 16 } else { 4 },
             });
         }
         ensure!(
@@ -241,6 +258,7 @@ struct Decoded {
     /// The EXIF block without the `Exif\0\0` prefix, as found before the image data.
     exif: Option<Vec<u8>>,
     format: String,
+    decoder: Decoder,
 }
 
 fn check_size(width: u32, height: u32) -> Result<()> {
@@ -257,139 +275,13 @@ fn decode(data: &[u8], path: &Path) -> Result<Decoded> {
     // Like Pillow, identify by content, not by extension: a JPEG named `.png` converts.
     let unidentified = || anyhow!("cannot identify image file '{}'", path.display());
     match image::guess_format(data).map_err(|_| unidentified())? {
-        ImageFormat::Jpeg => decode_jpeg(data),
+        ImageFormat::Jpeg => jpeg::decode(data),
         format @ (ImageFormat::Png | ImageFormat::Gif | ImageFormat::Bmp) => {
             decode_other(data, format)
         }
         // Formats outside the accepted extensions (TIFF, WebP, …) are not built in.
         _ => Err(unidentified()),
     }
-}
-
-/// zune-jpeg directly rather than through `image`, which always decodes leniently. Pillow
-/// (libjpeg) fails when the data runs out ("image file is truncated") but only warns about
-/// stray bytes, an unexpected marker or junk after the end. zune's strict mode rejects all
-/// of these and its lenient mode accepts all of them (filling missing data with grey), so:
-/// strict first, and lenient again unless the strict error was running out of data.
-fn decode_jpeg(data: &[u8]) -> Result<Decoded> {
-    ensure!(
-        !separate_subsampled_scans(data),
-        "unsupported JPEG layout (colour components in separate scans with 4:2:0 chroma), \
-         which this converter would decode into wrong colours. Save the image again with \
-         another program to convert it"
-    );
-    match decode_jpeg_with(data, true) {
-        Err(error) if !is_truncation(&error) => decode_jpeg_with(data, false),
-        result => result,
-    }
-    .map_err(|error| {
-        if is_truncation(&error) {
-            anyhow!("image file is truncated ({error})")
-        } else {
-            anyhow!("broken data stream when reading image file ({error})")
-        }
-    })
-}
-
-/// A sequential (baseline or extended) colour JPEG whose first scan holds fewer components
-/// than the frame, with vertically subsampled chroma (4:2:0 or 4:4:0). zune-jpeg 0.5.15
-/// decodes these into wrong colours without an error (4:4:4 and 4:2:2 decode correctly).
-/// libjpeg writes one interleaved scan, but jpeg-encoder with optimized Huffman tables
-/// writes this layout.
-fn separate_subsampled_scans(data: &[u8]) -> bool {
-    let mut vertical = None;
-    let mut at = 2;
-    while at + 4 <= data.len() {
-        if data[at] != 0xFF {
-            return false;
-        }
-        let marker = data[at + 1];
-        if marker == 0xFF {
-            at += 1; // Fill byte.
-            continue;
-        }
-        if matches!(marker, 0x01 | 0xD0..=0xD7) {
-            at += 2; // No length.
-            continue;
-        }
-        let length = u16::from_be_bytes([data[at + 2], data[at + 3]]) as usize;
-        let segment = &data[(at + 4).min(data.len())..(at + 2 + length).min(data.len())];
-        match marker {
-            0xC0 | 0xC1 if segment.len() >= 6 => {
-                let components = segment[5] as usize;
-                let factors: Vec<u8> = segment[6..]
-                    .as_chunks::<3>()
-                    .0
-                    .iter()
-                    .take(components)
-                    .map(|c| c[1] & 0x0F)
-                    .collect();
-                vertical = Some((components, factors.windows(2).any(|w| w[0] != w[1])));
-            }
-            0xDA => {
-                return match (vertical, segment.first()) {
-                    (Some((components, true)), Some(&scan)) => (scan as usize) < components,
-                    _ => false,
-                };
-            }
-            0xC2..=0xCF if marker != 0xC4 && marker != 0xC8 && marker != 0xCC => return false,
-            _ => {}
-        }
-        at += 2 + length;
-    }
-    false
-}
-
-fn is_truncation(error: &anyhow::Error) -> bool {
-    let message = format!("{error:#}");
-    [
-        "Exhausted data",
-        "ExhaustedData",
-        "Premature end",
-        "No more bytes",
-    ]
-    .iter()
-    .any(|text| message.contains(text))
-}
-
-fn decode_jpeg_with(data: &[u8], strict: bool) -> Result<Decoded> {
-    use zune_core::{bytestream::ZCursor, colorspace::ColorSpace, options::DecoderOptions};
-    let options = DecoderOptions::default()
-        .set_strict_mode(strict)
-        .set_max_width(usize::from(u16::MAX))
-        .set_max_height(usize::from(u16::MAX))
-        .jpeg_set_out_colorspace(ColorSpace::RGBA);
-    let mut decoder = zune_jpeg::JpegDecoder::new_with_options(ZCursor::new(data), options);
-    decoder.decode_headers().map_err(|e| anyhow!("{e:?}"))?;
-    let (width, height) = decoder.dimensions().context("No image dimensions")?;
-    let (width, height) = (width as u32, height as u32);
-    check_size(width, height)?;
-    let input = decoder.input_colorspace();
-    // zune-jpeg 0.5.15 writes 3-byte pixels into a 4-byte stride when converting CMYK or
-    // YCCK to RGBA (`color_convert_cymk_to_rgb::<4>` uses `chunks_exact_mut(3)`), so those
-    // are decoded as RGB and widened here. zune-jpeg is pinned for this reason.
-    let cmyk = matches!(input, Some(ColorSpace::CMYK | ColorSpace::YCCK));
-    if cmyk {
-        decoder.set_options(decoder.options().jpeg_set_out_colorspace(ColorSpace::RGB));
-    }
-    let mut pixels = decoder.decode().map_err(|e| anyhow!("{e:?}"))?;
-    if cmyk {
-        pixels = widen(&pixels);
-    }
-    ensure!(
-        pixels.len() == width as usize * height as usize * 4,
-        "Unexpected decoded size"
-    );
-    Ok(Decoded {
-        pixels: Pixels {
-            width,
-            height,
-            data: pixels,
-        },
-        // Without the `Exif\0\0` prefix, which the encoder adds back.
-        exif: decoder.exif().cloned(),
-        format: format!("Jpeg/{}", input.map_or("?".into(), |c| format!("{c:?}"))),
-    })
 }
 
 /// The IEND chunk that closes every PNG.
@@ -428,6 +320,7 @@ fn decode_other(data: &[u8], format: image::ImageFormat) -> Result<Decoded> {
         },
         exif,
         format: format!("{format:?}/{color:?}"),
+        decoder: Decoder::Image,
     })
 }
 
@@ -667,8 +560,8 @@ fn reduce(source: &Pixels, fx: usize, fy: usize) -> Pixels {
 /// optimized.
 ///
 /// jpeg-encoder's own table optimization writes each colour component in its own scan,
-/// which zune-jpeg 0.5.15 (the decoder of the `image` crate, and of this module) decodes
-/// into wrong colours for 4:2:0. So jpeg-encoder writes its interleaved scan with the
+/// which zune-jpeg 0.5.15 (the decoder of the `image` crate, and of this module for most
+/// JPEGs) decodes into wrong colours for 4:2:0. So jpeg-encoder writes its interleaved scan with the
 /// standard tables and `huffman::optimize` recodes it losslessly with optimal ones, as
 /// `jpegtran -optimize` would. See docs/image-conversion.md.
 fn encode(pixels: &Pixels, exif: Option<&[u8]>, quality: u8) -> Result<(Vec<u8>, bool)> {
@@ -886,7 +779,10 @@ mod tests {
             image::ExtendedColorType::Rgba8,
         );
         let (outcome, output) = run(&path, MAX).unwrap();
-        assert_eq!(outcome.format, "Png/Rgba8");
+        assert_eq!(
+            (outcome.format.as_str(), outcome.decoder),
+            ("Png/Rgba8", Decoder::Image)
+        );
         let image = decoded(&output);
         assert_near(image.get_pixel(4, 16), [255, 0, 0]);
         assert_near(image.get_pixel(60, 16), [0, 255, 0]);
@@ -991,6 +887,12 @@ mod tests {
                 bytes_per_pixel: 4
             }
         );
+        // Lossless (SOF3), decoded by jpeg-decoder with far more memory.
+        let mut lossless = fs::read(root.path().join("a.jpg")).unwrap();
+        let sof = lossless.windows(2).position(|w| w == [0xFF, 0xC0]).unwrap();
+        lossless[sof + 1] = 0xC3;
+        fs::write(root.path().join("lossless.jpg"), lossless).unwrap();
+        assert_eq!(header("lossless.jpg").bytes_per_pixel, 16);
         let rgba16: Vec<u8> = vec![9; 8 * 6 * 8];
         save_png(
             &root.path().join("b.png"),
@@ -1078,7 +980,10 @@ mod tests {
             |_| {},
         );
         let (outcome, output) = run(&path, MAX).unwrap();
-        assert_eq!(outcome.format, "Jpeg/CMYK");
+        assert_eq!(
+            (outcome.format.as_str(), outcome.decoder),
+            ("Jpeg/CMYK", Decoder::Zune)
+        );
         let image = decoded(&output);
         assert_near(image.get_pixel(4, 8), [255, 255, 255]);
         assert_near(image.get_pixel(28, 8), [0, 0, 0]);
@@ -1093,7 +998,8 @@ mod tests {
             |e| e.set_progressive(true),
         );
         assert!(segments(&path).iter().any(|(m, _)| *m == 0xC2));
-        let (_, output) = run(&path, (32, 32)).unwrap();
+        let (outcome, output) = run(&path, (32, 32)).unwrap();
+        assert_eq!(outcome.decoder, Decoder::Zune);
         let image = decoded(&output);
         assert_eq!(image.dimensions(), (32, 24));
         assert_near(image.get_pixel(2, 12), [200, 30, 30]);
@@ -1108,7 +1014,8 @@ mod tests {
             jpeg_encoder::ColorType::Luma,
             |_| {},
         );
-        let (_, output) = run(&path, MAX).unwrap();
+        let (outcome, output) = run(&path, MAX).unwrap();
+        assert_eq!(outcome.decoder, Decoder::Zune);
         assert_near(decoded(&output).get_pixel(8, 8), [90, 90, 90]);
     }
     #[test]
@@ -1125,6 +1032,7 @@ mod tests {
             |e| e.add_exif_metadata(&exif).unwrap(),
         );
         let (outcome, output) = run(&path, (32, 32)).unwrap();
+        assert_eq!(outcome.decoder, Decoder::Zune);
         assert_eq!(jpeg_exif(&output), Some(exif.clone()));
         assert_eq!(outcome.exif_bytes, exif.len());
         let image = decoded(&output);
@@ -1270,37 +1178,315 @@ mod tests {
         assert_near(image.get_pixel(4, 16), [255, 0, 0]);
         assert_near(image.get_pixel(60, 16), [0, 255, 0]);
     }
+    /// A JPEG written by jpeg-encoder at quality 90; `separate` lets it optimize its tables,
+    /// which writes each component in its own scan (jpeg-encoder 0.7.1).
+    fn jpeg_bytes(
+        image: &[u8],
+        (width, height): (u16, u16),
+        color: jpeg_encoder::ColorType,
+        factor: jpeg_encoder::SamplingFactor,
+        separate: bool,
+        setup: impl FnOnce(&mut jpeg_encoder::Encoder<&mut Vec<u8>>),
+    ) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        let mut encoder = jpeg_encoder::Encoder::new(&mut bytes, 90);
+        encoder.set_sampling_factor(factor);
+        encoder.set_optimized_huffman_tables(separate);
+        setup(&mut encoder);
+        encoder.encode(image, width, height, color).unwrap();
+        bytes
+    }
+    fn scans(bytes: &[u8]) -> usize {
+        // Byte stuffing keeps FF DA out of the entropy-coded data.
+        bytes.windows(2).filter(|w| w == &[0xFF, 0xDA]).count()
+    }
+    /// The source decoded as the converter decodes it, as RGB.
+    fn source_pixels(bytes: &[u8]) -> (RgbImage, Decoder) {
+        let decoded = jpeg::decode(bytes).unwrap();
+        let rgb: Vec<u8> = decoded
+            .pixels
+            .data
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .flat_map(|p| [p[0], p[1], p[2]])
+            .collect();
+        let image = RgbImage::from_raw(decoded.pixels.width, decoded.pixels.height, rgb);
+        (image.unwrap(), decoded.decoder)
+    }
+    /// Smooth photo-like content with saturated blocks, whose edges show wrong chroma.
+    fn blocks(width: u32, height: u32) -> RgbImage {
+        let mut image = photo(width, height);
+        for (x, y, pixel) in image.enumerate_pixels_mut() {
+            if (x / 16 + y / 16) % 3 == 0 {
+                *pixel = Rgb([[255, 0, 0], [0, 200, 0], [0, 0, 255]][(x / 16 % 3) as usize]);
+            }
+        }
+        image
+    }
     #[test]
-    fn separate_scans_with_420_chroma_are_refused_instead_of_miscoloured() {
+    fn separate_scans_decode_through_jpeg_decoder_with_the_colours_of_one_scan() {
+        use jpeg_encoder::{ColorType, SamplingFactor as F};
+        let (w, h) = (101, 67); // Not a multiple of any MCU size.
+        let image = blocks(w, h);
+        let size = (w as u16, h as u16);
+        // (jpeg-encoder writes 4:1:1 and 4:1:0 in separate scans even with its standard
+        // tables.)
+        for factor in [F::F_2_2, F::F_2_1, F::F_1_1, F::F_1_2] {
+            let separate = jpeg_bytes(image.as_raw(), size, ColorType::Rgb, factor, true, |_| {});
+            let interleaved =
+                jpeg_bytes(image.as_raw(), size, ColorType::Rgb, factor, false, |_| {});
+            assert_eq!(
+                (scans(&separate), scans(&interleaved)),
+                (3, 1),
+                "{factor:?}"
+            );
+            // The same coefficients in either layout, so both decode to (nearly) the same
+            // pixels; zune-jpeg alone decoded 4:2:0 in separate scans at about 6 dB.
+            let (a, decoder) = source_pixels(&separate);
+            let (b, zune) = source_pixels(&interleaved);
+            assert_eq!((decoder, zune), (Decoder::JpegDecoder, Decoder::Zune));
+            assert!(psnr(&a, &b) >= 45.0, "{factor:?}: {:.1} dB", psnr(&a, &b));
+            assert_near(a.get_pixel(8, 8), [255, 0, 0]);
+            assert_near(a.get_pixel(24, 40), [0, 200, 0]);
+        }
+        // A converted output is the same picture as the converted interleaved source.
         let root = tempfile::tempdir().unwrap();
-        let rgb = halves(64, 32, [255, 0, 0], [0, 255, 0]);
-        for (factor, refused) in [
-            (jpeg_encoder::SamplingFactor::F_2_2, true),
-            (jpeg_encoder::SamplingFactor::F_2_1, false),
-            (jpeg_encoder::SamplingFactor::F_1_1, false),
+        let (separate, interleaved) = (root.path().join("s.jpg"), root.path().join("i.jpg"));
+        let bytes = jpeg_bytes(image.as_raw(), size, ColorType::Rgb, F::F_2_2, true, |_| {});
+        fs::write(&separate, bytes).unwrap();
+        let bytes = jpeg_bytes(
+            image.as_raw(),
+            size,
+            ColorType::Rgb,
+            F::F_2_2,
+            false,
+            |_| {},
+        );
+        fs::write(&interleaved, bytes).unwrap();
+        let (outcome, a) = run(&separate, (50, 50)).unwrap();
+        let (other, b) = run(&interleaved, (50, 50)).unwrap();
+        assert_eq!(
+            (outcome.format.as_str(), outcome.decoder, other.decoder),
+            ("Jpeg/YCbCr", Decoder::JpegDecoder, Decoder::Zune)
+        );
+        // The diagnostic log names the decoder.
+        let logged = |outcome: &Outcome| serde_json::to_value(outcome).unwrap()["decoder"].clone();
+        assert_eq!(
+            (logged(&outcome), logged(&other)),
+            ("jpeg-decoder".into(), "zune".into())
+        );
+        assert_eq!((outcome.width, outcome.height), (50, 33));
+        let quality = psnr(&decoded(&a), &decoded(&b));
+        assert!(quality >= 40.0, "{quality:.1} dB");
+    }
+    #[test]
+    fn separate_scans_keep_exif_and_orientation_and_fail_when_truncated() {
+        use jpeg_encoder::{ColorType, SamplingFactor as F};
+        let root = tempfile::tempdir().unwrap();
+        let exif = exif_orientation(6);
+        // Two colours above saturated 8-pixel blocks: jpeg-encoder 0.7.1 panics when it
+        // optimizes the tables of flat content with restart markers.
+        let palette = [
+            [255, 0, 0],
+            [0, 255, 0],
+            [0, 0, 255],
+            [255, 255, 255],
+            [0; 3],
+        ];
+        let rgb = RgbImage::from_fn(64, 48, |x, y| match y {
+            0..32 if x < 32 => Rgb([250, 250, 0]),
+            0..32 => Rgb([0, 0, 120]),
+            _ => Rgb(palette[(x / 8 + y / 8) as usize % 5]),
+        });
+        // Restart markers after every MCU.
+        let bytes = jpeg_bytes(
+            rgb.as_raw(),
+            (64, 48),
+            ColorType::Rgb,
+            F::F_2_2,
+            true,
+            |e| {
+                e.add_exif_metadata(&exif).unwrap();
+                e.set_restart_interval(1);
+            },
+        );
+        assert_eq!(scans(&bytes), 3);
+        assert!(bytes.windows(2).any(|w| w == [0xFF, 0xD0]));
+        let path = root.path().join("phone.jpg");
+        fs::write(&path, &bytes).unwrap();
+        let (outcome, output) = run(&path, (32, 32)).unwrap();
+        assert_eq!(outcome.decoder, Decoder::JpegDecoder);
+        assert_eq!(jpeg_exif(&output), Some(exif.clone()));
+        assert_eq!(outcome.exif_bytes, exif.len());
+        let image = decoded(&output);
+        assert_eq!(image.dimensions(), (32, 24)); // Landscape, as stored.
+        assert_near(image.get_pixel(2, 6), [250, 250, 0]);
+        assert_near(image.get_pixel(30, 6), [0, 0, 120]);
+        // Cut in the middle, right after the first scan, or only the end marker missing:
+        // truncated, as with Pillow, and no output.
+        let second_scan = bytes
+            .windows(2)
+            .enumerate()
+            .filter(|(_, w)| w == &[0xFF, 0xDA])
+            .nth(1)
+            .unwrap()
+            .0;
+        for (name, cut) in [
+            ("half", bytes.len() / 2),
+            ("first scan", second_scan),
+            ("no end", bytes.len() - 2),
         ] {
-            // jpeg-encoder writes one scan per component when it optimizes its tables.
-            let path = root.path().join(format!("{factor:?}.jpg"));
-            save_jpeg(
-                &path,
+            let path = root.path().join(format!("{name}.jpg"));
+            fs::write(&path, &bytes[..cut]).unwrap();
+            let error = run(&path, (32, 32)).unwrap_err().to_string();
+            assert!(
+                error.starts_with("image file is truncated"),
+                "{name}: {error}"
+            );
+            assert!(!path.with_file_name(format!("{name}.jpg.out.jpg")).exists());
+        }
+    }
+    #[test]
+    fn cmyk_ycck_and_rgb_jpegs_convert_in_every_layout() {
+        use jpeg_encoder::{ColorType, SamplingFactor as F};
+        // No ink is white, full black ink is black (Pillow's cmyk2rgb).
+        let cmyk: Vec<u8> = (0..64 * 32)
+            .flat_map(|i| {
+                if i % 64 < 32 {
+                    [0, 0, 0, 0]
+                } else {
+                    [0, 0, 0, 255]
+                }
+            })
+            .collect();
+        for (color, factor, separate, decoder, format) in [
+            (ColorType::Cmyk, F::F_1_1, false, Decoder::Zune, "Jpeg/CMYK"),
+            (
+                ColorType::Cmyk,
+                F::F_1_1,
+                true,
+                Decoder::JpegDecoder,
+                "Jpeg/CMYK",
+            ),
+            // jpeg-encoder samples K, not C, at 2×2: zune-jpeg decoded wrong colours when
+            // interleaved and panicked in separate scans.
+            (
+                ColorType::Cmyk,
+                F::F_2_2,
+                false,
+                Decoder::JpegDecoder,
+                "Jpeg/CMYK",
+            ),
+            (
+                ColorType::Cmyk,
+                F::F_2_2,
+                true,
+                Decoder::JpegDecoder,
+                "Jpeg/CMYK",
+            ),
+            // zune-jpeg panicked on every YCCK JPEG before.
+            (
+                ColorType::CmykAsYcck,
+                F::F_1_1,
+                false,
+                Decoder::Zune,
+                "Jpeg/YCCK",
+            ),
+            (
+                ColorType::CmykAsYcck,
+                F::F_2_2,
+                false,
+                Decoder::Zune,
+                "Jpeg/YCCK",
+            ),
+            (
+                ColorType::CmykAsYcck,
+                F::F_2_2,
+                true,
+                Decoder::JpegDecoder,
+                "Jpeg/YCCK",
+            ),
+        ] {
+            let bytes = jpeg_bytes(&cmyk, (64, 32), color, factor, separate, |_| {});
+            let label = format!("{color:?} {factor:?} separate {separate}");
+            let decoded = jpeg::decode(&bytes).unwrap();
+            assert_eq!(
+                (decoded.decoder, decoded.format.as_str()),
+                (decoder, format),
+                "{label}"
+            );
+            let (image, _) = source_pixels(&bytes);
+            assert_near(image.get_pixel(4, 16), [255, 255, 255]);
+            assert_near(image.get_pixel(60, 16), [0, 0, 0]);
+        }
+        // An RGB JPEG (no JFIF, Adobe transform 0): stored without a colour transform.
+        // zune-jpeg had no RGB to RGBA mapping, so these failed before.
+        let stored = halves(64, 32, [200, 30, 60], [20, 90, 240]);
+        for separate in [false, true] {
+            let mut bytes = jpeg_bytes(
+                stored.as_raw(),
                 (64, 32),
-                rgb.as_raw(),
-                jpeg_encoder::ColorType::Rgb,
+                ColorType::Ycbcr,
+                F::F_1_1,
+                separate,
                 |e| {
-                    e.set_sampling_factor(factor);
-                    e.set_optimized_huffman_tables(true);
+                    e.add_app_segment(14, b"Adobe\0\x64\0\0\0\0\0".to_vec())
+                        .unwrap();
                 },
             );
-            match run(&path, MAX) {
-                Ok((_, output)) => {
-                    assert!(!refused, "{factor:?}");
-                    assert_near(decoded(&output).get_pixel(4, 16), [255, 0, 0]);
-                }
-                Err(error) => {
-                    assert!(refused, "{factor:?}: {error}");
-                    assert!(error.to_string().starts_with("unsupported JPEG layout"));
-                }
-            }
+            assert_eq!(&bytes[2..4], [0xFF, 0xE0]);
+            bytes[3] = 0xEF; // JFIF would mean YCbCr; APP15 is ignored.
+            let decoded = jpeg::decode(&bytes).unwrap();
+            let expected = if separate {
+                Decoder::JpegDecoder
+            } else {
+                Decoder::Zune
+            };
+            assert_eq!(
+                (decoded.decoder, decoded.format.as_str()),
+                (expected, "Jpeg/RGB")
+            );
+            let (image, _) = source_pixels(&bytes);
+            assert_near(image.get_pixel(4, 16), [200, 30, 60]);
+            assert_near(image.get_pixel(60, 16), [20, 90, 240]);
+        }
+    }
+    #[test]
+    fn arithmetic_coding_and_12_bit_jpegs_fail_with_a_clear_message() {
+        let root = tempfile::tempdir().unwrap();
+        let rgb = halves(32, 16, [10, 20, 30], [40, 50, 60]);
+        let bytes = jpeg_bytes(
+            rgb.as_raw(),
+            (32, 16),
+            jpeg_encoder::ColorType::Rgb,
+            jpeg_encoder::SamplingFactor::F_2_2,
+            false,
+            |_| {},
+        );
+        let sof = bytes.windows(2).position(|w| w == [0xFF, 0xC0]).unwrap();
+        for (name, offset, value, expected) in [
+            (
+                "arithmetic",
+                sof + 1,
+                0xC9,
+                "unsupported JPEG (arithmetic coding)",
+            ),
+            (
+                "hierarchical",
+                sof + 1,
+                0xC5,
+                "unsupported JPEG (hierarchical mode)",
+            ),
+            ("12-bit", sof + 4, 12, "unsupported JPEG (12-bit samples)"),
+        ] {
+            let mut patched = bytes.clone();
+            patched[offset] = value;
+            let path = root.path().join(format!("{name}.jpg"));
+            fs::write(&path, patched).unwrap();
+            let error = run(&path, MAX).unwrap_err().to_string();
+            assert!(error.starts_with(expected), "{name}: {error}");
+            assert!(error.ends_with("Save the image again with another program to convert it"));
         }
     }
     #[test]
@@ -1550,6 +1736,87 @@ with Image.open(source) as image:
             .collect();
         let path = add("cmyk.jpg");
         save_jpeg(&path, size, &cmyk, jpeg_encoder::ColorType::Cmyk, |_| {});
+        // Layouts that jpeg-decoder reads (`jpeg::choose`), and YCCK and RGB, which zune
+        // reads since the fix of its output colour space. `separate` is one scan per
+        // component (jpeg-encoder's own Huffman optimization).
+        use jpeg_encoder::{ColorType, SamplingFactor as F};
+        let image = blocks(w, h);
+        for (name, data, color, factor, separate) in [
+            (
+                "interleaved_420.jpg",
+                image.as_raw(),
+                ColorType::Rgb,
+                F::F_2_2,
+                false,
+            ),
+            (
+                "separate_420.jpg",
+                image.as_raw(),
+                ColorType::Rgb,
+                F::F_2_2,
+                true,
+            ),
+            (
+                "separate_422.jpg",
+                image.as_raw(),
+                ColorType::Rgb,
+                F::F_2_1,
+                true,
+            ),
+            (
+                "separate_444.jpg",
+                image.as_raw(),
+                ColorType::Rgb,
+                F::F_1_1,
+                true,
+            ),
+            (
+                "separate_440.jpg",
+                image.as_raw(),
+                ColorType::Rgb,
+                F::F_1_2,
+                true,
+            ),
+            (
+                "separate_cmyk_k22.jpg",
+                &cmyk,
+                ColorType::Cmyk,
+                F::F_2_2,
+                true,
+            ),
+            ("cmyk_k22.jpg", &cmyk, ColorType::Cmyk, F::F_2_2, false),
+            (
+                "separate_ycck.jpg",
+                &cmyk,
+                ColorType::CmykAsYcck,
+                F::F_2_2,
+                true,
+            ),
+            ("ycck.jpg", &cmyk, ColorType::CmykAsYcck, F::F_2_2, false),
+        ] {
+            let bytes = jpeg_bytes(data, size, color, factor, separate, |_| {});
+            fs::write(add(name), bytes).unwrap();
+        }
+        let bytes = jpeg_bytes(image.as_raw(), size, ColorType::Rgb, F::F_2_2, true, |e| {
+            e.add_exif_metadata(&exif_orientation(6)).unwrap();
+            e.set_restart_interval(4);
+        });
+        fs::write(add("separate_420_orientation6_restart.jpg"), bytes).unwrap();
+        for (name, separate) in [("rgb_adobe.jpg", false), ("separate_rgb_adobe.jpg", true)] {
+            let mut bytes = jpeg_bytes(
+                rgb.as_raw(),
+                size,
+                ColorType::Ycbcr,
+                F::F_1_1,
+                separate,
+                |e| {
+                    e.add_app_segment(14, b"Adobe\0\x64\0\0\0\0\0".to_vec())
+                        .unwrap();
+                },
+            );
+            bytes[3] = 0xEF; // No JFIF, so Adobe's transform 0 means RGB.
+            fs::write(add(name), bytes).unwrap();
+        }
         image::codecs::bmp::BmpEncoder::new(&mut File::create(add("rgb24.bmp")).unwrap())
             .write_image(rgb.as_raw(), w, h, image::ExtendedColorType::Rgb8)
             .unwrap();

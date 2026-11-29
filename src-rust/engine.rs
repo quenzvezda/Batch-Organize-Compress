@@ -4323,6 +4323,7 @@ mod tests {
         );
         assert_eq!(image["source_width"], 300);
         assert_eq!(image["format"], "Png/Rgb8");
+        assert_eq!(image["decoder"], "image");
         for step in ["read_ms", "decode_ms", "resize_ms", "encode_ms", "write_ms"] {
             assert!(image[step].as_f64().is_some(), "{step}");
         }

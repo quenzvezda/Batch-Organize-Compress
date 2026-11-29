@@ -270,7 +270,8 @@ the header (on the prober threads, see [Engine loop and command
 latency](#engine-loop-and-command-latency)) (a JPEG's frame header, skipping other segments with a seek; PNG, GIF and BMP
 from their first bytes) and `memory_estimate` gives `file bytes + width × height ×
 (decoded bytes per pixel + 4) + 16 MiB` (a 6000×4000 JPEG of 10 MB: about 209 MiB; its
-measured peak is about 195 MB). A copy counts 2 MiB. A job starts only when the estimates of
+measured peak is about 195 MB; a lossless JPEG counts 16 bytes per pixel, see
+[image-conversion.md](image-conversion.md#speed-and-memory)). A copy counts 2 MiB. A job starts only when the estimates of
 the jobs in flight plus its own fit into the free memory minus the reserve; the jobs in
 flight are counted in full even when part of their memory is already allocated (and missing
 from the free memory), which errs towards fewer jobs. With nothing in flight one job always

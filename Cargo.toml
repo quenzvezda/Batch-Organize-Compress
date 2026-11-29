@@ -31,6 +31,9 @@ zune-jpeg = "=0.5.15"
 zune-core = "=0.5.3"
 fast_image_resize = { version = "6.2.0", default-features = false, features = ["std"] }
 jpeg-encoder = { version = "0.7.1", features = ["simd"] }
+# Decodes the JPEG layouts zune-jpeg 0.5.15 gets wrong (image_convert/jpeg.rs). Without rayon:
+# it starts its own threads per component for larger images.
+jpeg-decoder = { version = "0.3.2", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
 winreg = "0.56"
