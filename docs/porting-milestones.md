@@ -230,7 +230,7 @@ Next: toward an installable app (agreed order):
      discovery): first-run window with HandBrakeCLI missing, a real download from GitHub with
      progress, the installed row, the question at scan, Continue without videos, Set up tools
      from the action bar, a second real download and Retry failed converting both videos.
-5. **Installer package** — done. Inno Setup 6 script `installer\BatchMover.iss`,
+5. **Installer package** — done (`73ffbf3`). Inno Setup 6 script `installer\BatchMover.iss`,
    built by `scripts\build-installer.ps1` into `target\installer\BatchMover-Setup-<version>.exe`
    (plus `BatchMover-<version>-portable.zip` from the same stage folder). Details, release steps
    and signing: [installer.md](installer.md).
