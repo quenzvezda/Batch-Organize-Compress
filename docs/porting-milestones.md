@@ -14,7 +14,7 @@ the password vault.
 | --- | --- | --- | --- |
 | 1 | Open source/destination folders | Small | Done (`5e19835`) |
 | 2 | Live video progress and ETA | Small–medium | Done (`d378e5d`) |
-| 3 | Restore video `creation_time` metadata | Medium | Done (`6078ca8`; in-app restore without ffmpeg follows) |
+| 3 | Restore video `creation_time` metadata | Medium | Done (`6078ca8`; in-app restore without ffmpeg `40839e2`) |
 | 4 | Shut down when the batch finishes | Medium | Done (`6c58d46`) |
 | 5 | Convert Off (copy-only) | Large | Done (`1908755`) |
 | 6 | Auto-extract archives and password vault | Largest | Done (round 1 `cf24cb7`, round 2 `25221db`) |
