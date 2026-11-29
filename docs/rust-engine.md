@@ -66,7 +66,7 @@ everything it writes goes to the application data folder, the output folder or t
 temp folder, so it also runs from a read-only install folder. See
 [Data locations](#data-locations). Cargo development builds detect their checkout at
 runtime. HandBrakeCLI is downloaded by first-run setup unless one is installed; the installer
-(roadmap item 5) bundles 7-Zip. The sidebar starts
+(roadmap item 5, [installer.md](installer.md)) bundles 7-Zip. The sidebar starts
 with the choices of the last session, see [Remembered settings](#remembered-settings).
 
 ## Data locations

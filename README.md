@@ -5,6 +5,9 @@
 Open `Batch Mover.exe` directly to launch the native Rust GUI and job engine.
 Rebuild after source changes with `start-rust.bat --build`; normal launches do not compile.
 See [Rust engine setup, behavior and current scope](docs/rust-engine.md).
+`scripts\build-installer.ps1` builds the per-user Windows installer
+`target\installer\BatchMover-Setup-<version>.exe` (Inno Setup 6, bundles 7-Zip); see
+[Installer](docs/installer.md).
 The Python GUI below remains the legacy application while migration continues.
 
 An application for batch organizing, renaming, and converting image and video files.

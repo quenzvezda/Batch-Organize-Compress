@@ -230,12 +230,42 @@ Next: toward an installable app (agreed order):
      discovery): first-run window with HandBrakeCLI missing, a real download from GitHub with
      progress, the installed row, the question at scan, Continue without videos, Set up tools
      from the action bar, a second real download and Retry failed converting both videos.
-5. **Installer package.** Per-user install under `%LOCALAPPDATA%\Programs` without admin
-   rights (e.g. Inno Setup). No Python runtime, ffmpeg or ffprobe has to be installed or
-   bundled. Ship `bin\7z.exe`, `bin\7z.dll` and 7-Zip's `License.txt` (its GNU LGPL and
-   unRAR notice); not HandBrakeCLI, which first-run setup downloads (item 4). Uninstall
-   should leave `%LOCALAPPDATA%\BatchMover\tools` with the rest of the data folder. The root `install.bat` belongs to the legacy Python app (Python packages,
-   UnRAR, HandBrakeCLI and ffmpeg for `src\convert_video.py`) and is not the installer.
+5. **Installer package** — done. Inno Setup 6 script `installer\BatchMover.iss`,
+   built by `scripts\build-installer.ps1` into `target\installer\BatchMover-Setup-<version>.exe`
+   (plus `BatchMover-<version>-portable.zip` from the same stage folder). Details, release steps
+   and signing: [installer.md](installer.md).
+   - *Install:* per user without admin rights (`PrivilegesRequired=lowest`) into
+     `%LOCALAPPDATA%\Programs\Batch Mover`; Start menu shortcut, desktop shortcut as an unchecked
+     task, **Launch Batch Mover** on the finished page; x64 (`x64compatible`), Windows 10+. Fixed
+     `AppId` `{F30A3D93-D446-41A7-8589-B9C70111610B}`, never to be changed. The version comes
+     from `Cargo.toml` only. No Python runtime, ffmpeg or ffprobe is installed or bundled.
+   - *Shipped:* `Batch Mover.exe`, the four `config\*.json` presets (`archive_passwords*.json`
+     excluded twice: by the build script, which fails if one is staged, and by the `[Files]`
+     entry), `bin\7z.exe`, `bin\7z.dll`, `bin\7-Zip-License.txt` and `THIRD-PARTY-NOTICES.txt`
+     (7-Zip's licenses with the unRAR restriction; HandBrakeCLI is GPL, downloaded by first-run
+     setup from the official release and not bundled). The repository has no license of its own
+     yet, so the wizard has no license page; a root `LICENSE*` would be shipped and shown.
+   - *Running app (decision):* the Restart Manager could not close the app (it does not exit on
+     the end-session messages), so Setup and the uninstaller post `WM_CLOSE` to a Batch Mover
+     window whose process runs `{app}\Batch Mover.exe` and wait up to 20 s; the app closes as
+     through its close button. The Restart Manager stays the fallback; `force` is not used, so a
+     running batch is never killed. An upgrade over a running app closed it and kept the data.
+   - *Uninstall:* `%LOCALAPPDATA%\BatchMover` (settings, checkpoint, logs, vault, downloaded
+     HandBrakeCLI under `tools`) is kept unless the user answers Yes to "Also delete your settings,
+     password vault, logs and downloaded tools?" (No is the default) or passes `/DELETEDATA`. The
+     folder is taken from the `LOCALAPPDATA` environment variable, as the app does. Output folders
+     are never touched.
+   - *Verified* in a sandbox (`/DIR` to a temporary folder, `/NOICONS`, temporary
+     `LOCALAPPDATA`/`APPDATA`): install, the installed exe run twice under a deny-write ACL on the
+     install folder (first-run setup showed 7-Zip 26.06 as bundled; the folder was byte-identical
+     afterwards), upgrade over the running app, and four uninstalls (silent and interactive, with
+     and without deleting the data). The only registry key written was the HKCU uninstall entry,
+     removed by each uninstall.
+   - *Open:* code signing (SmartScreen shows "Unknown publisher"), an arm64 build, auto-update,
+     and a generated notice list for the statically linked Rust crates.
+
+   The root `install.bat` belongs to the legacy Python app (Python packages, UnRAR, HandBrakeCLI
+   and ffmpeg for `src\convert_video.py`) and is not the installer.
 
 Candidate, not scheduled: pause a running encode in place through HandBrakeCLI's
 interactive `p`/`r` over a ConPTY (see

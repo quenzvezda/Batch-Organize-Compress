@@ -1,0 +1,51 @@
+Batch Mover - third-party notices
+=================================
+
+Batch Mover installs and uses the following third-party software.
+
+
+7-Zip (bundled)
+---------------
+
+Files: bin\7z.exe, bin\7z.dll
+Copyright (C) 1999-2026 Igor Pavlov.
+Website and source code: https://www.7-zip.org/
+
+Batch Mover runs the unmodified 7z.exe to extract archives. The licenses are:
+
+  - 7z.dll: the GNU LGPL as main license for most of the code; the GNU LGPL with the
+    "unRAR license restriction" for some code; the BSD 3-clause License for some code
+    (LZFSE and ZSTD decompression); the BSD 2-clause License for some code (XXH64).
+  - All other files: the GNU LGPL.
+
+The complete license information shipped with this copy of 7-Zip, including the full
+BSD license texts, is in bin\7-Zip-License.txt. The GNU LGPL version 2.1 is available
+from https://www.gnu.org/licenses/old-licenses/lgpl-2.1.html, and the 7-Zip source
+code from https://www.7-zip.org/.
+
+unRAR license restriction (from 7-Zip's License.txt):
+
+  The decompression engine for RAR archives was developed using source
+  code of unRAR program.
+  All copyrights to original unRAR code are owned by Alexander Roshal.
+
+  The license for original unRAR code has the following restriction:
+
+    The unRAR sources cannot be used to re-create the RAR compression algorithm,
+    which is proprietary. Distribution of modified unRAR sources in separate form
+    or as a part of other software is permitted, provided that it is clearly
+    stated in the documentation and source comments that the code may
+    not be used to develop a RAR (WinRAR) compatible archiver.
+
+
+HandBrakeCLI (not bundled)
+--------------------------
+
+HandBrakeCLI converts videos. It is licensed under the GNU GPL version 2 and is NOT
+part of this installer. When you choose Download in Batch Mover's first-run setup, the
+app downloads the official, unmodified release from the HandBrake project
+(https://github.com/HandBrake/HandBrake/releases), checks its SHA-256 against the
+published checksum (https://handbrake.fr/checksums.php), and keeps it in
+%LOCALAPPDATA%\BatchMover\tools\HandBrakeCLI\<version>\ together with its license files
+(doc\COPYING, doc\LICENSE). Source code: https://github.com/HandBrake/HandBrake.
+You can also use a HandBrakeCLI you installed yourself.
