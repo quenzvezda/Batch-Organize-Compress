@@ -1,0 +1,149 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Batch Mover — logo preview</title>
+<style>
+  :root { --char:#2E3135; --light:#E6E8EB; --amber:#CF7016; --barL:#F3F3F3; --barD:#202020; --muted:#6a6f76; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:#FAFAF9; color:var(--char); font:14px/1.45 system-ui, sans-serif; }
+  main { max-width: 1120px; margin: 0 auto; padding: 40px 32px 56px; }
+  h1 { font-size: 20px; font-weight: 600; margin: 0 0 4px; }
+  h2 { font-size: 13px; font-weight: 600; letter-spacing: .04em; text-transform: uppercase; color: var(--muted); margin: 36px 0 12px; }
+  p.lead { margin: 0; color: var(--muted); max-width: 70ch; }
+  .row { display: flex; gap: 16px; flex-wrap: wrap; }
+  .tile { border-radius: 12px; padding: 24px; display:flex; align-items:center; justify-content:center; }
+  .light { background: #fff; border: 1px solid #e7e7e5; }
+  .barL { background: var(--barL); }
+  .dark { background: var(--barD); color: #c9ccd1; }
+  .cap { font-size: 12px; color: var(--muted); margin-top: 8px; text-align:center; }
+  .dark .cap { color: #9aa0a8; }
+  .hero .tile { width: 248px; height: 248px; flex-direction: column; }
+  .lockups .tile { flex: 1 1 480px; height: 150px; }
+  .tablewrap { border-radius: 12px; overflow: hidden; border: 1px solid #e7e7e5; }
+  table.sizes { border-collapse: collapse; width: 100%; }
+  table.sizes td, table.sizes th { padding: 14px 10px; text-align: center; vertical-align: middle; }
+  table.sizes th { font-weight: 500; font-size: 12px; color: var(--muted); background: #fff; }
+  table.sizes th.rowh { text-align: left; width: 170px; }
+  table.sizes tr.l td { background: var(--barL); }
+  table.sizes tr.d td { background: var(--barD); }
+  table.sizes tr.d th.rowh { background: var(--barD); color: #9aa0a8; }
+  img.px { image-rendering: pixelated; }
+  .taskbar { height: 48px; border-radius: 10px; display:flex; align-items:center; justify-content:center; gap: 18px; padding: 0 16px; flex: 1 1 400px; }
+  .taskbar .slot { width: 40px; height: 40px; border-radius: 6px; display:flex; align-items:center; justify-content:center; }
+  .taskbar .slot.active { background: rgba(127,127,127,.18); }
+  .taskbar .dot { width: 24px; height: 24px; border-radius: 6px; background: rgba(127,127,127,.35); }
+  .loupe { display:flex; gap: 16px; flex-wrap: wrap; }
+  .loupe .tile { padding: 16px; flex-direction: column; }
+  .grid2 { display:grid; grid-template-columns: 340px 1fr; gap: 24px; align-items: start; }
+  ul.rules { margin: 0; padding-left: 18px; }
+  ul.rules li { margin: 4px 0; }
+  .sw { display:flex; gap: 12px; flex-wrap: wrap; }
+  .sw div { width: 190px; border-radius: 10px; overflow: hidden; border: 1px solid #e7e7e5; background:#fff; }
+  .sw span { display:block; height: 56px; }
+  .sw p { margin: 8px 10px 10px; font-size: 12px; }
+  code { font: 12px ui-monospace, Consolas, monospace; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Batch Mover — logo</h1>
+  <p class="lead">Concept <b>“Align”</b>: a squared card, and the one card that is still crooked, in front of it. A batch being put in order; the amber card is the file still being sorted. Nothing overlaps; a 4-unit gap keeps every card whole.</p>
+
+  <h2>Mark</h2>
+  <div class="row hero">
+    <div class="tile light"><img src="mark/batch-mover-mark-mono.svg" width="176" height="176" alt="mono"><div class="cap">Mono</div></div>
+    <div class="tile light"><img src="mark/batch-mover-mark-colour.svg" width="176" height="176" alt="colour"><div class="cap">Colour</div></div>
+    <div class="tile dark"><img src="mark/batch-mover-mark-dark.svg" width="176" height="176" alt="dark"><div class="cap">Dark backgrounds</div></div>
+    <div class="tile dark"><img src="mark/batch-mover-mark-mono-reversed.svg" width="176" height="176" alt="mono reversed"><div class="cap">Mono, reversed</div></div>
+  </div>
+
+  <h2>Lockup</h2>
+  <div class="row lockups">
+    <div class="tile light"><img src="lockup/batch-mover-lockup.svg" height="96" alt="lockup"></div>
+    <div class="tile dark"><img src="lockup/batch-mover-lockup-dark.svg" height="96" alt="lockup dark"></div>
+  </div>
+
+  <h2>All sizes, light and dark</h2>
+  <div class="tablewrap"><table class="sizes">
+    <tr><th class="rowh"></th><th>16</th><th>24</th><th>32</th><th>48</th><th>256</th></tr>
+    <tr class="l"><th class="rowh" style="background:var(--barL)">App icon (.ico) · light</th>
+      <td><img class="px" src="icon/png/batch-mover-16.png" width="16" height="16"></td>
+      <td><img class="px" src="icon/png/batch-mover-24.png" width="24" height="24"></td>
+      <td><img class="px" src="icon/png/batch-mover-32.png" width="32" height="32"></td>
+      <td><img class="px" src="icon/png/batch-mover-48.png" width="48" height="48"></td>
+      <td><img src="icon/png/batch-mover-256.png" width="256" height="256"></td></tr>
+    <tr class="d"><th class="rowh">App icon (.ico) · dark</th>
+      <td><img class="px" src="icon/png/batch-mover-16.png" width="16" height="16"></td>
+      <td><img class="px" src="icon/png/batch-mover-24.png" width="24" height="24"></td>
+      <td><img class="px" src="icon/png/batch-mover-32.png" width="32" height="32"></td>
+      <td><img class="px" src="icon/png/batch-mover-48.png" width="48" height="48"></td>
+      <td><img src="icon/png/batch-mover-256.png" width="256" height="256"></td></tr>
+    <tr class="l"><th class="rowh" style="background:var(--barL)">Mark (SVG) · light</th>
+      <td><img src="mark/batch-mover-mark-colour.svg" width="16" height="16"></td>
+      <td><img src="mark/batch-mover-mark-colour.svg" width="24" height="24"></td>
+      <td><img src="mark/batch-mover-mark-colour.svg" width="32" height="32"></td>
+      <td><img src="mark/batch-mover-mark-colour.svg" width="48" height="48"></td>
+      <td><img src="mark/batch-mover-mark-colour.svg" width="256" height="256"></td></tr>
+    <tr class="d"><th class="rowh">Mark (SVG) · dark</th>
+      <td><img src="mark/batch-mover-mark-dark.svg" width="16" height="16"></td>
+      <td><img src="mark/batch-mover-mark-dark.svg" width="24" height="24"></td>
+      <td><img src="mark/batch-mover-mark-dark.svg" width="32" height="32"></td>
+      <td><img src="mark/batch-mover-mark-dark.svg" width="48" height="48"></td>
+      <td><img src="mark/batch-mover-mark-dark.svg" width="256" height="256"></td></tr>
+  </table></div>
+
+  <h2>Taskbar, 24 px</h2>
+  <div class="row">
+    <div class="taskbar barL" style="border:1px solid #e3e3e3"><div class="slot"><div class="dot"></div></div><div class="slot active"><img class="px" src="icon/png/batch-mover-24.png" width="24" height="24"></div><div class="slot"><div class="dot"></div></div></div>
+    <div class="taskbar" style="background:var(--barD)"><div class="slot"><div class="dot"></div></div><div class="slot active"><img class="px" src="icon/png/batch-mover-24.png" width="24" height="24"></div><div class="slot"><div class="dot"></div></div></div>
+  </div>
+
+  <h2>Pixel check (16 and 24 px frames, enlarged 8×)</h2>
+  <div class="loupe">
+    <div class="tile barL"><img class="px" src="icon/png/batch-mover-16.png" width="128" height="128"><div class="cap">16 px</div></div>
+    <div class="tile barL"><img class="px" src="icon/png/batch-mover-24.png" width="192" height="192"><div class="cap">24 px</div></div>
+    <div class="tile dark"><img class="px" src="icon/png/batch-mover-16.png" width="128" height="128"><div class="cap">16 px</div></div>
+    <div class="tile dark"><img class="px" src="icon/png/batch-mover-24.png" width="192" height="192"><div class="cap">24 px</div></div>
+  </div>
+
+  <h2>Construction</h2>
+  <div class="grid2">
+    <div class="tile light" style="padding:12px">
+      <svg viewBox="0 0 48 48" width="312" height="312" xmlns="http://www.w3.org/2000/svg">
+        <g stroke="#dde3ea" stroke-width=".08">
+          <path d="M0 0H48M0 2H48M0 4H48M0 6H48M0 8H48M0 10H48M0 12H48M0 14H48M0 16H48M0 18H48M0 20H48M0 22H48M0 24H48M0 26H48M0 28H48M0 30H48M0 32H48M0 34H48M0 36H48M0 38H48M0 40H48M0 42H48M0 44H48M0 46H48M0 48H48"/>
+          <path d="M0 0V48M2 0V48M4 0V48M6 0V48M8 0V48M10 0V48M12 0V48M14 0V48M16 0V48M18 0V48M20 0V48M22 0V48M24 0V48M26 0V48M28 0V48M30 0V48M32 0V48M34 0V48M36 0V48M38 0V48M40 0V48M42 0V48M44 0V48M46 0V48M48 0V48"/>
+        </g>
+        <rect x="4" y="4" width="40" height="40" fill="none" stroke="#9fb6cf" stroke-width=".15" stroke-dasharray=".6 .4"/>
+        <rect x="22" y="4" width="20" height="26" rx="4" fill="#2E3135" fill-opacity=".12" stroke="#2E3135" stroke-width=".25"/>
+        <rect x="4" y="12.5" width="28" height="34" rx="8" transform="rotate(-14.0362 18 29.5)" fill="none" stroke="#CF7016" stroke-width=".15" stroke-dasharray=".5 .4"/>
+        <rect x="8" y="16.5" width="20" height="26" rx="4" transform="rotate(-14.0362 18 29.5)" fill="#CF7016" fill-opacity=".2" stroke="#CF7016" stroke-width=".25"/>
+        <path d="M18 29.5 L18 17.5 M18 29.5 L15 17.5" stroke="#CF7016" stroke-width=".12"/>
+        <text x="18.5" y="19.4" font-size="1.6" fill="#CF7016" font-family="system-ui">1:4</text>
+        <circle cx="18" cy="29.5" r=".35" fill="#CF7016"/>
+      </svg>
+    </div>
+    <div>
+      <ul class="rules">
+        <li><b>Grid:</b> 48 × 48 units, 4-unit padding (live area 4–44).</li>
+        <li><b>One module, 4 units:</b> corner radius, gap and minimum thickness are all 4.</li>
+        <li><b>Cards:</b> two identical cards, 20 × 26 units (about 3 : 4), radius 4.</li>
+        <li><b>Squared card:</b> x 22–42, y 4–30, on even grid lines (crisp at 24 and 48 px).</li>
+        <li><b>Crooked card:</b> centred at (18, 29.5), tilted by a 1 : 4 grid slope (−14.04°).</li>
+        <li><b>Gap:</b> the crooked card cuts a 4-unit gap out of the squared card (dashed outline: the card grown by 4, radius 8). Cut edges stay sharp; outer corners are always radius 4.</li>
+        <li><b>App icon:</b> the mark at 85% on a charcoal tile (inset 2, radius 10), so one .ico reads on light and dark taskbars. The 16, 24, 32 and 48 px frames are pixel-fitted: the squared card snaps to whole pixels, and at 16 px the mark is 90% so the gap stays open.</li>
+        <li><b>Wordmark:</b> constructed from stems, rings and arcs (no font), medium weight: stem 13% of cap height, x-height 72%. Cap height is 18 units against the 40-unit mark, and the gap from the mark is 10 units.</li>
+      </ul>
+    </div>
+  </div>
+
+  <h2>Colour</h2>
+  <div class="sw">
+    <div><span style="background:#2E3135"></span><p><b>Charcoal</b> <code>#2E3135</code><br>Neutral on light. 11.8 : 1 on #F3F3F3.</p></div>
+    <div><span style="background:#E6E8EB"></span><p><b>Mist</b> <code>#E6E8EB</code><br>Neutral on dark. 13.3 : 1 on #202020.</p></div>
+    <div><span style="background:#CF7016"></span><p><b>Amber</b> <code>#CF7016</code><br>The one accent: the card still being sorted. 3.2 : 1 on #F3F3F3, 4.6 : 1 on #202020.</p></div>
+  </div>
+</main>
+</body>
+</html>

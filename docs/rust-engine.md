@@ -25,6 +25,16 @@ To rebuild the executable after source changes, use `start-rust.bat --build`
 cargo run --bin batch-mover
 ```
 
+**App icon.** `build.rs` embeds `assets/logo/icon/batch-mover.ico` (16–48 px pixel-fitted
+frames plus 256 px) and the product name in the executable, through the `winresource` build
+dependency; resource compilation uses the Windows SDK's `rc.exe` that the MSVC toolchain
+installs. Explorer, shortcuts and pinned taskbar entries read this resource. The running window
+sets its title-bar and taskbar icon from the 256 px frame (`ui::icon`), which eframe scales to
+the system icon sizes. The header shows the mark for dark backgrounds from
+`assets/logo/mark/png/batch-mover-mark-dark-96.png` (`ui::header_mark`). The logo's construction, colours and sources are in
+[assets/logo/design-note.md](../assets/logo/design-note.md); `assets/logo/src/build.py`
+regenerates every asset.
+
 The batch launcher refreshes PATH for its child process and resolves Cargo from
 `CARGO_HOME`, PATH, or the standard user `.cargo/bin` installation. This handles
 Explorer inheriting an older PATH than a newly opened PowerShell. Run

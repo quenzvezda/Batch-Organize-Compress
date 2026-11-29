@@ -66,25 +66,44 @@ pub fn configure(ctx: &egui::Context) -> crate::fonts::Report {
     crate::fonts::install(ctx)
 }
 
+/// The window and taskbar icon: the 256 px app icon frame (assets/logo/design-note.md).
+/// eframe scales it to the system's big and small icon sizes itself; the executable's own
+/// icon resource (build.rs) carries the pixel-fitted small frames for Explorer.
 pub fn icon() -> egui::IconData {
-    let mut rgba = Vec::with_capacity(64 * 64 * 4);
-    for y in 0..64 {
-        for x in 0..64 {
-            let tile = (12..30).contains(&x) || (34..52).contains(&x);
-            let row = (12..30).contains(&y) || (34..52).contains(&y);
-            let color = if tile && row {
-                if x > 32 && y > 32 { GREEN } else { BLUE }
-            } else {
-                BG
-            };
-            rgba.extend_from_slice(&color.to_array());
-        }
+    const PNG: &[u8] = include_bytes!("../assets/logo/icon/png/batch-mover-256.png");
+    match decode_png(PNG) {
+        Some(image) => egui::IconData {
+            width: image.width(),
+            height: image.height(),
+            rgba: image.into_raw(),
+        },
+        // Unreachable with the bundled file (see the test); an empty icon means the OS default.
+        None => egui::IconData::default(),
     }
-    egui::IconData {
-        rgba,
-        width: 64,
-        height: 64,
-    }
+}
+
+/// Displayed size of the header mark in points; the 96 px texture stays sharp up to 3x scaling.
+const HEADER_MARK_SIZE: f32 = 30.0;
+const HEADER_MARK_PNG: &[u8] =
+    include_bytes!("../assets/logo/mark/png/batch-mover-mark-dark-96.png");
+
+/// The logo mark for the dark header panel (mist and amber cards, transparent gap).
+fn header_mark(ctx: &egui::Context) -> Option<egui::TextureHandle> {
+    let image = decode_png(HEADER_MARK_PNG)?;
+    let size = [image.width() as usize, image.height() as usize];
+    let image = egui::ColorImage::from_rgba_unmultiplied(size, image.as_raw());
+    // Mipmaps: the texture is drawn at about a third of its size on 100% displays.
+    let options = egui::TextureOptions {
+        mipmap_mode: Some(egui::TextureFilter::Linear),
+        ..egui::TextureOptions::LINEAR
+    };
+    Some(ctx.load_texture("header_mark", image, options))
+}
+
+fn decode_png(bytes: &[u8]) -> Option<image::RgbaImage> {
+    image::load_from_memory_with_format(bytes, image::ImageFormat::Png)
+        .ok()
+        .map(|image| image.into_rgba8())
 }
 
 /// Windows `/t` above 0 implies `/f`, so this warning is shown wherever shutdown is offered.
@@ -178,6 +197,9 @@ fn passwords(count: usize) -> String {
 
 pub struct App {
     engine: Engine,
+    /// The logo mark in the header, uploaded on the first frame. `Some(None)`: it could not
+    /// be decoded, so the header shows the name alone (not retried every frame).
+    header_mark: Option<Option<egui::TextureHandle>>,
     checkpoint: PathBuf,
     /// The bundled presets folder beside the app, where Preset Browse starts.
     presets: PathBuf,
@@ -301,6 +323,7 @@ impl App {
         log_settings_loaded(&engine, &loaded, &paths);
         let mut app = Self {
             engine,
+            header_mark: None,
             presets: locations.presets.clone(),
             legacy_vault: vault::legacy_path(&locations.root),
             checkpoint: locations.checkpoint,
@@ -750,6 +773,10 @@ impl App {
         }
     }
     fn header(&mut self, ctx: &egui::Context) {
+        if self.header_mark.is_none() {
+            self.header_mark = Some(header_mark(ctx));
+        }
+        let mark = self.header_mark.clone().flatten();
         egui::TopBottomPanel::top("header")
             .frame(
                 egui::Frame::new()
@@ -760,13 +787,12 @@ impl App {
                 // The window title already names the app, so the header stays one slim row.
                 // Batch status lives in the action bar only.
                 ui.horizontal(|ui| {
-                    egui::Frame::new()
-                        .fill(Color32::from_rgb(34, 58, 91))
-                        .corner_radius(7)
-                        .inner_margin(egui::Margin::symmetric(8, 5))
-                        .show(ui, |ui| {
-                            ui.label(RichText::new("BM").size(15.0).strong().color(BLUE));
-                        });
+                    if let Some(mark) = &mark {
+                        ui.add(egui::Image::from_texture(egui::load::SizedTexture::new(
+                            mark.id(),
+                            Vec2::splat(HEADER_MARK_SIZE),
+                        )));
+                    }
                     ui.label(RichText::new("Batch Mover").size(20.0).strong());
                     ui.label(
                         RichText::new("A clearer path from source to finished media.")
@@ -3432,6 +3458,15 @@ fn job_label(job: &Job) -> (&'static str, Color32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn the_bundled_logo_images_decode() {
+        let icon = icon();
+        assert_eq!((icon.width, icon.height), (256, 256));
+        assert_eq!(icon.rgba.len(), 256 * 256 * 4);
+        let mark = decode_png(HEADER_MARK_PNG).expect("header mark decodes");
+        assert_eq!(mark.dimensions(), (96, 96));
+    }
+
     #[test]
     fn a_restored_queue_with_the_former_default_vault_uses_its_copy() {
         let temp = tempfile::tempdir().unwrap();
