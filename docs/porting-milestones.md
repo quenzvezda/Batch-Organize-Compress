@@ -154,7 +154,7 @@ Next: toward an installable app (agreed order):
    runs. See [rust-engine.md](rust-engine.md#engine-loop-and-command-latency).
    Follow-up — done: JPEGs that zune-jpeg mis-decodes or refuses (e.g. separate scans) convert
    through jpeg-decoder; see [image-conversion.md](image-conversion.md#jpeg-decoders-and-layouts).
-4. **First-run setup** — done. Only HandBrakeCLI is still needed from outside
+4. **First-run setup** — done (`e49c3ca`). Only HandBrakeCLI is still needed from outside
    the app: Python is gone since item 3, and ffmpeg/ffprobe since the recording date is
    restored in the app (milestone 3 follow-up, [video-metadata.md](video-metadata.md)).
    *(decision)* 7-Zip (`bin\7z.exe`, `bin\7z.dll`) is bundled in the installer. HandBrakeCLI
