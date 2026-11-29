@@ -5,7 +5,9 @@ use crate::{
     model::*,
     parallel, paths, planner,
     power::{self, Abort, PendingShutdown, Power},
-    session, sound, vault,
+    session, sound,
+    tools::{self, Tool},
+    vault,
     worker::{Conversion, Wake},
     workspace,
 };
@@ -15,7 +17,7 @@ use std::{
     cell::RefCell,
     collections::{HashMap, HashSet, VecDeque},
     fs,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -30,6 +32,18 @@ pub enum Command {
     ConfirmPlan {
         request_id: uuid::Uuid,
         accepted: bool,
+    },
+    /// The answer to `Event::ToolsRequired`.
+    AnswerTools {
+        request_id: uuid::Uuid,
+        answer: ToolAnswer,
+    },
+    /// Use these tools for the loaded batch from now on (setup installed or located one).
+    /// Allowed in every state: a running job keeps its process, the next one uses the new
+    /// path, so Retry failed runs with it. Without a batch it changes nothing.
+    SetTools {
+        handbrake: PathBuf,
+        sevenzip: PathBuf,
     },
     Start(Session),
     TestSound(SoundSettings),
@@ -66,6 +80,8 @@ impl Command {
         match self {
             Self::Plan(_) => "plan",
             Self::ConfirmPlan { .. } => "confirm_plan",
+            Self::AnswerTools { .. } => "answer_tools",
+            Self::SetTools { .. } => "set_tools",
             Self::Start(_) => "restore",
             Self::TestSound(_) => "test_sound",
             Self::Pause => "pause",
@@ -87,6 +103,12 @@ pub enum Event {
         request_id: uuid::Uuid,
         title: String,
         message: String,
+    },
+    /// The scan needs a tool that does not work (`needs`). Nothing is created until the GUI
+    /// answers with `Command::AnswerTools`.
+    ToolsRequired {
+        request_id: uuid::Uuid,
+        needs: Vec<ToolNeed>,
     },
     PlanCancelled,
     Notice(String),
@@ -122,6 +144,40 @@ pub enum Event {
     Error(String),
     Closed,
 }
+
+/// A tool the scan needs that did not pass its check.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct ToolNeed {
+    pub tool: Tool,
+    /// The videos or root archives that need it.
+    pub files: usize,
+    /// The path that was checked.
+    pub path: PathBuf,
+    pub error: String,
+}
+
+/// How the user answered `Event::ToolsRequired`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ToolAnswer {
+    /// Scan again with these tool paths (after Download or Locate…). Asks again when one
+    /// still fails.
+    Retry {
+        handbrake: PathBuf,
+        sevenzip: PathBuf,
+    },
+    /// Plan the batch; the files that need a missing tool are planned as Failed
+    /// (`HANDBRAKE_NOT_SET_UP`, `SEVENZIP_NOT_SET_UP`), so Retry failed takes them once the
+    /// tool is set up.
+    Continue,
+    Cancel,
+}
+
+/// The failure of a video planned or started without a working HandBrakeCLI.
+pub const HANDBRAKE_NOT_SET_UP: &str =
+    "HandBrakeCLI is not set up. Set it up with Set up tools under Advanced, then Retry failed.";
+/// The failure of a root archive planned without a working 7-Zip (`ArchiveFailure::ToolMissing`).
+pub const SEVENZIP_NOT_SET_UP: &str =
+    "7-Zip is not set up. Set it up with Set up tools under Advanced, then Retry failed.";
 
 /// A command and when it was sent, so the engine logs how long it waited in the queue.
 pub struct Envelope {
@@ -182,6 +238,17 @@ impl Engine {
         media: Box<dyn Media>,
         archiver: Box<dyn Archiver>,
     ) -> Self {
+        Self::with_tools(checkpoint, power, media, archiver, check_handbrake)
+    }
+    /// Spawn with every backend injected, including the scan-time HandBrakeCLI check (it
+    /// returns the version the tool reports).
+    pub fn with_tools(
+        checkpoint: PathBuf,
+        power: Box<dyn Power>,
+        media: Box<dyn Media>,
+        archiver: Box<dyn Archiver>,
+        handbrake: fn(&Path) -> Result<String>,
+    ) -> Self {
         let (commands, receive) = mpsc::channel();
         let commands = Commands(commands);
         let (send, events) = mpsc::channel();
@@ -223,6 +290,9 @@ impl Engine {
                 again: false,
                 log: None,
                 pending_plan: None,
+                pending_tools: None,
+                handbrake_check: handbrake,
+                handbrake_checked: HashMap::new(),
                 audio: None,
                 audio_reports: None,
                 power,
@@ -397,6 +467,13 @@ struct Actor {
     again: bool,
     log: Option<Log>,
     pending_plan: Option<(uuid::Uuid, Config, paths::Review)>,
+    /// A scan waiting for the answer to `Event::ToolsRequired`, with its approved paths.
+    pending_tools: Option<(uuid::Uuid, Config, paths::Review)>,
+    /// Runs HandBrakeCLI `--version` at scan time (`tools::check`; tests pass a fake).
+    handbrake_check: fn(&Path) -> Result<String>,
+    /// HandBrakeCLI paths that passed, with the size and modified time they had, so a scan
+    /// does not run the tool again for the same file.
+    handbrake_checked: HashMap<PathBuf, (u64, Option<SystemTime>)>,
     audio: Option<sound::Player>,
     audio_reports: Option<Receiver<sound::Report>>,
     power: Box<dyn Power>,
@@ -858,7 +935,15 @@ impl Actor {
         }
         Ok(())
     }
-    fn request_plan(&mut self, config: Config, approved: Option<paths::Review>) -> Result<()> {
+    /// Inspect the paths (asking to confirm a missing or non-empty output), plan, and check
+    /// the tools the plan needs (asking what to do when one fails). `without` plans the files
+    /// that need a failing tool as Failed instead of asking.
+    fn request_plan(
+        &mut self,
+        config: Config,
+        approved: Option<paths::Review>,
+        without: bool,
+    ) -> Result<()> {
         ensure!(
             self.active.is_empty()
                 && self
@@ -870,6 +955,10 @@ impl Actor {
         ensure!(
             self.pending_plan.is_none(),
             "A path confirmation is already pending"
+        );
+        ensure!(
+            self.pending_tools.is_none(),
+            "A question about the conversion tools is already open"
         );
         let review = paths::inspect(&config)?;
         if let Some((title, message)) = review.warning()
@@ -886,7 +975,7 @@ impl Actor {
             return Ok(());
         }
         // Validate all destinations, or the archive folder names, before creation.
-        let mut planned = match planner::plan(config) {
+        let mut planned = match planner::plan(config.clone()) {
             Ok(planned) => planned,
             Err(error) => {
                 if let Some(collision) = error.downcast_ref::<archive::Collision>() {
@@ -901,8 +990,30 @@ impl Actor {
                 return Err(error);
             }
         };
+        // HandBrakeCLI and 7-Zip run before any folder is created, only when needed.
+        let needs = self.tool_needs(&planned)?;
+        if !needs.is_empty() && !without {
+            let request_id = uuid::Uuid::new_v4();
+            self.record(
+                "WARN",
+                "tools_required",
+                None,
+                json!({"request_id":request_id,"needs":needs}),
+            )?;
+            self.pending_tools = Some((request_id, config, review));
+            let _ = self.send.send(Event::ToolsRequired { request_id, needs });
+            return Ok(());
+        }
+        for need in &needs {
+            let failed = plan_without(&mut planned, need.tool);
+            self.record(
+                "WARN",
+                "tool_skipped_at_scan",
+                None,
+                json!({"tool":need.tool,"path":need.path,"error":need.error,"failed":failed}),
+            )?;
+        }
         if planned.extracting {
-            self.check_archiver(&planned)?;
             // Extraction starts at once; the queue is Ready once the files are planned.
             planned.state = BatchState::Running;
         }
@@ -982,9 +1093,40 @@ impl Actor {
         }
         Ok(())
     }
-    /// 7-Zip is checked only when the scan found archives to extract: it must run, list the
-    /// needed formats and extract a tiny test archive, before any folder is created.
-    fn check_archiver(&mut self, s: &Session) -> Result<()> {
+    /// The tools the plan needs that fail their check. HandBrakeCLI is checked when the scan
+    /// found videos to convert (with Auto-extract, the videos in the source; those inside
+    /// archives are checked once they are extracted, `fail_videos_without_handbrake`). 7-Zip is
+    /// checked when it found root archives to extract: it must run, list the needed formats and
+    /// extract a tiny test archive.
+    fn tool_needs(&mut self, s: &Session) -> Result<Vec<ToolNeed>> {
+        let mut needs = Vec::new();
+        let videos = if s.extracting {
+            source_videos(&s.config)
+        } else {
+            s.jobs
+                .iter()
+                .filter(|j| j.kind == Kind::Video && j.state == JobState::Pending)
+                .count()
+        };
+        if videos > 0 {
+            let tool = s.config.handbrake.clone();
+            let result = self.check_handbrake(&tool);
+            self.record(
+                if result.is_ok() { "INFO" } else { "ERROR" },
+                "handbrake_tool_checked",
+                None,
+                json!({"path":tool,"videos":videos,"version":result.as_ref().ok(),
+                    "error":result.as_ref().err().map(|e|format!("{e:#}"))}),
+            )?;
+            if let Err(error) = result {
+                needs.push(ToolNeed {
+                    tool: Tool::HandBrake,
+                    files: videos,
+                    path: tool,
+                    error: format!("{error:#}"),
+                });
+            }
+        }
         let mut formats: Vec<archive::Format> = Vec::new();
         for job in s.archives().filter(|j| j.state == JobState::Pending) {
             if let Some(format) = archive::format_of(&job.input)
@@ -993,25 +1135,78 @@ impl Actor {
                 formats.push(format);
             }
         }
-        if formats.is_empty() {
+        if !formats.is_empty() {
+            let tool = &s.config.sevenzip;
+            let result = self.archiver.check(tool, &formats);
+            self.record(
+                if result.is_ok() { "INFO" } else { "ERROR" },
+                "archive_tool_checked",
+                None,
+                json!({"path":tool,"formats":formats.iter().map(|f|f.name()).collect::<Vec<_>>(),
+                    "error":result.as_ref().err().map(|e|format!("{e:#}"))}),
+            )?;
+            if let Err(error) = result {
+                needs.push(ToolNeed {
+                    tool: Tool::SevenZip,
+                    files: s
+                        .archives()
+                        .filter(|j| j.state == JobState::Pending)
+                        .count(),
+                    path: tool.clone(),
+                    error: format!("{error:#}"),
+                });
+            }
+        }
+        Ok(needs)
+    }
+    /// HandBrakeCLI `--version`, once per file (a changed file is checked again). Returns
+    /// the version, or "checked" for a file that passed before.
+    fn check_handbrake(&mut self, path: &Path) -> Result<String> {
+        let stamp = fs::metadata(path)
+            .ok()
+            .filter(|m| m.is_file())
+            .map(|m| (m.len(), m.modified().ok()));
+        if let Some(stamp) = stamp
+            && self.handbrake_checked.get(path) == Some(&stamp)
+        {
+            return Ok("checked".into());
+        }
+        let version = (self.handbrake_check)(path)?;
+        if let Some(stamp) = stamp {
+            self.handbrake_checked.insert(path.to_path_buf(), stamp);
+        }
+        Ok(version)
+    }
+    /// Videos that were just planned (from extracted archives) while HandBrakeCLI does not
+    /// work are failed with `HANDBRAKE_NOT_SET_UP` and a notice, as after "Continue without
+    /// videos": Retry failed takes them once it is set up.
+    fn fail_videos_without_handbrake(&mut self) -> Result<()> {
+        let s = self.session.as_ref().context("Missing session")?;
+        let videos = s
+            .jobs
+            .iter()
+            .filter(|j| j.kind == Kind::Video && j.state == JobState::Pending)
+            .count();
+        if videos == 0 {
             return Ok(());
         }
-        let tool = &s.config.sevenzip;
-        let result = self.archiver.check(tool, &formats);
+        let tool = s.config.handbrake.clone();
+        let Err(error) = self.check_handbrake(&tool) else {
+            return Ok(());
+        };
+        let s = self.session.as_mut().context("Missing session")?;
+        let failed = plan_without(s, Tool::HandBrake);
         self.record(
-            if result.is_ok() { "INFO" } else { "ERROR" },
-            "archive_tool_checked",
+            "WARN",
+            "handbrake_missing_videos_failed",
             None,
-            json!({"path":tool,"formats":formats.iter().map(|f|f.name()).collect::<Vec<_>>(),
-                "error":result.as_ref().err().map(|e|format!("{e:#}"))}),
+            json!({"path":tool,"failed":failed,"error":format!("{error:#}")}),
         )?;
-        let count = s.archives().count();
-        result.with_context(|| {
-            format!(
-                "7-Zip is needed to extract the {count} archive(s) in the source folder. Install 7-Zip or set its path under Advanced · conversion tools ({}), or turn off Auto-extract",
-                tool.display()
-            )
-        })
+        let _ = self.send.send(Event::Notice(format!(
+            "{} need HandBrakeCLI, which is not set up, so they are marked failed. Set it up with Set up tools under Advanced, then Retry failed.",
+            Tool::HandBrake.files(failed)
+        )));
+        Ok(())
     }
     /// Prepare the extraction of a pending archive and launch its first attempt. `Ok(Err(_))`
     /// means the archive failed (it changed, is damaged, no password opens it, it holds links,
@@ -1329,7 +1524,8 @@ impl Actor {
                 planned.append(s);
                 let data = json!({"archive":s.jobs[index].input,"files":files,"folders":folders,
                     "jobs":s.jobs.len(),"state":s.state});
-                self.record("INFO", "archive_files_appended", Some(id), data)
+                self.record("INFO", "archive_files_appended", Some(id), data)?;
+                self.fail_videos_without_handbrake()
             }
             Err(error) => self.fail_archive(
                 index,
@@ -1355,6 +1551,8 @@ impl Actor {
             Ok(planned) => {
                 planned.apply(s);
                 s.state = BatchState::Ready;
+                self.fail_videos_without_handbrake()?;
+                let s = self.session.as_mut().context("Missing session")?;
                 let files = s.jobs.iter().filter(|j| j.kind != Kind::Archive).count();
                 let extracted = s
                     .archives()
@@ -1914,7 +2112,55 @@ impl Actor {
                 ));
             }
             Command::Plan(config) => {
-                self.request_plan(config, None)?;
+                self.request_plan(config, None, false)?;
+            }
+            Command::AnswerTools { request_id, answer } => {
+                ensure!(
+                    self.pending_tools
+                        .as_ref()
+                        .is_some_and(|p| p.0 == request_id),
+                    "This question about the conversion tools is no longer current. Scan again."
+                );
+                let (_, mut config, review) =
+                    self.pending_tools.take().context("Missing pending plan")?;
+                let name = match &answer {
+                    ToolAnswer::Retry { .. } => "retry",
+                    ToolAnswer::Continue => "continue",
+                    ToolAnswer::Cancel => "cancel",
+                };
+                self.record(
+                    "INFO",
+                    "tools_answered",
+                    None,
+                    json!({"request_id":request_id,"answer":name}),
+                )?;
+                match answer {
+                    ToolAnswer::Retry {
+                        handbrake,
+                        sevenzip,
+                    } => {
+                        config.handbrake = handbrake;
+                        config.sevenzip = sevenzip;
+                        self.request_plan(config, Some(review), false)?;
+                    }
+                    ToolAnswer::Continue => self.request_plan(config, Some(review), true)?,
+                    ToolAnswer::Cancel => {
+                        let _ = self.send.send(Event::PlanCancelled);
+                    }
+                }
+            }
+            Command::SetTools {
+                handbrake,
+                sevenzip,
+            } => {
+                if let Some(s) = &mut self.session {
+                    let data = json!({"from":{"handbrake":s.config.handbrake,"sevenzip":s.config.sevenzip},
+                        "to":{"handbrake":handbrake,"sevenzip":sevenzip},"state":s.state});
+                    s.config.handbrake = handbrake;
+                    s.config.sevenzip = sevenzip;
+                    self.save()?;
+                    self.record("INFO", "tools_changed", None, data)?;
+                }
             }
             Command::ConfirmPlan {
                 request_id,
@@ -1935,7 +2181,7 @@ impl Actor {
                     json!({"request_id":request_id,"accepted":accepted,"output":review.output}),
                 )?;
                 if accepted {
-                    self.request_plan(config, Some(review))?;
+                    self.request_plan(config, Some(review), false)?;
                 } else {
                     let _ = self.send.send(Event::PlanCancelled);
                 }
@@ -2018,10 +2264,14 @@ impl Actor {
                     // the files planned anew. After that, a failed archive is extracted again
                     // and appends only its own files (`append_archive`); failed files rerun.
                     let replan = failed_archives > 0 && s.replannable();
+                    // Ready: archives that failed at the scan, or files planned as Failed
+                    // because their tool was not set up.
                     ensure!(
                         self.active.is_empty()
-                            && (matches!(s.state, BatchState::Finished | BatchState::Paused)
-                                || (replan && s.state == BatchState::Ready)),
+                            && matches!(
+                                s.state,
+                                BatchState::Finished | BatchState::Paused | BatchState::Ready
+                            ),
                         "Pause before retrying"
                     );
                     if replan {
@@ -2055,7 +2305,10 @@ impl Actor {
                         if failed_archives > 0 {
                             appended = Some(failed_archives);
                         }
-                        s.state = BatchState::Paused;
+                        // A queue that never started keeps waiting for Start.
+                        if s.state != BatchState::Ready {
+                            s.state = BatchState::Paused;
+                        }
                     }
                 }
                 self.save()?;
@@ -2100,7 +2353,7 @@ impl Actor {
         self.record("INFO","command_applied",None,json!({"command":command_name,"state":self.session.as_ref().map(|s|s.state),
             "session_schema":self.session.as_ref().map(|s|s.version),
             "workspace":self.session.as_ref().map(|s|workspace::root(&s.config.output,s.id,s.version))}))?;
-        if self.pending_plan.is_none() {
+        if self.pending_plan.is_none() && self.pending_tools.is_none() {
             self.publish();
         }
         Ok(false)
@@ -2542,7 +2795,13 @@ impl Actor {
                         json!({"input":job.input,"error":format!("{error:#}")}),
                     )?;
                 }
-                job.state = JobState::Failed(format!("{error:#}"));
+                job.state = JobState::Failed(
+                    if job.kind == Kind::Video && archive::tool_missing(&error) {
+                        HANDBRAKE_NOT_SET_UP.to_owned()
+                    } else {
+                        format!("{error:#}")
+                    },
+                );
             }
         }
         Ok(())
@@ -2788,6 +3047,45 @@ impl Actor {
 /// Back to the state right after the scan, once the extracted files are gone: every archive
 /// is pending again (a set without its first volume fails again when dispatched) and the
 /// planned files are dropped. Without archives this changes nothing.
+/// The real scan-time HandBrakeCLI check.
+fn check_handbrake(path: &Path) -> Result<String> {
+    tools::check(Tool::HandBrake, path)
+}
+
+/// The videos in the source of an Auto-extract scan, which plans its files only after the
+/// extraction: the ones HandBrakeCLI will convert, counted for the scan-time check.
+fn source_videos(config: &Config) -> usize {
+    if !config.convert {
+        return 0;
+    }
+    walkdir::WalkDir::new(&config.input)
+        .follow_links(false)
+        .into_iter()
+        .filter_map(Result::ok)
+        .filter(|e| e.file_type().is_file() && media_kind(e.path()) == Some(Kind::Video))
+        .count()
+}
+
+/// Plan the pending jobs that need `tool` as Failed, for a batch that goes on without it.
+/// Returns how many.
+fn plan_without(s: &mut Session, tool: Tool) -> usize {
+    let mut count = 0;
+    for job in s.jobs.iter_mut().filter(|j| j.state == JobState::Pending) {
+        match (tool, job.kind) {
+            (Tool::HandBrake, Kind::Video) => {
+                job.state = JobState::Failed(HANDBRAKE_NOT_SET_UP.into());
+            }
+            (Tool::SevenZip, Kind::Archive) => {
+                job.state = JobState::Failed(SEVENZIP_NOT_SET_UP.into());
+                job.failure = Some(crate::model::ArchiveFailure::ToolMissing);
+            }
+            _ => continue,
+        }
+        count += 1;
+    }
+    count
+}
+
 fn reset_extraction(s: &mut Session) {
     if s.archives().next().is_none() {
         return;
@@ -3065,6 +3363,10 @@ mod tests {
             again: false,
             log: None,
             pending_plan: None,
+            pending_tools: None,
+            // Every HandBrakeCLI passes unless a test says otherwise.
+            handbrake_check: |_| Ok("1.11.2".into()),
+            handbrake_checked: HashMap::new(),
             audio: None,
             audio_reports: None,
             power: Box::new(power),
@@ -5199,19 +5501,35 @@ mod tests {
         assert!(!staging.join("partial.bin").exists()); // Removed before extracting again.
         assert!(staging.join("photo.png").is_file());
     }
+    /// The question the engine asked about the tools, from the events so far.
+    fn tools_required(events: &Receiver<Event>) -> (uuid::Uuid, Vec<ToolNeed>) {
+        events
+            .try_iter()
+            .find_map(|e| match e {
+                Event::ToolsRequired { request_id, needs } => Some((request_id, needs)),
+                _ => None,
+            })
+            .expect("no ToolsRequired event")
+    }
     #[test]
-    fn the_scan_checks_7zip_only_for_archives_and_refuses_when_it_fails() {
+    fn the_scan_checks_7zip_only_for_archives_and_asks_when_it_fails() {
         let root = tempfile::tempdir().unwrap();
         let fake = FakeArchiver {
             fail_check: true,
             ..FakeArchiver::default()
         };
-        let (mut a, _events) = archive_actor(root.path(), &fake);
+        let (mut a, events) = archive_actor(root.path(), &fake);
         let config = archive_config(root.path(), &["a.zip", "b.txt"]);
-        let error = a.command(Command::Plan(config.clone())).unwrap_err();
-        assert!(
-            format!("{error:#}").contains("7-Zip is needed"),
-            "{error:#}"
+        a.command(Command::Plan(config.clone())).unwrap();
+        let (request_id, needs) = tools_required(&events);
+        assert_eq!(
+            needs,
+            [ToolNeed {
+                tool: Tool::SevenZip,
+                files: 1,
+                path: "7z".into(),
+                error: "fixture: 7-Zip does not run".into()
+            }]
         );
         assert!(a.session.is_none());
         assert!(!root.path().join(".batch-mover-temp").exists());
@@ -5219,6 +5537,16 @@ mod tests {
             records(root.path(), "archive_tool_checked")[0]["level"],
             "ERROR"
         );
+        assert_eq!(records(root.path(), "tools_required").len(), 1);
+        // Cancel: nothing is planned or created.
+        a.command(Command::AnswerTools {
+            request_id,
+            answer: ToolAnswer::Cancel,
+        })
+        .unwrap();
+        assert!(events.try_iter().any(|e| matches!(e, Event::PlanCancelled)));
+        assert!(a.session.is_none() && a.pending_tools.is_none());
+        assert!(!root.path().join(".batch-mover-temp").exists());
         // Off, or on without archives in the root: no check at all.
         a.command(Command::Plan(Config {
             auto_extract: false,
@@ -5232,6 +5560,289 @@ mod tests {
             .unwrap();
         assert!(!session(&b).extracting);
         assert_eq!(fake.calls(), ["check zip"]);
+    }
+    /// A source with a video and an image, a preset, and an existing output, with
+    /// HandBrakeCLI at `handbrake`.
+    fn video_config(root: &std::path::Path, handbrake: &std::path::Path) -> Config {
+        let input = root.join("in");
+        fs::create_dir_all(&input).unwrap();
+        fs::write(input.join("clip.mp4"), b"source video").unwrap();
+        image::RgbImage::from_fn(30, 20, |x, y| image::Rgb([x as u8, y as u8, 80]))
+            .save(input.join("photo.png"))
+            .unwrap();
+        fs::create_dir_all(root.join("out")).unwrap();
+        let preset = root.join("preset.json");
+        fs::write(&preset, br#"{"PresetList":[{"PresetName":"Fixture"}]}"#).unwrap();
+        Config {
+            preset,
+            handbrake: handbrake.into(),
+            ..config(root)
+        }
+    }
+    /// HandBrakeCLI "works" when the file exists; counts the runs.
+    static HANDBRAKE_RUNS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    fn existing_handbrake(path: &std::path::Path) -> Result<String> {
+        HANDBRAKE_RUNS.fetch_add(1, Ordering::Relaxed);
+        ensure!(path.is_file(), "fixture: {} cannot be run", path.display());
+        Ok("1.11.2".into())
+    }
+    /// A batch file standing in for HandBrakeCLI: `-i <input> -o <staging> …` copies the
+    /// source to the staging file, as an encode that keeps no date.
+    #[cfg(windows)]
+    fn handbrake_stand_in(folder: &std::path::Path) -> PathBuf {
+        let path = folder.join("HandBrakeCLI.bat");
+        fs::write(
+            &path,
+            "@echo off\r\ncopy /b %2 %4 >nul\r\nexit /b %errorlevel%\r\n",
+        )
+        .unwrap();
+        path
+    }
+    #[test]
+    fn a_scan_with_videos_asks_for_handbrake_and_creates_nothing_until_answered() {
+        let root = tempfile::tempdir().unwrap();
+        let (mut a, events) = media_actor(root.path(), &FakeMedia::default());
+        a.handbrake_check = existing_handbrake;
+        let missing = root.path().join("nowhere").join("HandBrakeCLI.exe");
+        let config = video_config(root.path(), &missing);
+        a.command(Command::Plan(config.clone())).unwrap();
+        let (request_id, needs) = tools_required(&events);
+        assert_eq!(needs.len(), 1);
+        assert_eq!((needs[0].tool, needs[0].files), (Tool::HandBrake, 1));
+        assert_eq!(needs[0].path, missing);
+        assert!(needs[0].error.contains("cannot be run"), "{:?}", needs[0]);
+        assert!(a.session.is_none());
+        assert!(!root.path().join("out").join(".batch-mover-temp").exists());
+        assert!(!root.path().join(".batch-mover-temp").exists());
+        assert_eq!(
+            records(root.path(), "handbrake_tool_checked")[0]["level"],
+            "ERROR"
+        );
+        // While the question is open no other scan starts, and a stale answer is refused.
+        assert!(a.command(Command::Plan(config.clone())).is_err());
+        assert!(
+            a.command(Command::AnswerTools {
+                request_id: uuid::Uuid::new_v4(),
+                answer: ToolAnswer::Continue
+            })
+            .is_err()
+        );
+        // Located (or downloaded): the scan goes on with that path, without asking again.
+        let located = root.path().join("tools").join("HandBrakeCLI.exe");
+        fs::create_dir_all(located.parent().unwrap()).unwrap();
+        fs::write(&located, b"fixture").unwrap();
+        a.command(Command::AnswerTools {
+            request_id,
+            answer: ToolAnswer::Retry {
+                handbrake: located.clone(),
+                sevenzip: "7z".into(),
+            },
+        })
+        .unwrap();
+        let s = session(&a);
+        assert_eq!(s.config.handbrake, located);
+        assert_eq!(s.state, BatchState::Ready);
+        assert!(s.jobs.iter().all(|j| j.state == JobState::Pending));
+        assert_eq!(
+            records(root.path(), "tools_answered")[0]["data"]["answer"],
+            "retry"
+        );
+        // The next scan of the same file does not run it again.
+        let runs = HANDBRAKE_RUNS.load(Ordering::Relaxed);
+        a.command(Command::CloseQueue).unwrap();
+        a.command(Command::Plan(Config {
+            handbrake: located,
+            ..config
+        }))
+        .unwrap();
+        assert_eq!(HANDBRAKE_RUNS.load(Ordering::Relaxed), runs);
+        // Images alone need no HandBrakeCLI.
+        let images = tempfile::tempdir().unwrap();
+        let (mut b, events) = media_actor(images.path(), &FakeMedia::default());
+        b.handbrake_check = |_| anyhow::bail!("fixture: must not run");
+        b.command(Command::Plan(planned(images.path()).config))
+            .unwrap();
+        assert!(
+            session(&b)
+                .jobs
+                .iter()
+                .all(|j| j.state == JobState::Pending)
+        );
+        assert!(
+            !events
+                .try_iter()
+                .any(|e| matches!(e, Event::ToolsRequired { .. }))
+        );
+    }
+    #[test]
+    #[cfg(windows)]
+    fn continue_without_videos_plans_them_failed_and_retry_converts_them_once_handbrake_is_set_up()
+    {
+        let root = tempfile::tempdir().unwrap();
+        let (mut a, events) = media_actor(root.path(), &FakeMedia::default());
+        a.handbrake_check = existing_handbrake;
+        let missing = root.path().join("nowhere").join("HandBrakeCLI.exe");
+        a.command(Command::Plan(video_config(root.path(), &missing)))
+            .unwrap();
+        let (request_id, _) = tools_required(&events);
+        a.command(Command::AnswerTools {
+            request_id,
+            answer: ToolAnswer::Continue,
+        })
+        .unwrap();
+        let state = |a: &Actor, name: &str| {
+            session(a)
+                .jobs
+                .iter()
+                .find(|j| filename(&j.input) == name)
+                .unwrap()
+                .state
+                .clone()
+        };
+        assert_eq!(session(&a).state, BatchState::Ready);
+        assert_eq!(
+            state(&a, "clip.mp4"),
+            JobState::Failed(HANDBRAKE_NOT_SET_UP.into())
+        );
+        assert!(HANDBRAKE_NOT_SET_UP.starts_with("HandBrakeCLI is not set up"));
+        assert_eq!(state(&a, "photo.png"), JobState::Pending);
+        assert_eq!(
+            records(root.path(), "tool_skipped_at_scan")[0]["data"]["failed"],
+            1
+        );
+        // Retry before Start queues the video again and keeps waiting for Start.
+        a.command(Command::RetryFailed).unwrap();
+        assert_eq!(session(&a).state, BatchState::Ready);
+        assert_eq!(state(&a, "clip.mp4"), JobState::Pending);
+        // Started without the tool: the image converts, the video fails the same way.
+        a.command(Command::Resume).unwrap();
+        settle(&mut a);
+        assert_eq!(session(&a).state, BatchState::Finished);
+        assert_eq!(state(&a, "photo.png"), JobState::Completed);
+        assert_eq!(
+            state(&a, "clip.mp4"),
+            JobState::Failed(HANDBRAKE_NOT_SET_UP.into())
+        );
+        // Setup installs HandBrakeCLI: the batch takes the path, Retry failed converts it.
+        let tool = handbrake_stand_in(root.path());
+        a.command(Command::SetTools {
+            handbrake: tool.clone(),
+            sevenzip: "7z".into(),
+        })
+        .unwrap();
+        assert_eq!(session(&a).config.handbrake, tool);
+        assert_eq!(
+            session::load(&a.checkpoint).unwrap().config.handbrake,
+            tool,
+            "checkpointed"
+        );
+        a.command(Command::RetryFailed).unwrap();
+        a.command(Command::Resume).unwrap();
+        settle(&mut a);
+        assert_eq!(session(&a).state, BatchState::Finished);
+        assert_eq!(state(&a, "clip.mp4"), JobState::Completed);
+        let video = session(&a)
+            .jobs
+            .iter()
+            .find(|j| filename(&j.input) == "clip.mp4")
+            .unwrap();
+        assert_eq!(fs::read(&video.output).unwrap(), b"source video");
+    }
+    #[test]
+    fn continue_without_7zip_fails_the_archives_and_retry_extracts_them_once_it_works() {
+        let root = tempfile::tempdir().unwrap();
+        let fake = FakeArchiver {
+            fail_check: true,
+            ..FakeArchiver::default()
+        };
+        let (mut a, events) = archive_actor(root.path(), &fake);
+        a.command(Command::Plan(archive_config(
+            root.path(),
+            &["a.zip", "b.txt"],
+        )))
+        .unwrap();
+        let (request_id, needs) = tools_required(&events);
+        assert_eq!(needs[0].tool, Tool::SevenZip);
+        a.command(Command::AnswerTools {
+            request_id,
+            answer: ToolAnswer::Continue,
+        })
+        .unwrap();
+        settle(&mut a);
+        // The archive is a visible failed item (as when 7-Zip cannot start), the rest is
+        // planned without it.
+        let archive = archive_job(&a, "a.zip");
+        assert_eq!(archive.state, JobState::Failed(SEVENZIP_NOT_SET_UP.into()));
+        assert_eq!(
+            archive.failure,
+            Some(crate::model::ArchiveFailure::ToolMissing)
+        );
+        assert_eq!(session(&a).state, BatchState::Ready);
+        assert_eq!(planned_outputs(session(&a)), ["b.txt"]);
+        assert!(!fake.calls().iter().any(|c| c.starts_with("extract")));
+        // 7-Zip set up: Retry failed extracts the archive and plans the queue anew.
+        let mut working = fake.clone();
+        working.fail_check = false;
+        a.archiver = Box::new(working);
+        a.command(Command::SetTools {
+            handbrake: "HandBrakeCLI".into(),
+            sevenzip: root.path().join("7z.exe"),
+        })
+        .unwrap();
+        a.command(Command::RetryFailed).unwrap();
+        settle(&mut a);
+        assert_eq!(archive_job(&a, "a.zip").state, JobState::Completed);
+        assert_eq!(session(&a).config.sevenzip, root.path().join("7z.exe"));
+        assert_eq!(planned_outputs(session(&a)), ["a/photo.png", "b.txt"]);
+    }
+    #[test]
+    fn videos_extracted_from_archives_without_handbrake_are_failed_with_a_notice() {
+        let root = tempfile::tempdir().unwrap();
+        let fake = FakeArchiver::default();
+        fake.set("a.zip", Unpack::Files(vec![("clip.mp4", b"video")]));
+        let (mut a, events) = archive_actor(root.path(), &fake);
+        a.handbrake_check = |_| anyhow::bail!("fixture: no HandBrakeCLI");
+        let preset = root.path().join("preset.json");
+        fs::write(&preset, br#"{"PresetList":[{"PresetName":"Fixture"}]}"#).unwrap();
+        let config = Config {
+            convert: true,
+            preset,
+            ..archive_config(root.path(), &["a.zip"])
+        };
+        // No video in the source: the scan does not ask.
+        a.command(Command::Plan(config)).unwrap();
+        settle(&mut a);
+        let events: Vec<Event> = events.try_iter().collect();
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, Event::ToolsRequired { .. }))
+        );
+        let video = session(&a)
+            .jobs
+            .iter()
+            .find(|j| j.kind == Kind::Video)
+            .unwrap();
+        assert_eq!(video.state, JobState::Failed(HANDBRAKE_NOT_SET_UP.into()));
+        assert_eq!(session(&a).state, BatchState::Ready);
+        assert!(events.iter().any(
+            |e| matches!(e, Event::Notice(text) if text.starts_with("1 video need") || text.contains("need HandBrakeCLI"))
+        ));
+        assert_eq!(
+            records(root.path(), "handbrake_missing_videos_failed")[0]["data"]["failed"],
+            1
+        );
+    }
+    #[test]
+    fn a_video_started_without_handbrake_fails_as_not_set_up() {
+        let root = tempfile::tempdir().unwrap();
+        let (mut a, _events) = media_actor(root.path(), &FakeMedia::default());
+        let mut s = planned_video(root.path());
+        s.config.handbrake = root.path().join("gone").join("HandBrakeCLI.exe");
+        a.session = Some(s);
+        a.command(Command::Resume).unwrap();
+        settle(&mut a);
+        assert_eq!(job(&a).state, JobState::Failed(HANDBRAKE_NOT_SET_UP.into()));
     }
     #[test]
     fn a_missing_tool_links_escapes_and_a_full_disk_fail_the_archive() {

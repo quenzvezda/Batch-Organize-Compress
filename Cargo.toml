@@ -34,6 +34,12 @@ jpeg-encoder = { version = "0.7.1", features = ["simd"] }
 # Decodes the JPEG layouts zune-jpeg 0.5.15 gets wrong (image_convert/jpeg.rs). Without rayon:
 # it starts its own threads per component for larger images.
 jpeg-decoder = { version = "0.3.2", default-features = false }
+# First-run setup downloads the pinned HandBrakeCLI (src-rust/download.rs): HTTPS through
+# rustls with the ring provider and the webpki root store (no OpenSSL, no gzip), SHA-256
+# before anything is extracted, and a pure-Rust inflate for the zip.
+ureq = { version = "3.5", default-features = false, features = ["rustls"] }
+sha2 = "0.11"
+zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [target.'cfg(windows)'.dependencies]
 winreg = "0.56"

@@ -2,13 +2,13 @@
 //! installed, read-only app folder: the app only reads beside itself (the bundled presets,
 //! a bundled `bin\7z.exe`). Everything it writes goes to the application data folder
 //! (`%LOCALAPPDATA%\BatchMover`: settings, checkpoint and its lock, the pending-shutdown
-//! record, logs, the default vault, the fallback preset), the user's output folder and its
-//! `.batch-mover-temp` workspace, or the system temp folder.
+//! record, logs, the default vault, the fallback preset, HandBrakeCLI downloaded by setup
+//! under `tools\`), the user's output folder and its `.batch-mover-temp` workspace, or the
+//! system temp folder. Tool discovery is in `crate::tools`.
+use crate::tools::{self, Tool};
 use anyhow::{Context, Result};
 use std::{
-    env,
-    ffi::OsString,
-    fs,
+    env, fs,
     path::{Path, PathBuf},
 };
 
@@ -30,8 +30,12 @@ pub struct Locations {
     /// The bundled presets folder, `config` beside the app. Preset Browse starts here.
     pub presets: PathBuf,
     pub preset: PathBuf,
+    /// The tools as discovery found them at startup (`tools::discovered_path`); the bare
+    /// program name when nothing was found.
     pub handbrake: PathBuf,
     pub sevenzip: PathBuf,
+    /// Where discovery looks, kept so setup can look again after a download.
+    pub search: tools::Search,
     /// The default archive password vault, `archive_passwords.json` in the data folder; the
     /// former default beside the app only while copying it failed (see `migrate_vault`).
     pub vault: PathBuf,
@@ -137,13 +141,13 @@ fn locate(root: PathBuf, data: PathBuf) -> Result<Locations> {
     let mut migrations = Vec::new();
     let checkpoint = migrate_checkpoint(&root, &data, &mut migrations);
     let (input, output) = default_folders(&root, development);
-    let paths = search_paths();
-    let sevenzip = find_sevenzip(&root, &paths);
+    let search = tools::Search::system(&root, &data);
     Ok(Locations {
         vault: crate::vault::default_path(&data),
         settings: data.join(crate::settings::FILE),
-        handbrake: find_tool("HandBrakeCLI", &paths),
-        sevenzip,
+        handbrake: tools::discovered_path(Tool::HandBrake, &search),
+        sevenzip: tools::discovered_path(Tool::SevenZip, &search),
+        search,
         root,
         data,
         development,
@@ -226,7 +230,8 @@ pub fn sevenzip() -> PathBuf {
     let root = env::current_exe()
         .map(|exe| root_for(&exe))
         .unwrap_or_else(|_| PathBuf::from("."));
-    find_sevenzip(&root, &search_paths())
+    let data = data_folder().unwrap_or_else(|| env::temp_dir().join("BatchMover"));
+    tools::discovered_path(Tool::SevenZip, &tools::Search::system(&root, &data))
 }
 
 /// The default password vault, as `discover` places it. Also the serde default for sessions
@@ -235,83 +240,6 @@ pub fn sevenzip() -> PathBuf {
 pub fn vault() -> PathBuf {
     let data = data_folder().unwrap_or_else(|| env::temp_dir().join("BatchMover"));
     crate::vault::default_path(&data)
-}
-
-/// 7-Zip's console `7z.exe`: a copy bundled in `bin`, then the standard 7-Zip installs under
-/// Program Files and the user's local programs, then the search path. The bare name when
-/// none exists, so the scan-time check reports it.
-fn find_sevenzip(root: &Path, paths: &[PathBuf]) -> PathBuf {
-    let executable = if cfg!(windows) { "7z.exe" } else { "7z" };
-    let mut candidates = vec![root.join("bin").join(executable)];
-    for variable in ["ProgramFiles", "ProgramW6432", "ProgramFiles(x86)"] {
-        if let Some(folder) = env::var_os(variable) {
-            candidates.push(PathBuf::from(folder).join("7-Zip").join(executable));
-        }
-    }
-    if let Some(local) = env::var_os("LOCALAPPDATA") {
-        let local = PathBuf::from(local);
-        candidates.push(local.join("Programs").join("7-Zip").join(executable));
-        candidates.push(local.join("7-Zip").join(executable));
-    }
-    candidates
-        .into_iter()
-        .find(|p| p.is_file())
-        .unwrap_or_else(|| find_tool("7z", paths))
-}
-
-fn search_paths() -> Vec<PathBuf> {
-    let mut paths: Vec<PathBuf> =
-        env::split_paths(&env::var_os("PATH").unwrap_or_default()).collect();
-    #[cfg(windows)]
-    {
-        for (hive, key) in [
-            (winreg::HKCU, "Environment"),
-            (
-                winreg::HKLM,
-                "SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment",
-            ),
-        ] {
-            if let Ok(key) = hive.open_subkey(key)
-                && let Ok(value) = key.get_value::<String, _>("Path")
-            {
-                paths.extend(env::split_paths(&expand_environment(&value)));
-            }
-        }
-    }
-    paths
-}
-
-#[cfg(windows)]
-fn expand_environment(value: &str) -> OsString {
-    let mut expanded = String::new();
-    let mut remaining = value;
-    while let Some(start) = remaining.find('%') {
-        expanded.push_str(&remaining[..start]);
-        let rest = &remaining[start + 1..];
-        let Some(end) = rest.find('%') else {
-            expanded.push_str(&remaining[start..]);
-            return expanded.into();
-        };
-        let name = &rest[..end];
-        expanded.push_str(&env::var(name).unwrap_or_else(|_| format!("%{name}%")));
-        remaining = &rest[end + 1..];
-    }
-    expanded.push_str(remaining);
-    expanded.into()
-}
-
-fn find_tool(name: &str, paths: &[PathBuf]) -> PathBuf {
-    let executable = if cfg!(windows) {
-        format!("{name}.exe")
-    } else {
-        name.to_owned()
-    };
-    paths
-        .iter()
-        .filter(|p| !p.as_os_str().is_empty())
-        .map(|p| p.join(&executable))
-        .find(|p| p.is_file())
-        .unwrap_or_else(|| name.into())
 }
 
 #[cfg(test)]
@@ -327,46 +255,6 @@ mod tests {
         let debug = temp.path().join("target/debug");
         fs::create_dir_all(&debug).unwrap();
         assert_eq!(root_for(&debug.join("batch-mover.exe")), temp.path());
-    }
-    #[test]
-    fn sevenzip_prefers_the_bundled_copy_then_installs_then_path() {
-        let temp = tempfile::tempdir().unwrap();
-        let name = if cfg!(windows) { "7z.exe" } else { "7z" };
-        let on_path = temp.path().join("path dir");
-        fs::create_dir(&on_path).unwrap();
-        fs::write(on_path.join(name), b"fixture").unwrap();
-        let root = temp.path().join("app");
-        fs::create_dir_all(root.join("bin")).unwrap();
-        let found = find_sevenzip(&root, std::slice::from_ref(&on_path));
-        // Without a bundled copy: an installed 7-Zip if this machine has one, else PATH.
-        assert!(found.ends_with(name), "{}", found.display());
-        fs::write(root.join("bin").join(name), b"bundled").unwrap();
-        assert_eq!(
-            find_sevenzip(&root, &[on_path]),
-            root.join("bin").join(name)
-        );
-        let nowhere = temp.path().join("empty");
-        fs::create_dir(&nowhere).unwrap();
-        let bare = find_sevenzip(&nowhere, &[]);
-        assert!(
-            bare == Path::new("7z") || bare.ends_with(name),
-            "{}",
-            bare.display()
-        );
-    }
-    #[test]
-    fn executable_lookup_preserves_spaces() {
-        let temp = tempfile::tempdir().unwrap();
-        let name = if cfg!(windows) {
-            "HandBrakeCLI.exe"
-        } else {
-            "HandBrakeCLI"
-        };
-        fs::write(temp.path().join(name), b"fixture").unwrap();
-        assert_eq!(
-            find_tool("HandBrakeCLI", &[temp.path().to_path_buf()]),
-            temp.path().join(name)
-        );
     }
     /// Every entry under `root` with its size and (files) modified time, to prove nothing
     /// changed.

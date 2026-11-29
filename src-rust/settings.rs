@@ -10,6 +10,9 @@
 //!   discovery with a notice (the vault excepted: it is created on the first added password).
 //! - A restored queue keeps its own session settings. [`Remembered`] takes over a sidebar
 //!   value only when the user changes it, or all of them when the user scans.
+//! - `tools_setup` records that the first-run tool setup was closed (`done`: every tool
+//!   works, `skipped`: one was left missing). Absent, the setup screen opens at the next
+//!   start, so existing settings files without it show it once.
 //! - Saved at most once per [`SAVE_INTERVAL`] while things change, and on close, atomically.
 //!   A file that cannot be read or parsed is renamed to `settings.json.bad` (an older `.bad`
 //!   is kept, the new one gets a timestamp) and the defaults load.
@@ -44,6 +47,13 @@ pub struct Settings {
     /// window was maximized. `None` until the window was first seen.
     pub window: Option<Window>,
     pub sections: Sections,
+    /// How first-run tool setup was closed; `None` until it was (it opens at start then).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "lenient_tools_setup"
+    )]
+    pub tools_setup: Option<ToolsSetup>,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -52,8 +62,29 @@ impl Default for Settings {
             setup: Setup::default(),
             window: None,
             sections: Sections::default(),
+            tools_setup: None,
         }
     }
+}
+
+/// How the first-run tool setup screen was closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ToolsSetup {
+    /// Every tool was found and works.
+    Done,
+    /// Closed with a tool missing or broken; a scan that needs it asks again.
+    Skipped,
+}
+
+/// An unknown value (a hand edit, a later version) counts as "not set up yet" instead of
+/// making the whole file unreadable.
+fn lenient_tools_setup<'de, D>(deserializer: D) -> std::result::Result<Option<ToolsSetup>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(value).ok())
 }
 
 /// The sidebar choices that seed a new scan.
@@ -332,11 +363,17 @@ pub fn folder(field: &str) -> Option<PathBuf> {
     (!path.as_os_str().is_empty()).then_some(path)
 }
 
-/// An override: `None` when the field is empty or names the default.
+/// An override: `None` when the field is empty or names the default (Windows paths compare
+/// without case: `HandbrakeCLI` on disk is discovered as `HandBrakeCLI`).
 pub fn override_of(field: &str, default: &Path) -> Option<PathBuf> {
     let path = plain(field);
     let default = plain(&default.to_string_lossy());
-    (!path.as_os_str().is_empty() && path != default).then_some(path)
+    let same = if cfg!(windows) {
+        path.to_string_lossy().to_lowercase() == default.to_string_lossy().to_lowercase()
+    } else {
+        path == default
+    };
+    (!path.as_os_str().is_empty() && !same).then_some(path)
 }
 
 /// Why the stored file was not used.
@@ -578,6 +615,13 @@ impl Remembered {
             self.touch(at);
         }
     }
+    /// Setup was closed: written with the next poll, not after the usual interval.
+    pub fn set_tools_setup(&mut self, value: ToolsSetup, at: Instant) {
+        if self.current.tools_setup != Some(value) {
+            self.current.tools_setup = Some(value);
+            self.due = Some(at);
+        }
+    }
     pub fn set_sections(&mut self, sections: Sections, at: Instant) {
         if self.current.sections != sections {
             self.current.sections = sections;
@@ -742,6 +786,7 @@ mod tests {
                 archive_passwords: true,
                 advanced: true,
             },
+            tools_setup: Some(ToolsSetup::Skipped),
         }
     }
 
@@ -806,6 +851,40 @@ mod tests {
             !text.contains("ffprobe") && !text.contains("ffmpeg"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn the_tools_setup_flag_is_absent_in_older_files_and_written_once_setup_closes() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join(FILE);
+        // A file of an earlier build: no flag, so setup opens once.
+        fs::write(&path, r#"{"version":1,"setup":{"quality":70}}"#).unwrap();
+        let loaded = load(&path);
+        assert!(loaded.problem.is_none());
+        assert_eq!(loaded.settings.tools_setup, None);
+        assert_eq!(loaded.settings.setup.quality, 70);
+        // Saving without it does not invent one.
+        save(&loaded.settings, &path).unwrap();
+        assert!(!fs::read_to_string(&path).unwrap().contains("tools_setup"));
+        // Closing setup is written at the next poll, not a second later.
+        let mut remembered = Remembered::new(&loaded, loaded.settings.setup.clone());
+        let now = Instant::now();
+        remembered.set_tools_setup(ToolsSetup::Done, now);
+        remembered.poll(now).unwrap().result.unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("\"tools_setup\": \"done\""), "{text}");
+        assert_eq!(load(&path).settings.tools_setup, Some(ToolsSetup::Done));
+        assert_eq!(load(&path).settings.setup.quality, 70);
+        remembered.set_tools_setup(ToolsSetup::Done, now);
+        assert!(remembered.poll(now).is_none(), "unchanged: nothing written");
+        // `skipped` reads back; an unknown value means "not set up" and keeps the rest.
+        fs::write(&path, r#"{"tools_setup":"skipped"}"#).unwrap();
+        assert_eq!(load(&path).settings.tools_setup, Some(ToolsSetup::Skipped));
+        fs::write(&path, r#"{"tools_setup":"later","setup":{"rename":true}}"#).unwrap();
+        let odd = load(&path);
+        assert!(odd.problem.is_none());
+        assert_eq!(odd.settings.tools_setup, None);
+        assert!(odd.settings.setup.rename);
     }
 
     #[test]
@@ -875,6 +954,12 @@ mod tests {
             None
         );
         assert_eq!(override_of("", &defaults.handbrake), None);
+        if cfg!(windows) {
+            assert_eq!(
+                override_of(&found.to_uppercase(), &defaults.handbrake),
+                None
+            );
+        }
         assert_eq!(
             override_of(r"D:\HB\HandBrakeCLI.exe", &defaults.handbrake),
             Some(PathBuf::from(r"D:\HB\HandBrakeCLI.exe"))

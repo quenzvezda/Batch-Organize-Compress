@@ -1,5 +1,6 @@
 pub mod archive;
 pub mod diagnostics;
+pub mod download;
 pub mod engine;
 pub mod groups;
 pub mod image_convert;
@@ -13,6 +14,7 @@ pub mod runtime;
 pub mod session;
 pub mod settings;
 pub mod sound;
+pub mod tools;
 pub mod vault;
 pub mod worker;
 pub mod workspace;

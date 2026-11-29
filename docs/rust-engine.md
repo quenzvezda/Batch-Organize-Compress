@@ -15,8 +15,11 @@ compiler, terminal or batch file, and no Python: images are converted inside the
 (see [image-conversion.md](image-conversion.md)), and no ffmpeg or ffprobe: the recording
 date of videos is restored in the app too (see [video-metadata.md](video-metadata.md)).
 HandBrakeCLI is still an external conversion dependency for videos, and 7-Zip (`7z.exe`) extracts
-archives when Auto-extract is on. Executable discovery checks the inherited PATH
-and Windows user/machine PATH registry entries without changing the environment.
+archives when Auto-extract is on; images need neither. First-run setup checks both and can
+download the pinned HandBrakeCLI release; a scan that needs a missing tool asks what to do. See
+[Conversion tools and first-run setup](#conversion-tools-and-first-run-setup). Executable
+discovery checks fixed install locations, the inherited PATH and the Windows user/machine PATH
+registry entries without changing the environment.
 
 To rebuild the executable after source changes, use `start-rust.bat --build`
 (requires the Rust MSVC toolchain and linker). This copies the release binary to
@@ -62,8 +65,8 @@ The app only reads beside its executable (bundled presets, an optional bundled 7
 everything it writes goes to the application data folder, the output folder or the system
 temp folder, so it also runs from a read-only install folder. See
 [Data locations](#data-locations). Cargo development builds detect their checkout at
-runtime. HandBrakeCLI must be installed separately. This is a compiled application, not yet
-an installer bundling all external media tools. The sidebar starts
+runtime. HandBrakeCLI is downloaded by first-run setup unless one is installed; the installer
+(roadmap item 5) bundles 7-Zip. The sidebar starts
 with the choices of the last session, see [Remembered settings](#remembered-settings).
 
 ## Data locations
@@ -86,7 +89,9 @@ either variable the app does not start, rather than writing beside itself.
 | Fallback preset `default-video-preset.json` (embedded copy, only when `config\NVENC 1080p30 35Q.json` is missing) | data folder | data folder | written once |
 | Vault template | embedded (`config\archive_passwords.example.json` at build time) | same | — |
 | Completion sound | embedded (`src\Complete.wav` at build time) | same | — |
-| Bundled `bin\7z.exe` (optional, before Program Files and PATH) | app folder | checkout `bin` | read/run |
+| Bundled `bin\7z.exe` with `bin\7z.dll` (the installer ships them; before Program Files and PATH) | app folder | checkout `bin` | read/run |
+| HandBrakeCLI downloaded by setup: `tools\HandBrakeCLI\<version>\HandBrakeCLI.exe` and its `doc\` (GPL `COPYING`, `LICENSE`, …) | data folder | data folder | written once per version, then read/run |
+| Partial download `tools\downloads\<asset>.part`, install staging `tools\HandBrakeCLI\.staging-<id>` | data folder | data folder | write, removed after the install (a `.part` stays after a cancelled or failed download, to resume) |
 | Default source and destination (no remembered folder) | empty: the user chooses | `input` and `output` in the checkout | — |
 | Output files and empty folders | the destination folder | same | write |
 | Staging and extraction workspace `.batch-mover-temp\<batch>` | beside the destination (its parent folder) | same | write, removed after success |
@@ -137,6 +142,7 @@ and one default vault; the checkpoint lock keeps two copies from owning the queu
 | `setup.parallel` | `"Auto"` or `{"Fixed": n}`. |
 | `setup.preset`, `setup.vault`, `setup.tools.{handbrake,sevenzip}` | Only a path the user chose instead of the default or the discovered tool; `null` means discovery and the defaults still apply (a newly installed tool, the vault in the data folder). `ffprobe` and `ffmpeg` overrides of earlier builds are ignored and dropped at the next save. |
 | `window` | `x`, `y`: outer top-left corner in physical pixels; `width`, `height`: inner size in points; `maximized`. |
+| `tools_setup` | `"done"` (setup was closed with both tools working) or `"skipped"` (closed with one missing or broken). Absent until setup was closed once, so it opens at the next start; settings files of earlier builds have no such key and show it once. An unknown value counts as absent and does not make the file corrupt. (Not `setup`: that key holds the sidebar choices.) |
 | `sections` | Which collapsible sections are open: `completion_sound`, `shutdown`, `parallel_images`, `archive_passwords`, `advanced`. |
 
 Values are clamped to the sidebar's ranges on load. Unknown fields are ignored and missing
@@ -144,7 +150,9 @@ ones take their defaults, so older and newer files load; a file with another `ve
 is read the same way and written back as version 1.
 
 **Tool overrides.** The sidebar field is compared with what discovery found (both without
-the `\\?\` prefix); only a difference is stored. An override whose file no longer exists
+the `\\?\` prefix, and without case on Windows); only a difference is stored. A tool that setup
+downloads or that discovery finds is therefore never stored; one chosen with **Locate…** is,
+unless discovery would find the same file. An override whose file no longer exists
 (a bare program name such as `7z` counts as existing: it is looked up on PATH) is replaced
 by the discovered path in the sidebar, and a notice names it. It stays in `settings.json`
 until the user changes that field or scans with the default, so a disconnected drive does
@@ -184,6 +192,116 @@ Windows places the window. A maximized window is maximized again on the monitor 
 remembered position; while maximized or minimized the normal geometry is kept. With
 monitors of different scaling the size can be off by their ratio for the first frame
 until Windows rescales the window.
+
+## Conversion tools and first-run setup
+
+Images need no tool. HandBrakeCLI converts videos; 7-Zip extracts archives when
+Auto-extract is on. `src-rust/tools.rs` decides where each is looked for and in which state it
+is; `src-rust/download.rs` installs the pinned HandBrakeCLI; the windows are in
+`src-rust/ui/setup.rs`.
+
+**Discovery order** (`tools::candidates`; the first file that exists wins, nothing is run to
+pick it, and the result seeds the sidebar fields at startup):
+
+| Tool | Order |
+| --- | --- |
+| HandBrakeCLI | 1. a path the user chose (`setup.tools.handbrake`); 2. app-managed, the pinned version: `<data>\tools\HandBrakeCLI\<pinned>\HandBrakeCLI.exe`; 3. app-managed, other downloaded versions, newest first (after the pin was bumped); 4. system: `HandBrakeCLI\` or `HandBrake\` under `%ProgramFiles%`, `%ProgramW6432%`, `%ProgramFiles(x86)%` and `%LOCALAPPDATA%\Programs`; 5. PATH (process PATH, then the user and machine `Path` from the registry). |
+| 7-Zip | 1. a path the user chose (`setup.tools.sevenzip`); 2. bundled: `<app>\bin\7z.exe`; 3. system: `7-Zip\` under the Program Files folders, `%LOCALAPPDATA%\Programs\7-Zip`, `%LOCALAPPDATA%\7-Zip`; 4. PATH. |
+
+Without a match the field holds the bare program name (`HandBrakeCLI`, `7z`), which the
+checks report as missing. The app-managed copy comes before a system install on purpose: the
+user downloaded it through the app, and its version is the one the tests pinned. A system
+install is never changed or removed.
+
+**Status** (`tools::Status`, shown per tool in setup and logged as `tool_status`): *Found*
+(the tool ran and reported a version: `HandBrakeCLI --version` prints `HandBrake 1.11.2`,
+`7z i` prints `7-Zip 26.06 …`; with the path and where it came from: chosen by you,
+downloaded by Batch Mover, bundled, installed on this PC, on PATH), *Missing* (nothing at any
+location) or *Broken* (a file is there but does not run as that tool, or the chosen file is
+gone). The checks run without a console window, at most 30 s each, on a thread; HandBrakeCLI
+takes about a second because it probes the GPU encoders first.
+
+**Setup window.** It opens at start while `settings.json` has no `tools_setup`, from
+**Advanced · conversion tools → Set up tools…** (also while a queue exists) and from the action
+bar's **Set up tools** when the queue has files that failed as "not set up". One row per tool
+with its status badge (Ready, Not found, Not working, Skipped, Downloading), version, source
+and path, and what the tool is for; the header says images work without either.
+HandBrakeCLI that does not work offers **Download v1.11.2 (25.7 MB)**, **Locate…** and
+**Skip** (a scan with videos asks again); one that works offers **Locate…** to use another
+file. 7-Zip offers **Locate…** when missing (the installer brings it). **Continue** (also
+Escape or a click outside, once the checks are done) closes the window and stores
+`tools_setup`: `done` when both tools work, else `skipped`. A download keeps running after
+Continue; its result appears as a notice. Locate… and a finished download put the path into
+the Advanced field (an override only when it differs from discovery) and send
+`Command::SetTools` to a loaded queue, so Retry failed uses it.
+
+**Download** (HandBrakeCLI only, `download::install` on its own thread):
+
+1. HTTPS GET of the pinned asset with ureq (rustls with the ring provider and the
+   webpki root store; no OpenSSL). The proxy from `HTTPS_PROXY`/`ALL_PROXY` applies; the
+   Windows system proxy (WinINET settings) is not read. Plain HTTP is refused except to
+   loopback (the tests' server), and redirects may not leave HTTPS. Connect timeout 20 s,
+   30 s per read; Cancel is checked between reads.
+2. The body streams to `<data>\tools\downloads\<asset>.part` with progress (bytes, total,
+   speed). A dropped connection is retried up to three times with `Range: bytes=<have>-`;
+   a server that answers 200 instead restarts the file. A `.part` left by a cancelled or failed
+   download (or a closed app) is resumed at the next Download. A body longer than the pinned
+   size, or a `Content-Length` that does not add up to it, fails without retrying.
+3. SHA-256 of the complete file against the pinned value, before the zip is opened. On a
+   mismatch the file is deleted, nothing is extracted or run, and the row says the file was
+   not the expected release.
+4. The zip is read with the `zip` crate (pure-Rust inflate). All entry names are checked first:
+   an absolute path, a drive, a `..` component or a link refuses the whole archive. Only
+   `HandBrakeCLI.exe` and `doc\*` are written, into `tools\HandBrakeCLI\.staging-<id>`.
+5. The staged `HandBrakeCLI.exe --version` must report the pinned version (the first time
+   downloaded code runs, after the hash matched). The staging folder is then renamed to
+   `tools\HandBrakeCLI\<version>`; an existing folder of that version is renamed aside first
+   and restored when the rename fails, so the target is always the old or the complete new
+   folder. The zip is deleted. Leftover staging folders of a crash are removed at the next
+   install.
+
+**Pinned release.** HandBrakeCLI 1.11.2 (`tools::HANDBRAKE`): `HandBrakeCLI-1.11.2-win-x86_64.zip`,
+25,721,458 bytes, SHA-256 `80bfe8d5f5d11cc3ef76b834add3ed4e82dee6523ffeb435c283f88b1a21f09d`;
+an ARM64 build of the app pins `HandBrakeCLI-1.11.2-win-aarch64.zip` (19,316,730 bytes,
+`708ac040bf1ca41d46dbe5f355b588863d60366a67072a974e6829c314ac060d`). How to bump it:
+[porting-milestones.md](porting-milestones.md), roadmap item 4.
+
+**At scan** (`engine::tool_needs`, after the path review and planning, before any folder is
+created): HandBrakeCLI is checked when the plan has videos to convert (Convert on; with
+Auto-extract, the videos in the source), 7-Zip when it has root archives to extract (as
+before: it must run, list the formats and extract a test archive). A HandBrakeCLI file that
+passed once is not run again while its size and modified time stay the same. When a check
+fails, the engine sends `Event::ToolsRequired` with what needs which tool and why, and keeps
+the scan pending. The dialog says e.g. "2 videos need HandBrakeCLI", shows the error and
+offers:
+
+- **Download v1.11.2** (HandBrakeCLI) or **Locate…**: the scan goes on with the new path
+  (`ToolAnswer::Retry`); the engine checks it again and asks again if it still fails.
+- **Continue without videos** / **without archives**: the batch is planned and the jobs
+  that need the tool are Failed with "HandBrakeCLI is not set up …" or "7-Zip is not set up
+  …" (`engine::HANDBRAKE_NOT_SET_UP`, `SEVENZIP_NOT_SET_UP`; an archive also gets the failure
+  class `ToolMissing`, shown as "7-Zip missing"). Everything else runs normally.
+- **Cancel** (also Escape): nothing is planned or created, as when a path confirmation is
+  declined.
+
+*(decision)* Archives without 7-Zip become **Failed** archive items, not ordinary files. With
+Auto-extract on, a root archive is never copied as a file: its folder name is reserved and its
+files are planned from its extraction, and an archive that 7-Zip cannot start already fails
+with `ToolMissing`. Copying it instead would publish the archive into the output, take the
+name its extracted folder would get, and Retry could not extract it later. Turning Auto-extract
+off remains the way to copy archives as files.
+
+**Retry after setup.** Retry failed queues the "not set up" jobs again, also before Start
+(the queue stays Ready). Setting up a tool while a queue exists updates the queue's tool paths
+(`Command::SetTools`, checkpointed, logged as `tools_changed`); Retry failed also sends the
+sidebar's tool paths first when they differ from the queue's. Opening setup looks for the
+tools again (file existence only, in the folders found at startup): a field that holds the
+default or a bare program name takes what is found now, so a queue restored with the
+`HandBrakeCLI` it was scanned with uses a copy downloaded since. Before Start, failed archives
+are extracted again and the queue is planned anew, as for any failed archive. A video that
+still starts without HandBrakeCLI (a restored queue, a deleted tool) fails with the same
+message. Videos that appear only when an archive is extracted are checked then: without
+HandBrakeCLI they are marked failed the same way with a notice (`handbrake_missing_videos_failed`).
 
 **Sidebar scrolling.** The setup column and the queue lists scroll with the wheel and the
 scroll bar only (`MOUSE_SCROLL` in `ui.rs`). egui's drag-to-scroll, meant for touch
@@ -606,7 +724,8 @@ planned: zip, 7z, rar, tar, tar.gz, tar.bz2 and tar.xz, and multi-volume sets
 (`x.part1.rar`, `x.7z.001`, …) as one archive. Archives in subfolders, and all archives with
 the option off, are ordinary files. 7-Zip does every format; its path is under **Advanced**,
 and a scan that finds archives first checks that 7-Zip runs, reads the needed formats and
-extracts a tiny test archive.
+extracts a tiny test archive. When that fails the scan asks what to do (Locate…, Continue
+without archives, Cancel; see [first-run setup](#conversion-tools-and-first-run-setup)).
 
 The scan plans only the archives and starts extracting at once, one archive at a time, into
 `<workspace>/extracted/<job UUID>`: the source and the output are not touched. The queue
@@ -676,12 +795,23 @@ not. Image conversion is tested in Rust (`src-rust/image_convert.rs`). An opt-in
 check against Pillow is described in
 [image-conversion.md](image-conversion.md#re-checking-parity-with-pillow).
 All conversion fixtures use temporary folders; no real input/output collection is
-used. HandBrake runtime tests are separate from these checks. They need HandBrakeCLI and
-ffmpeg (which generates the test clip) on PATH, cover encode progress and `creation_time`
-restoration, and use ffprobe as an extra witness when it is installed:
+used. HandBrake runtime tests are separate from these checks. They need HandBrakeCLI (on
+PATH, or the file named in `BATCH_MOVER_HANDBRAKE`) and ffmpeg (which generates the test clip)
+on PATH, cover encode progress, `creation_time` restoration and the import of every preset in
+`config\`, and use ffprobe as an extra witness when it is installed:
 
 ```powershell
-cargo test -- --ignored real_handbrake
+$env:BATCH_MOVER_HANDBRAKE = 'D:\HB\1.11.2\HandBrakeCLI.exe'   # optional
+cargo test --test pipeline -- --ignored real_handbrake
+```
+
+The setup download is tested against a local HTTP server on 127.0.0.1 (success, progress,
+resume, a server without ranges, cancel, server errors, a truncated body, a hash mismatch
+and zips with unsafe paths); normal test runs make no other network calls. One opt-in test
+downloads the pinned asset from GitHub, verifies, extracts and runs it:
+
+```powershell
+cargo test --lib -- --ignored real_handbrake_download
 ```
 
 Archive tests with the real 7-Zip (and, when `C:\Program Files\WinRAR\Rar.exe` exists, RAR

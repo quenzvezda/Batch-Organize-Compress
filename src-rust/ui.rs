@@ -1,3 +1,5 @@
+mod setup;
+
 use batch_mover::{
     engine::{Command, Engine, Event},
     groups::{self, Activity, Filter, Group, GroupKind, Navigation, Overview, Status},
@@ -6,7 +8,7 @@ use batch_mover::{
     runtime::{self, Locations},
     session,
     settings::{self, Remembered, Sections},
-    vault,
+    tools, vault,
 };
 use eframe::egui::{self, Color32, RichText, Vec2};
 use std::{
@@ -278,6 +280,12 @@ pub struct App {
     frames: u64,
     /// The last save failed; shown once, not on every retry.
     settings_failed: bool,
+    /// First-run tool setup, the scan's tool question and the HandBrakeCLI download.
+    tools: setup::ToolsView,
+    /// Where tool discovery looks (`runtime::Locations::search`).
+    search: tools::Search,
+    /// The application data folder; downloaded tools go to `tools\` in it.
+    data: PathBuf,
 }
 
 /// Mouse-driven scroll areas: the wheel and the scroll bar, not dragging the content. egui's
@@ -306,6 +314,7 @@ impl App {
             data: fonts.data(),
         });
         let defaults = settings::Defaults::from_locations(&locations);
+        let first_run = loaded.settings.tools_setup.is_none();
         let setup = &loaded.settings.setup;
         let paths = setup.resolve(&defaults);
         let migrated = locations.migrations.iter().map(runtime::Migration::notice);
@@ -376,12 +385,19 @@ impl App {
             defaults,
             frames: 0,
             settings_failed: false,
+            tools: setup::ToolsView::default(),
+            search: locations.search.clone(),
+            data: locations.data.clone(),
         };
         // What the sidebar starts with is not a change. A stored override that no longer
         // exists shows the default but stays stored (the drive may come back) until the user
         // changes that field or scans with the default.
         let seen = app.setup();
         app.remembered.resync(seen);
+        // Until setup was closed once (also for settings written before it existed).
+        if first_run {
+            app.open_tools("first_run");
+        }
         app
     }
     /// The sidebar as `settings.json` stores it: folders as typed, paths that differ from
@@ -689,6 +705,10 @@ impl App {
                         request_id,
                         accepted: answer == rfd::MessageDialogResult::Yes,
                     });
+                }
+                Event::ToolsRequired { request_id, needs } => {
+                    self.tools.hint = None;
+                    self.tools.prompt = Some(setup::Prompt { request_id, needs });
                 }
                 Event::PlanCancelled => {
                     self.notice = Some(("Scan cancelled. No conversion was started.".into(), false))
@@ -1114,13 +1134,23 @@ impl App {
                         });
                         self.shutdown_section(ui);
                         self.parallel_section(ui);
-                        ui.add_enabled_ui(enabled, |ui| {
+                        {
                             let header = egui::CollapsingHeader::new("Advanced · conversion tools")
                                 .id_salt("advanced_tools")
                                 .default_open(self.sections.advanced)
                                 .show(
                                 ui,
                                 |ui| {
+                                    // Also while a queue exists: a tool set up now is used by
+                                    // Retry failed.
+                                    if ui
+                                        .button("🛠 Set up tools…")
+                                        .on_hover_text("Check HandBrakeCLI and 7-Zip, download HandBrakeCLI or locate them.")
+                                        .clicked()
+                                    {
+                                        self.open_tools("advanced");
+                                    }
+                                    ui.add_enabled_ui(enabled, |ui| {
                                     path_field(
                                         ui,
                                         "HandBrakeCLI executable",
@@ -1147,10 +1177,11 @@ impl App {
                                         Ok(count) => (format!("{} · {VAULT_SHARE_HINT}", passwords(*count)), MUTED),
                                     };
                                     ui.label(RichText::new(text).size(12.0).color(color));
+                                    });
                                 },
                             );
                             follow_open(ui, &header, &mut self.sections.advanced);
-                        });
+                        }
                         // Keep the last card clear of the panel edge when scrolled to the end.
                         ui.add_space(16.0);
                     });
@@ -1519,6 +1550,7 @@ impl App {
                 let failed = self.batch.as_ref().map_or(0, Session::failed);
                 let retryable = self.batch.as_ref().map_or(0, Session::retryable);
                 let extracting = self.batch.as_ref().is_some_and(|s| s.extracting);
+                let not_set_up = self.not_set_up();
                 let failed_archives = self.batch.as_ref().map_or(0, |s| {
                     s.archives()
                         .filter(|j| matches!(j.state, JobState::Failed(_)))
@@ -1547,6 +1579,10 @@ impl App {
                     Some(BatchState::Paused) if extracting => (
                         "Extraction is paused".into(),
                         "Resume to extract the remaining archives, or edit the setup.".into(),
+                    ),
+                    Some(BatchState::Ready | BatchState::Finished) if not_set_up > 0 => (
+                        if state == Some(BatchState::Ready) { "Review your queue" } else { "Batch finished" }.into(),
+                        "Some files need a tool that is not set up. Set up tools, then Retry failed takes them; Start converts the rest.".into(),
                     ),
                     Some(BatchState::Ready) if failed_archives > 0 => (
                         "Review your queue".into(),
@@ -1677,8 +1713,21 @@ impl App {
                             )
                             .clicked()
                         {
+                            self.sync_batch_tools();
                             self.send(Command::RetryFailed);
                             self.vault_hint = None; // "Use Retry failed…" is done.
+                        }
+                        if not_set_up > 0
+                            && matches!(
+                                state,
+                                Some(BatchState::Ready | BatchState::Finished | BatchState::Paused)
+                            )
+                            && ui
+                                .add_enabled(!self.pending, egui::Button::new("🛠 Set up tools"))
+                                .on_hover_text("Download or locate the missing tool, then Retry failed.")
+                                .clicked()
+                        {
+                            self.open_tools("not_set_up");
                         }
                         // The setup column is locked while a queue exists, so offer the output
                         // folder here once there is something to look at.
@@ -2430,6 +2479,7 @@ impl App {
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         self.receive(ctx);
+        self.poll_tools();
         if ctx.input(|i| i.viewport().close_requested()) && !self.closing {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             if self.confirm_close() {
@@ -2443,8 +2493,11 @@ impl eframe::App for App {
         ctx.request_repaint_after(Duration::from_millis(100));
         // Esc and the mouse back button leave an open group, unless a dialog or a text
         // field has them (checked before this frame's widgets take the key).
-        let dialog =
-            self.force_stop.is_some() || self.vault_add.is_some() || self.vault_remove.is_some();
+        let dialog = self.force_stop.is_some()
+            || self.vault_add.is_some()
+            || self.vault_remove.is_some()
+            || self.tools.open
+            || self.tools.prompt.is_some();
         let back = ctx.input(|i| {
             i.pointer.button_pressed(egui::PointerButton::Extra1)
                 || (i.key_pressed(egui::Key::Escape) && i.modifiers.is_none())
@@ -2459,6 +2512,8 @@ impl eframe::App for App {
         self.workspace(ctx);
         self.force_stop_prompt(ctx);
         self.vault_prompts(ctx);
+        self.tools_prompt(ctx);
+        self.tools_window(ctx);
         self.track_settings(ctx);
     }
     /// Closing normally flushes the settings before the engine stops (`update`); this covers

@@ -190,7 +190,7 @@ ID, `count`, the first 50 `paths` relative to the source, `truncated` and the ma
 `names`. Filter with `-Event 'folder_*' -Json` or `-Event 'system_files_*' -Json`.
 
 Auto-extract: a scan that finds archives in the source root logs `archive_tool_checked`
-(`path`, `formats`, `error`; at ERROR the scan is refused) and, once the batch exists, one
+(`path`, `formats`, `error`; at ERROR the scan asks what to do, see the tool events below) and, once the batch exists, one
 `archive_discovered` per archive (`archive`, `folder`, `extraction` folder, `format`,
 `bytes`, `volumes` counting the first) plus `archive_volume_consumed` for each further
 volume. A folder name that would merge with a source entry or another archive logs
@@ -250,6 +250,34 @@ the position was off every monitor and Windows placed the window. Every write lo
 something keeps changing; `settings_save_failed` (ERROR, `error`) leaves the previous file
 in place. No `settings_saved` after a restore means the restored queue's values were only
 shown, not remembered. Filter with `-Event 'settings_*' -Json`.
+
+Conversion tools (see [rust-engine.md](rust-engine.md#conversion-tools-and-first-run-setup)):
+the setup window logs `tools_setup_opened` (`reason`: `first_run`, `advanced` or
+`not_set_up`), one `tool_status` per check (`tool` `handbrake` or `sevenzip`, `status`
+`found`/`missing`/`broken`, `path`, `version`, `source` `override`/`app_managed`/`bundled`/
+`system`/`path`, `error`; WARN unless found) and `tools_setup_closed` (`result` `done` or
+`skipped`, the status of each tool, `skipped`, `downloading`). A path taken from Locate… or a
+download logs `tool_chosen` (`tool`, `path`, `source`); a loaded queue that takes it logs
+`tools_changed` (`from`, `to`, `state`).
+
+The HandBrakeCLI download logs `tool_download_started` (`version`, `url`, `from` > 0 when a
+partial file is resumed, `total`), `tool_download_progress` at 25, 50 and 75 % (`received`,
+`total`, `bytes_per_second`), `tool_download_retry` (WARN: `attempt`, `from`, `error`) when a
+connection failed and is resumed, `tool_download_finished` (`bytes`, `seconds`), then
+`tool_installed` (`version`, `path`). It ends instead with `tool_download_cancelled`
+(`received`; the `.part` file stays for the next try), `tool_hash_mismatch` (ERROR:
+`expected`, `actual`, `url`; the file was deleted and nothing ran) or `tool_download_failed`
+(ERROR: `error`, which also covers a zip refused for an unsafe path, a staged executable
+that does not report the pinned version, and a failed move into place). Filter with
+`-Event 'tool*' -Json`.
+
+At scan: `handbrake_tool_checked` (`path`, `videos`, `version`, `error`; ERROR when it
+failed) when the plan has videos, `archive_tool_checked` as above for archives. A failed
+check logs `tools_required` (WARN: `request_id`, `needs` with `tool`, `files`, `path`,
+`error`) and the scan waits for `tools_answered` (`answer` `retry`, `continue` or
+`cancel`). After Continue, `tool_skipped_at_scan` (WARN: `tool`, `path`, `error`, `failed`
+counting the jobs planned as "not set up"). Videos extracted from archives without a working
+HandBrakeCLI log `handbrake_missing_videos_failed` (WARN: `path`, `failed`, `error`).
 
 Fonts: each launch writes one `fonts_loaded` record with the Windows font `folder`, the
 fallback faces `loaded` (name, file, face index, bytes) and `read_ms`. It is WARN when a

@@ -1,6 +1,6 @@
 use batch_mover::{
     archive::{self, Archiver},
-    engine::{Command, Engine, Event},
+    engine::{Command, Engine, Event, HANDBRAKE_NOT_SET_UP, ToolAnswer},
     metadata,
     model::*,
     planner,
@@ -279,7 +279,7 @@ fn encode_clip(
     let config = Config {
         input,
         output: root.join("output"),
-        handbrake: "HandBrakeCLI".into(),
+        handbrake: handbrake(),
         sevenzip: "7z".into(),
         vault: "unused-vault.json".into(),
         preset,
@@ -391,6 +391,15 @@ fn ffprobe_tags(json: &serde_json::Value) -> (Option<String>, Option<String>) {
 
 fn ffprobe_dates(path: &Path) -> Option<(Option<String>, Option<String>)> {
     Some(ffprobe_tags(&ffprobe_json(path)?.unwrap()))
+}
+
+/// The HandBrakeCLI the real tests run: `BATCH_MOVER_HANDBRAKE` (e.g. the pinned release
+/// extracted somewhere), else `HandBrakeCLI` from PATH.
+/// `$env:BATCH_MOVER_HANDBRAKE = 'D:\HB\1.11.2\HandBrakeCLI.exe'; cargo test --test pipeline -- --ignored real_handbrake`
+fn handbrake() -> PathBuf {
+    std::env::var_os("BATCH_MOVER_HANDBRAKE")
+        .filter(|v| !v.is_empty())
+        .map_or_else(|| "HandBrakeCLI".into(), PathBuf::from)
 }
 
 fn bundled_preset() -> std::path::PathBuf {
@@ -543,6 +552,98 @@ fn real_handbrake_pipeline_without_creation_time_skips_the_restore() {
     );
 }
 
+/// Every preset in `config\` (the new NVENC format and the old `NVEC-28/35` files) is
+/// imported by the HandBrakeCLI under test and encodes a clip through the real pipeline,
+/// including the scan-time check of the tool.
+#[test]
+#[ignore]
+fn real_handbrake_pipeline_imports_every_bundled_preset() {
+    let presets: Vec<PathBuf> = fs::read_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("config"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| {
+            p.extension().is_some_and(|e| e == "json")
+                && !p
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with("archive_passwords")
+        })
+        .collect();
+    assert_eq!(presets.len(), 4, "{presets:?}");
+    for preset in presets {
+        let root = tempfile::tempdir().unwrap();
+        let (output, _, records) = encode_clip(root.path(), preset.clone(), None, false);
+        assert!(
+            fs::metadata(&output).unwrap().len() > 1000,
+            "{}",
+            preset.display()
+        );
+        assert_eq!(
+            record(&records, "handbrake_tool_checked")["error"],
+            serde_json::Value::Null
+        );
+        println!(
+            "{}: {} bytes",
+            preset.display(),
+            fs::metadata(&output).unwrap().len()
+        );
+    }
+}
+
+/// A scan with videos and no working HandBrakeCLI asks instead of failing; "Continue without
+/// videos" plans them as Failed and converts the image. Runs the real check on a path that
+/// does not exist, so it needs no HandBrakeCLI.
+#[test]
+fn a_scan_without_handbrake_asks_and_continues_without_the_videos() {
+    let root = tempfile::tempdir().unwrap();
+    let input = root.path().join("input");
+    fs::create_dir(&input).unwrap();
+    fs::write(input.join("clip.mp4"), b"not decoded: the job fails before").unwrap();
+    save_image(&input.join("photo.png"), 40, 30, [10, 20, 30]);
+    let output = root.path().join("output");
+    fs::create_dir(&output).unwrap();
+    let mut config = matrix_config(input, output, bundled_preset(), true, false, false);
+    config.handbrake = root.path().join("not installed").join("HandBrakeCLI.exe");
+    let engine = Engine::spawn(root.path().join("session.json"));
+    engine.commands.send(Command::Plan(config)).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let request_id = loop {
+        assert!(Instant::now() < deadline, "no question");
+        match engine.events.recv_timeout(Duration::from_secs(30)).unwrap() {
+            Event::ToolsRequired { request_id, needs } => {
+                assert_eq!(needs.len(), 1);
+                assert_eq!(needs[0].files, 1);
+                break request_id;
+            }
+            Event::Snapshot(s) => panic!("planned without asking: {:?}", s.state),
+            Event::Error(e) => panic!("{e}"),
+            _ => {}
+        }
+    };
+    assert!(
+        !root
+            .path()
+            .join("output")
+            .join(".batch-mover-temp")
+            .exists()
+    );
+    engine
+        .commands
+        .send(Command::AnswerTools {
+            request_id,
+            answer: ToolAnswer::Continue,
+        })
+        .unwrap();
+    let ready = wait_for(&engine, |s| s.state == BatchState::Ready);
+    let video = ready.jobs.iter().find(|j| j.kind == Kind::Video).unwrap();
+    assert_eq!(video.state, JobState::Failed(HANDBRAKE_NOT_SET_UP.into()));
+    engine.commands.send(Command::Resume).unwrap();
+    let finished = wait_for(&engine, |s| s.state == BatchState::Finished);
+    assert_eq!(finished.completed(), 1);
+    assert_eq!(finished.failed(), 1);
+}
+
 /// Compares the date reader with ffprobe, called as the engine called it before the reader
 /// replaced it, on every video below the folder in `BATCH_MOVER_DATE_PARITY_DIR` (phone
 /// videos, for example). Needs ffprobe on PATH or in `FFPROBE`; only reads the files.
@@ -648,7 +749,7 @@ fn real_handbrake_pipeline_reports_encode_progress() {
     let config = Config {
         input,
         output: root.path().join("output"),
-        handbrake: "HandBrakeCLI".into(),
+        handbrake: handbrake(),
         sevenzip: "7z".into(),
         vault: "unused-vault.json".into(),
         preset: std::path::Path::new(env!("CARGO_MANIFEST_DIR"))

@@ -33,11 +33,6 @@ Known issues to fix separately (not part of a milestone):
   **Video preset** field and the queue's **File details** (`\\?\E:\...\input\...`).
   The session config stores `input`, `output` and `preset` in that form. Display
   paths without the prefix; decide whether the stored form should change too.
-- HandBrakeCLI is not validated at scan time. Validate it when the batch has videos, by
-  running the tool before any folder is created (as 7-Zip is for archives), so a wrong
-  path does not surface only when the first job starts. (Images need no tool since the
-  Rust converter replaced Pillow, and the recording date none since it is restored in the
-  app; see [video-metadata.md](video-metadata.md).)
 - After **Edit setup** the closed queue still lists its jobs as Pending, the footer says
   "Ready to scan", and **Restore queue** silently brings back the settings the queue was
   scanned with, even if the sidebar now differs. Mark the list as a previous scan and warn
@@ -134,7 +129,8 @@ Next: toward an installable app (agreed order):
    presets; the app reads `config\NVENC 1080p30 35Q.json` as the default and falls back to its
    embedded copy). `archive_passwords.example.json` and `Complete.wav` are embedded and need
    not be shipped; never ship a filled `archive_passwords.json`. `bin\7z.exe` with
-   `bin\7z.dll` is bundled (found before Program Files and PATH; see item 4). The install folder
+   `bin\7z.dll` and 7-Zip's `License.txt` are bundled (found before Program Files and PATH;
+   see item 4). HandBrakeCLI is not shipped: setup downloads it into the data folder. The install folder
    may be read-only and needs no write permission. Uninstall should leave
    `%LOCALAPPDATA%\BatchMover` alone unless the user asks (settings, the queue, logs and the
    vault live there). Tool paths chosen in first-run setup (item 4) belong in `settings.json`
@@ -158,16 +154,87 @@ Next: toward an installable app (agreed order):
    runs. See [rust-engine.md](rust-engine.md#engine-loop-and-command-latency).
    Follow-up — done: JPEGs that zune-jpeg mis-decodes or refuses (e.g. separate scans) convert
    through jpeg-decoder; see [image-conversion.md](image-conversion.md#jpeg-decoders-and-layouts).
-4. **First-run setup.** Only HandBrakeCLI is still needed from outside the app: Python is
-   gone since item 3, and ffmpeg/ffprobe since the recording date is restored in the app
-   (milestone 3 follow-up, [video-metadata.md](video-metadata.md)). *(decision)* 7-Zip
-   (`bin\7z.exe`, `bin\7z.dll`) is bundled in the installer. HandBrakeCLI (GPL) is
-   downloaded at setup from the official release, a pinned version whose SHA-256 is checked
-   before it is used; an installed HandBrakeCLI that discovery finds is used instead. A path
-   the user chooses goes into `settings.json` as an override, as today.
+4. **First-run setup** — done. Only HandBrakeCLI is still needed from outside
+   the app: Python is gone since item 3, and ffmpeg/ffprobe since the recording date is
+   restored in the app (milestone 3 follow-up, [video-metadata.md](video-metadata.md)).
+   *(decision)* 7-Zip (`bin\7z.exe`, `bin\7z.dll`) is bundled in the installer. HandBrakeCLI
+   (GPL) is downloaded at setup from the official release, a pinned version whose SHA-256 is
+   checked before anything is extracted or run, into
+   `%LOCALAPPDATA%\BatchMover\tools\HandBrakeCLI\<version>\` (no admin rights, no conflict
+   with a system install). A path the user chooses goes into `settings.json` as an override,
+   as before. Details: [rust-engine.md](rust-engine.md#conversion-tools-and-first-run-setup).
+   - *Status model* (`src-rust/tools.rs`): per tool Found (path, version from a real
+     `--version` / `7z i`, source: chosen, app-managed, bundled, system, PATH), Missing or
+     Broken. Discovery order: user override > app-managed pinned HandBrakeCLI > other
+     app-managed versions > system install (Program Files, `%LOCALAPPDATA%\Programs`) > PATH;
+     for 7-Zip user override > bundled `bin\7z.exe` > system > PATH. Overrides are still
+     stored only when they differ from discovery (now without case on Windows).
+   - *Setup window* (`src-rust/ui/setup.rs`): opens at start while `settings.json` has no
+     `tools_setup` (so existing users see it once; on this machine both tools are Found and
+     Continue closes it), and from Advanced (Set up tools…) or the action bar. HandBrakeCLI
+     row: Download v1.11.2 (25.7 MB), Locate…, Skip; 7-Zip row: Locate… when missing.
+     Continue stores `tools_setup` `done` or `skipped`. *(deviation)* The key is
+     `tools_setup`, not `setup`, because `setup` already holds the sidebar choices.
+   - *Download* (`src-rust/download.rs`): ureq 3.5 with rustls/ring and webpki roots (no
+     OpenSSL, env proxy honoured, WinINET proxy not read), streamed to a `.part` file with
+     progress, Cancel, 20 s connect / 30 s read timeouts, three resumed retries; SHA-256
+     before the zip is opened; `zip` 9 with zlib-rs inflate, every entry name checked first,
+     only `HandBrakeCLI.exe` and `doc\` kept; the staged `--version` must report the pinned
+     version; atomic rename into place. Binary size: the release `batch-mover.exe` grew from
+     12,663,808 to 15,236,608 bytes (+2,572,800 bytes, about +20 %: rustls with ring and the webpki roots, ureq, zip with zlib-rs, sha2).
+   - *At scan* (`engine::tool_needs`): HandBrakeCLI is now checked when the plan has videos
+     (the former known issue), before any folder is created; a failing tool (HandBrakeCLI or
+     7-Zip) asks instead of refusing: Download/Locate… (scan again with the new path),
+     Continue without videos/archives (planned Failed as "not set up"; Retry failed takes
+     them once the tool works), Cancel. *(decision)* Archives without 7-Zip are Failed
+     archive items (`ToolMissing`), not ordinary files, so the reserved folder name and Retry
+     keep working and an archive is never published as a file while Auto-extract is on.
+   - *Pinned release:* HandBrakeCLI **1.11.2**, the newest stable release (2026-06-07;
+     `gh api repos/HandBrake/HandBrake/releases/latest`). Asset
+     `https://github.com/HandBrake/HandBrake/releases/download/1.11.2/HandBrakeCLI-1.11.2-win-x86_64.zip`,
+     25,721,458 bytes, SHA-256
+     `80bfe8d5f5d11cc3ef76b834add3ed4e82dee6523ffeb435c283f88b1a21f09d`. Source of the hash:
+     the official list at <https://handbrake.fr/checksums.php>; GitHub's asset digest is the
+     same value. An ARM64 asset exists (`HandBrakeCLI-1.11.2-win-aarch64.zip`, 19,316,730
+     bytes, `708ac040bf1ca41d46dbe5f355b588863d60366a67072a974e6829c314ac060d`) and is pinned
+     for an `aarch64` build (untested here). With 1.11.2 all `real_handbrake` tests pass,
+     including the new one that encodes with each of the four presets in `config\` (the
+     NVENC presets and the old-format `NVEC-28`/`NVEC-35`). The zip holds `HandBrakeCLI.exe`
+     and `doc\` (`AUTHORS.markdown`, `COPYING`, `LICENSE`, `NEWS.markdown`, `README.markdown`,
+     `THANKS.markdown`).
+   - *Bumping the pin:* take the newest stable release from
+     `gh api repos/HandBrake/HandBrake/releases/latest` (asset `HandBrakeCLI-<v>-win-x86_64.zip`
+     and `-win-aarch64.zip`), copy each SHA-256 from <https://handbrake.fr/checksums.php> and
+     compare it with GitHub's asset digest, and set `version`, `file`, `url`, `sha256` and
+     `size` in `tools::HANDBRAKE_X64` / `HANDBRAKE_ARM64`. Then download the asset, check its
+     hash, extract it and run `cargo test --test pipeline -- --ignored real_handbrake` with
+     `BATCH_MOVER_HANDBRAKE` pointing at it (all four presets must import), and
+     `cargo test --lib -- --ignored real_handbrake_download`. Users who downloaded the old
+     pin keep using it (app-managed versions are found newest first) until setup downloads
+     the new one; the old folder is not removed.
+   - Tests: `tools.rs` (discovery order for both tools in isolated folders, sources, status
+     with a fake check, versions parsed from real output, batch-file stand-ins for the real
+     check), `download.rs` (a local HTTP server: install with progress, resume after a drop,
+     restart without range support, resume of an earlier `.part`, 503 retried and 404 not,
+     truncated bodies, cancel, hash mismatch with nothing extracted or run, `../`, `/`, `C:`
+     and missing-executable zips refused, a staged executable that fails its check, atomic
+     replacement of a folder; one opt-in real download), `settings.rs` (flag absent in older
+     files, written at once, unknown value tolerated), `engine.rs` (the question for videos
+     and for archives, Cancel creates nothing, Retry with a located path, Continue plans them
+     Failed, Retry before Start, a video failing without the tool, SetTools then Retry
+     converting the video through a batch-file HandBrakeCLI, archives re-extracted after
+     7-Zip works, extracted videos failed with a notice), `ui/setup.rs` (question wording,
+     row actions, how setup closes), `tests-rust/pipeline.rs` (the question and Continue
+     through the real engine; every bundled preset with the real HandBrakeCLI). GUI (scratch
+     harness on a copy of `ui::App`, temporary `LOCALAPPDATA`, HandBrakeCLI hidden from
+     discovery): first-run window with HandBrakeCLI missing, a real download from GitHub with
+     progress, the installed row, the question at scan, Continue without videos, Set up tools
+     from the action bar, a second real download and Retry failed converting both videos.
 5. **Installer package.** Per-user install under `%LOCALAPPDATA%\Programs` without admin
    rights (e.g. Inno Setup). No Python runtime, ffmpeg or ffprobe has to be installed or
-   bundled. The root `install.bat` belongs to the legacy Python app (Python packages,
+   bundled. Ship `bin\7z.exe`, `bin\7z.dll` and 7-Zip's `License.txt` (its GNU LGPL and
+   unRAR notice); not HandBrakeCLI, which first-run setup downloads (item 4). Uninstall
+   should leave `%LOCALAPPDATA%\BatchMover\tools` with the rest of the data folder. The root `install.bat` belongs to the legacy Python app (Python packages,
    UnRAR, HandBrakeCLI and ffmpeg for `src\convert_video.py`) and is not the installer.
 
 Candidate, not scheduled: pause a running encode in place through HandBrakeCLI's
