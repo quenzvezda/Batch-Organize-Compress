@@ -3,7 +3,7 @@ use batch_mover::{
     groups::{self, Activity, Filter, Group, GroupKind, Navigation, Overview, Status},
     model::*,
     power::PendingShutdown,
-    runtime::Locations,
+    runtime::{self, Locations},
     session,
     settings::{self, Remembered, Sections},
     vault,
@@ -146,6 +146,9 @@ impl VaultView {
         self.exists = Path::new(path).is_file();
         self.loaded = if path.is_empty() {
             Err("Choose the password vault file under Advanced · conversion tools.".to_owned())
+        } else if !Path::new(path).is_absolute() {
+            // It would be written into the working folder, which may be the app's own.
+            Err("Enter the full path of the password vault, such as C:\\Users\\…\\archive_passwords.json.".to_owned())
         } else {
             vault::load(Path::new(path))
                 .map(|passwords| passwords.len())
@@ -176,6 +179,11 @@ fn passwords(count: usize) -> String {
 pub struct App {
     engine: Engine,
     checkpoint: PathBuf,
+    /// The bundled presets folder beside the app, where Preset Browse starts.
+    presets: PathBuf,
+    /// The former default vault beside the app (`vault::legacy_path`). A restored queue
+    /// that recorded it uses the copy in the data folder instead, once that exists.
+    legacy_vault: PathBuf,
     batch: Option<Session>,
     input: String,
     output: String,
@@ -280,14 +288,21 @@ impl App {
         let defaults = settings::Defaults::from_locations(&locations);
         let setup = &loaded.settings.setup;
         let paths = setup.resolve(&defaults);
+        let migrated = locations.migrations.iter().map(runtime::Migration::notice);
         let notices: Vec<String> = [loaded.notice(), paths.notice()]
             .into_iter()
             .flatten()
+            .chain(migrated)
             .collect();
-        let notice = (!notices.is_empty()).then(|| (notices.join(" "), loaded.problem.is_some()));
+        let failed = locations.migrations.iter().any(|m| m.error.is_some());
+        let notice =
+            (!notices.is_empty()).then(|| (notices.join(" "), loaded.problem.is_some() || failed));
+        log_locations(&engine, &locations);
         log_settings_loaded(&engine, &loaded, &paths);
         let mut app = Self {
             engine,
+            presets: locations.presets.clone(),
+            legacy_vault: vault::legacy_path(&locations.root),
             checkpoint: locations.checkpoint,
             batch: None,
             input: paths.input.display().to_string(),
@@ -716,7 +731,21 @@ impl App {
     }
     fn restore(&mut self) {
         match session::load(&self.checkpoint) {
-            Ok(batch) => self.send(Command::Start(batch)),
+            Ok(mut batch) => {
+                if let Some(vault) = restored_vault(
+                    &batch.config.vault,
+                    &self.legacy_vault,
+                    &self.defaults.vault,
+                ) {
+                    let _ = self.engine.commands.send(Command::Log {
+                        level: "INFO",
+                        event: "restored_vault_mapped",
+                        data: serde_json::json!({"from": batch.config.vault, "to": vault}),
+                    });
+                    batch.config.vault = vault;
+                }
+                self.send(Command::Start(batch))
+            }
             Err(error) => self.notice = Some((format!("{error:#}"), true)),
         }
     }
@@ -979,7 +1008,7 @@ impl App {
                                         ui,
                                         "Video preset",
                                         &mut self.preset,
-                                        PathPicker::Preset,
+                                        PathPicker::Preset(self.presets.clone()),
                                         self.preset_name.1.clone(),
                                     );
                                 });
@@ -2476,6 +2505,33 @@ fn current_window(ctx: &egui::Context, last: Option<settings::Window>) -> Option
 
 /// One `settings_loaded` record per launch, after `settings_corrupt` when the file was set
 /// aside. Paths only; settings hold no secrets.
+/// The vault a restored queue uses instead of the one it recorded: a queue scanned before
+/// installer-ready paths with the default vault beside the app (`legacy`) uses its copy in
+/// the data folder (`default`) once that exists, so a password added while the queue is
+/// shown lands where new scans read it. `None` keeps the recorded vault.
+fn restored_vault(recorded: &Path, legacy: &Path, default: &Path) -> Option<PathBuf> {
+    let recorded = settings::plain(&recorded.to_string_lossy());
+    (recorded == legacy && default != legacy && default.is_file()).then(|| default.to_path_buf())
+}
+/// Where this launch reads and writes, and the one-time copies from former locations.
+fn log_locations(engine: &Engine, l: &Locations) {
+    let _ = engine.commands.send(Command::Log {
+        level: "INFO",
+        event: "app_locations",
+        data: serde_json::json!({
+            "root": l.root, "development": l.development, "data": l.data,
+            "checkpoint": l.checkpoint, "settings": l.settings, "vault": l.vault,
+            "presets": l.presets, "preset": l.preset,
+        }),
+    });
+    for m in &l.migrations {
+        let _ = engine.commands.send(Command::Log {
+            level: if m.error.is_some() { "WARN" } else { "INFO" },
+            event: m.event(),
+            data: serde_json::json!({"from": m.from, "to": m.to, "error": m.error}),
+        });
+    }
+}
 fn log_settings_loaded(engine: &Engine, loaded: &settings::Loaded, paths: &settings::Paths) {
     let s = &loaded.settings.setup;
     let overrides: Vec<&str> = [
@@ -2639,7 +2695,8 @@ const RETRY_ARCHIVES_TIP: &str = "Extract the failed archives again, without a p
 const RETRY_LATE_TIP: &str = "Queue the failed jobs again. Failed archives are extracted first, without a password and then with each vault password; their files join the queue in their own folder. Resume to run them.";
 const ADD_PASSWORD_TIP: &str =
     "Add a password to the vault. Use Retry failed afterwards for archives that need it.";
-const VAULT_NEW_HINT: &str = "Not created yet. Adding a password creates it, from archive_passwords.example.json beside it when present.";
+const VAULT_NEW_HINT: &str =
+    "Not created yet. Adding a password creates it, starting from an empty list.";
 const VAULT_SHARE_HINT: &str =
     r"To share the Python app's vault, choose its config\archive_passwords.json.";
 const AUTO_EXTRACT_TIP: &str = "Before planning, extract each archive directly in the source folder (not in subfolders) into the temporary workspace. Its files go to a folder named after the archive, which counts as a parent album for Re-organize and Rename; the archive itself is not copied. Needs 7-Zip. Encrypted archives are tried without a password, then with each password under Archive passwords.";
@@ -2923,7 +2980,9 @@ fn metric(ui: &mut egui::Ui, label: &str, value: usize, color: Color32) {
 }
 enum PathPicker {
     Folder,
-    Preset,
+    /// A HandBrake preset; Browse starts in this bundled presets folder unless the field
+    /// names an existing file elsewhere.
+    Preset(PathBuf),
     Executable,
     /// An existing password vault, such as the legacy app's.
     Vault,
@@ -3018,13 +3077,20 @@ fn path_field_named(
                 let mut dialog = rfd::FileDialog::new().set_title(label);
                 // Existing folders open at themselves; preset/executable files open
                 // at their parent. For a new destination, use its closest existing ancestor.
-                if let Some(directory) = Path::new(value.as_str()).ancestors().find(|p| p.is_dir())
-                {
+                // A preset that does not exist (or none) opens the bundled presets.
+                let field = Path::new(value.trim());
+                let directory = match &kind {
+                    PathPicker::Preset(bundled) if !field.is_file() && bundled.is_dir() => {
+                        Some(bundled.as_path())
+                    }
+                    _ => field.ancestors().find(|p| p.is_dir()),
+                };
+                if let Some(directory) = directory {
                     dialog = dialog.set_directory(directory);
                 }
                 let selected = match kind {
                     PathPicker::Folder => dialog.pick_folder(),
-                    PathPicker::Preset => {
+                    PathPicker::Preset(_) => {
                         dialog.add_filter("HandBrake preset", &["json"]).pick_file()
                     }
                     PathPicker::Executable => dialog.add_filter("Executable", &["exe"]).pick_file(),
@@ -3366,6 +3432,31 @@ fn job_label(job: &Job) -> (&'static str, Color32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_restored_queue_with_the_former_default_vault_uses_its_copy() {
+        let temp = tempfile::tempdir().unwrap();
+        let legacy = temp.path().join("app").join("config").join(vault::FILE);
+        let default = temp.path().join("data").join(vault::FILE);
+        // Not copied (yet): the recorded vault stays.
+        assert_eq!(restored_vault(&legacy, &legacy, &default), None);
+        std::fs::create_dir_all(default.parent().unwrap()).unwrap();
+        std::fs::write(&default, b"{}").unwrap();
+        assert_eq!(
+            restored_vault(&legacy, &legacy, &default),
+            Some(default.clone())
+        );
+        // Also as the checkpoint may record it, with the extended-length prefix.
+        let prefixed = PathBuf::from(format!(r"\\?\{}", legacy.display()));
+        assert_eq!(
+            restored_vault(&prefixed, &legacy, &default),
+            Some(default.clone())
+        );
+        // Any other vault, such as the Python app's, is kept.
+        let other = temp.path().join("python").join(vault::FILE);
+        assert_eq!(restored_vault(&other, &legacy, &default), None);
+        // A failed copy leaves the former default as the default: nothing to map.
+        assert_eq!(restored_vault(&legacy, &legacy, &legacy), None);
+    }
     use batch_mover::groups::media;
 
     #[test]

@@ -24,7 +24,8 @@ pub struct Config {
     #[serde(default = "crate::runtime::sevenzip")]
     pub sevenzip: PathBuf,
     /// The archive password vault (`vault`), read when an archive needs a password. Not a
-    /// secret itself. Sessions written before the vault load with the default beside the app.
+    /// secret itself. Sessions written before the vault load with the default vault in the
+    /// application data folder.
     #[serde(default = "crate::runtime::vault")]
     pub vault: PathBuf,
     pub preset: PathBuf,
@@ -468,11 +469,13 @@ mod tests {
         assert!(!session.extracting);
         assert!(!session.config.auto_extract); // Keeps its meaning: no extraction.
         assert!(session.config.sevenzip.to_string_lossy().contains("7z"));
+        // The default vault in the application data folder.
+        assert_eq!(session.config.vault, crate::runtime::vault());
         assert!(
             session
                 .config
                 .vault
-                .ends_with("config/archive_passwords.json")
+                .ends_with("BatchMover/archive_passwords.json")
         );
         let job = &session.jobs[0];
         assert_eq!((job.archive, job.failure, job.attempts), (None, None, 0));

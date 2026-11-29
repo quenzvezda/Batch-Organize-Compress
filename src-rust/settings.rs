@@ -60,9 +60,10 @@ impl Default for Settings {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Setup {
-    /// The last source folder; `None` is `input` beside the app.
+    /// The last source folder; `None` is the default: `input` in a development checkout,
+    /// empty (the user chooses) for an installed copy (`runtime::Locations::input`).
     pub input: Option<PathBuf>,
-    /// The last destination folder; `None` is `output` beside the app.
+    /// The last destination folder; `None` is the default, as for `input`.
     pub output: Option<PathBuf>,
     pub convert: bool,
     pub auto_extract: bool,
@@ -77,7 +78,9 @@ pub struct Setup {
     /// The shutdown delay. The shutdown checkbox itself is never remembered.
     pub shutdown_delay_minutes: u32,
     pub parallel: Parallel,
-    /// A password vault other than the default one; `None` uses the default.
+    /// A password vault other than the default one; `None` uses the default, which is
+    /// `archive_passwords.json` in the data folder (before installer-ready paths:
+    /// `config\archive_passwords.json` beside the app, copied over once, see `vault::migrate`).
     pub vault: Option<PathBuf>,
     pub tools: Tools,
 }
@@ -227,8 +230,8 @@ impl Settings {
     }
 }
 
-/// Where the paths come from when nothing overrides them: discovery and the folders beside
-/// the app.
+/// Where the paths come from when nothing overrides them: discovery, the data folder (vault)
+/// and, in a development checkout, the folders beside it.
 #[derive(Debug, Clone)]
 pub struct Defaults {
     pub input: PathBuf,
@@ -243,8 +246,8 @@ pub struct Defaults {
 impl Defaults {
     pub fn from_locations(l: &crate::runtime::Locations) -> Self {
         Self {
-            input: l.root.join("input"),
-            output: l.root.join("output"),
+            input: l.input.clone(),
+            output: l.output.clone(),
             preset: l.preset.clone(),
             vault: l.vault.clone(),
             handbrake: l.handbrake.clone(),

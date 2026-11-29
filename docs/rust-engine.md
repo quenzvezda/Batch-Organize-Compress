@@ -47,34 +47,84 @@ rejected before conversion; non-conflicting files in an existing output are kept
 Missing/unavailable drives, invalid Windows names, input/output file paths, blocked
 subfolder ancestors and linked output subfolders escaping the destination are rejected.
 
-Defaults are relative to the running executable. Cargo development builds detect
-their checkout at runtime. If no adjacent preset exists, an embedded default is
-written to `%LOCALAPPDATA%\BatchMover`. HandBrakeCLI, ffprobe and ffmpeg must be
-installed separately. This is a compiled application, not yet an installer bundling all
-external media tools. The sidebar starts with the choices of the last session, see
-[Remembered settings](#remembered-settings).
+The app only reads beside its executable (bundled presets, an optional bundled 7-Zip);
+everything it writes goes to the application data folder, the output folder or the system
+temp folder, so it also runs from a read-only install folder. See
+[Data locations](#data-locations). Cargo development builds detect their checkout at
+runtime. HandBrakeCLI, ffprobe and ffmpeg must be installed separately. This is a compiled
+application, not yet an installer bundling all external media tools. The sidebar starts
+with the choices of the last session, see [Remembered settings](#remembered-settings).
+
+## Data locations
+
+`runtime::discover` resolves the locations once at startup and logs them as
+`app_locations`. *App folder* is the executable's folder, or the checkout for `cargo run`
+(`target\debug`/`target\release` below a `Cargo.toml`). A *development checkout* is an app
+folder with a `Cargo.toml`, which includes `Batch Mover.exe` built into the checkout. The
+*data folder* is `%LOCALAPPDATA%\BatchMover` (else `$XDG_DATA_HOME/BatchMover`); without
+either variable the app does not start, rather than writing beside itself.
+
+| What | Installed copy | Development checkout | Access |
+| --- | --- | --- | --- |
+| `settings.json` (and `settings.json.bad` copies) | data folder | data folder | read/write |
+| Checkpoint `rust-session.json`, its `rust-session.lock`, `pending-shutdown.json` | data folder | data folder (an older `sessions\rust-session.json` is copied there once) | read/write |
+| Diagnostic logs `logs\*.jsonl` | `logs` beside the checkpoint: data folder | data folder | write |
+| Default password vault `archive_passwords.json` | data folder (an older `config\archive_passwords.json` beside the app is copied there once) | same | read/write |
+| A vault chosen under Advanced | where the user chose it | same | read/write |
+| Bundled video presets `config\*.json` | app folder; **Video preset** Browse starts there | checkout `config` | read only |
+| Fallback preset `default-video-preset.json` (embedded copy, only when `config\NVENC 1080p30 35Q.json` is missing) | data folder | data folder | written once |
+| Vault template | embedded (`config\archive_passwords.example.json` at build time) | same | — |
+| Completion sound | embedded (`src\Complete.wav` at build time) | same | — |
+| Bundled `bin\7z.exe` (optional, before Program Files and PATH) | app folder | checkout `bin` | read/run |
+| Default source and destination (no remembered folder) | empty: the user chooses | `input` and `output` in the checkout | — |
+| Output files and empty folders | the destination folder | same | write |
+| Staging and extraction workspace `.batch-mover-temp\<batch>` | beside the destination (its parent folder) | same | write, removed after success |
+| 7-Zip check archive | a temporary folder in the system temp folder | same | write, removed |
+
+Writes are atomic where a file is replaced (settings, checkpoint, vault: a flushed
+temporary file in the same folder, then renamed). A relative vault path is refused, because
+it would be written into the working folder, which can be the app folder.
+
+**One-time copies at startup.** Both keep the original, log the paths only, and show a notice
+in the action bar once (the copy exists afterwards):
+
+- *Vault.* When `settings.json` names no vault (`setup.vault` is `null`, the default), the
+  data folder has no `archive_passwords.json` yet, and the former default
+  `config\archive_passwords.json` beside the app exists, its bytes are copied to the data
+  folder (`vault::migrate`; a temporary file that never replaces an existing vault). A
+  vault chosen in the settings (for example the Python app's) is left alone: nothing is
+  copied and it stays in use. `null` keeps meaning "the default", which is now the data
+  folder. When the copy fails, the notice says so, the former file stays the default for
+  that launch (its passwords are still tried) and the copy is tried again at the next start.
+  A queue restored from a checkpoint that recorded the former default uses the copy instead
+  (`restored_vault_mapped`), so a password added while it is shown lands where new scans
+  read it.
+- *Checkpoint.* Earlier builds used `sessions\rust-session.json` of a development checkout
+  while one existed. That special case is gone; one existing there is copied to the data
+  folder once when the data folder has none, and the data folder's checkpoint is used from
+  then on. When that copy fails, the old checkpoint (with its lock and logs beside it) is
+  used for that launch. A `pending-shutdown.json` and logs under `sessions` are not copied.
 
 ## Remembered settings
 
 `settings.json` in the application data folder holds the sidebar choices as defaults for
-the next scan (`src-rust/settings.rs`). The folder is the one `runtime::discover` already
-uses: `%LOCALAPPDATA%\BatchMover` (else `XDG_DATA_HOME`, else beside the app). The file
-lands there for an installed copy, for `Batch Mover.exe` in the checkout and for
-`cargo run` alike, also when a development checkpoint under `sessions` is in use: the
-checkpoint follows the legacy development folder only while one exists there, and settings
-should not move between launches when it disappears. A development build and an installed
-copy of the same Windows user therefore share one settings file.
+the next scan (`src-rust/settings.rs`). The folder is the one `runtime::discover` uses for
+every file it writes: `%LOCALAPPDATA%\BatchMover` (else `XDG_DATA_HOME`; see
+[Data locations](#data-locations)). The file lands there for an installed copy, for
+`Batch Mover.exe` in the checkout and for `cargo run` alike. A development build and an
+installed copy of the same Windows user therefore share one settings file, one checkpoint
+and one default vault; the checkpoint lock keeps two copies from owning the queue at once.
 
 **Fields** (`version` 1):
 
 | Key | Remembered |
 | --- | --- |
-| `setup.input`, `setup.output` | Last source and destination folders, without a `\\?\` prefix; `null` is `input`/`output` beside the app. |
+| `setup.input`, `setup.output` | Last source and destination folders, without a `\\?\` prefix; `null` is the default: `input`/`output` in a development checkout, an empty field (the user chooses) for an installed copy. |
 | `setup.convert`, `auto_extract`, `quality`, `resolution`, `reorganize`, `rename`, `keep_modified_time` | As in the sidebar. |
 | `setup.sound` | `enabled` and `repeats` of the completion sound. |
 | `setup.shutdown_delay_minutes` | Only the delay. The **Shut down when finished** checkbox is never stored and always starts off, so a later batch cannot power the PC off by surprise. |
 | `setup.parallel` | `"Auto"` or `{"Fixed": n}`. |
-| `setup.preset`, `setup.vault`, `setup.tools.{handbrake,ffprobe,ffmpeg,sevenzip}` | Only a path the user chose instead of the default or the discovered tool; `null` means discovery and the defaults still apply (a newly installed tool, item 2's new default locations). |
+| `setup.preset`, `setup.vault`, `setup.tools.{handbrake,ffprobe,ffmpeg,sevenzip}` | Only a path the user chose instead of the default or the discovered tool; `null` means discovery and the defaults still apply (a newly installed tool, the vault in the data folder). |
 | `window` | `x`, `y`: outer top-left corner in physical pixels; `width`, `height`: inner size in points; `maximized`. |
 | `sections` | Which collapsible sections are open: `completion_sound`, `shutdown`, `parallel_images`, `archive_passwords`, `advanced`. |
 
@@ -163,8 +213,9 @@ dropdown.
   process group if the owning host exits. There is still a short spawn-to-assignment
   window; this first version does not claim atomic process creation/assignment.
 - The checkpoint is `%LOCALAPPDATA%\BatchMover\rust-session.json`, separate from
-  legacy Python sessions. An existing checkout `sessions/rust-session.json` is
-  retained for compatibility. Each write flushes a temporary file and replaces the
+  legacy Python sessions, for development checkouts too (an older checkout
+  `sessions/rust-session.json` is copied there once, see [Data locations](#data-locations)).
+  Each write flushes a temporary file and replaces the
   checkpoint; during steady progress it is written at most once a second, state changes at
   once (see [Checkpoints](#checkpoints)). Interrupted jobs restart from their beginning.
   Completed jobs remain completed.
@@ -558,8 +609,10 @@ legacy did; only Password required moves on to the next one, and the first succe
 the attempts. The password goes to 7-Zip's stdin, never on its command line, so it is not
 in the process list or the logs. When none works the archive fails as "Password required —
 none of N vault passwords worked". The vault is the legacy `{"passwords": [...]}` file,
-by default `config\archive_passwords.json` beside the app; **Archive password vault (JSON)**
-under **Advanced** can point at the Python app's file to share it during the migration.
+by default `archive_passwords.json` in the data folder (copied once from the former
+default `config\archive_passwords.json` beside the app, see
+[Data locations](#data-locations)); **Archive password vault (JSON)** under **Advanced** can
+point at the Python app's file to share it during the migration.
 The **🔑 Archive passwords** section of the Archives card lists the entries masked, adds
 (masked input with a show toggle) and removes (with confirmation), also while a queue
 exists. Adding a password retries nothing by itself; a password that worked is tried first

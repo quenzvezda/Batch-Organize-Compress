@@ -78,9 +78,66 @@ Next: toward an installable app (agreed order):
    in the setup column) could scroll the column away, through egui's drag-to-scroll; the
    setup column and queue lists now scroll by wheel and scroll bar only. See
    [rust-engine.md](rust-engine.md#remembered-settings).
-2. **Installer-ready default paths.** Move the vault and preset defaults (now under
-   `<app>\config\`) and the checkpoint to `%LOCALAPPDATA%\BatchMover`, because an
-   installed app folder is read-only.
+2. **Installer-ready default paths** — done (not committed yet). The app writes nothing
+   beside its executable: settings, the checkpoint with its lock and `pending-shutdown.json`,
+   logs, the default vault and the fallback preset are in `%LOCALAPPDATA%\BatchMover`;
+   batches write only to the destination, its `.batch-mover-temp` workspace and the system
+   temp folder. Every write path and where it goes: the table in
+   [rust-engine.md](rust-engine.md#data-locations).
+   - *Vault:* the default is `%LOCALAPPDATA%\BatchMover\archive_passwords.json`, created from
+     the embedded `config\archive_passwords.example.json` (no template file beside it). At
+     startup, when `settings.json` names no vault, the new default is missing and the former
+     default `<app>\config\archive_passwords.json` exists, its bytes are copied over
+     atomically, the original is kept, `vault_migrated` is logged (paths only) and a notice
+     shows once. A vault chosen in the settings (this machine: the Python app's) is left
+     alone; `null` keeps meaning "the default", now the data folder. *(decision)* When the
+     copy fails, the former file stays the default for that launch (its passwords are still
+     tried; adding one may fail in a read-only folder), a notice says so and the copy is
+     retried at the next start. A queue restored from a checkpoint that recorded the former
+     default uses the copy (`restored_vault_mapped`). A relative vault path is refused: it
+     would be written into the working folder.
+   - *Presets:* still read from `<app>\config\` (read-only is fine); the embedded fallback
+     copy stays in the data folder. **Video preset** Browse starts in `<app>\config` unless
+     the field names an existing preset elsewhere.
+   - *Checkpoint:* always `%LOCALAPPDATA%\BatchMover\rust-session.json`, lock beside it.
+     *(decision)* The development special case (`sessions\rust-session.json` while one
+     existed) is removed rather than kept for checkouts: settings were already in the data
+     folder, so a checkout split its state between two folders, logs followed the checkpoint
+     into `sessions`, and the choice depended on a file existing. An existing one is copied to
+     the data folder once (`checkpoint_migrated`, notice), when that has none; a failed copy
+     uses the old one for that launch. Logs and `pending-shutdown.json` under `sessions` are not
+     copied. `scripts\query-logs.ps1` now always defaults to the data folder's `logs`.
+   - *Default folders:* without remembered folders a development checkout keeps
+     `<checkout>\input`/`output`; an installed copy starts with both fields empty and the
+     existing "Choose your folders, then scan to preview the batch." *(decision)* Empty
+     rather than Pictures: the app takes videos and archives as well as photos, and a
+     prefilled Pictures would make Scan read (and Auto-extract unpack) a large personal folder
+     the user never picked. Remembered folders are unaffected.
+   - The data folder comes from `LOCALAPPDATA` (else `XDG_DATA_HOME`); without either the app
+     reports an error instead of falling back to its own folder.
+   - Tests: `vault.rs` (copy once, override untouched, existing default untouched, failure
+     reported and original kept, no temporary file, creation from the embedded template only,
+     relative paths refused), `runtime.rs` (an installed copy writes nothing under its folder,
+     checked by a tree snapshot after creating the lock, logs and a vault; fallback preset in
+     the data folder; default folders for a checkout and an installed copy; checkpoint copied
+     once and the old one used when that fails; vault copy and failure through `Locations`),
+     `ui.rs` (`restored_vault`). Read-only install check (scratch, not in the repo): the
+     release exe, `config\*.json` and a fixture old vault in a folder the user may not write
+     to (deny ACL plus read-only files), a temporary `LOCALAPPDATA`; the real exe started and
+     closed twice, and between them a harness running the real `ui::App` from that folder
+     scanned an image, a text file and a password zip, converted, added a vault password,
+     retried, changed Convert and the destination, closed, reopened and copied a batch.
+     The folder tree was byte-identical afterwards.
+
+   For items 4 and 5: the installer must ship `Batch Mover.exe` and `config\*.json` (the four
+   presets; the app reads `config\NVENC 1080p30 35Q.json` as the default and falls back to its
+   embedded copy). `archive_passwords.example.json` and `Complete.wav` are embedded and need
+   not be shipped; never ship a filled `archive_passwords.json`. Optional:
+   `bin\7z.exe` with `bin\7z.dll` (found before Program Files and PATH). The install folder
+   may be read-only and needs no write permission. Uninstall should leave
+   `%LOCALAPPDATA%\BatchMover` alone unless the user asks (settings, the queue, logs and the
+   vault live there). Tool paths chosen in first-run setup (item 4) belong in `settings.json`
+   as overrides, as today.
 3. **Research a Rust replacement for the Pillow worker** — done. Images are
    converted in the app by `src-rust/image_convert.rs` (`image` + zune-jpeg decoding,
    Pillow `thumbnail` semantics on fast_image_resize, jpeg-encoder with a lossless Huffman
@@ -844,15 +901,16 @@ Retry failed for archives after Start. Decisions taken with the user are marked
   renamed over the vault), written as `json.dump(…, indent=2, ensure_ascii=False)` writes
   it, so both apps can read and write one file. Other keys are dropped on save, as legacy
   does.
-- Created when a password is added and the file is missing, from
-  `archive_passwords.example.json` beside it (legacy `<name>.example<ext>`), else the
-  skeleton `{"passwords": []}` (`vault::ensure`). A broken template is refused instead of
-  becoming the vault. Reading never creates the file: a missing vault is an empty vault.
+- Created when a password is added and the file is missing (`vault::ensure`). Round 2
+  copied `archive_passwords.example.json` beside it (legacy `<name>.example<ext>`), else the
+  skeleton `{"passwords": []}`; since roadmap item 2 the template is embedded in the
+  executable. Reading never creates the file: a missing vault is an empty vault.
 - Location: `Config.vault`, **Archive password vault (JSON)** under **Advanced ·
   conversion tools**, locked with the setup like the other paths *(decision)*. The default
-  is `<app root>\config\archive_passwords.json` (for the Rust worktree its own `config/`,
-  which `.gitignore` already covers). Sessions written before round 2 load with that
-  default. During the migration, point it at the Python app's vault to share it, for
+  was `<app root>\config\archive_passwords.json` (for the Rust worktree its own `config/`,
+  which `.gitignore` already covers); since roadmap item 2 it is
+  `%LOCALAPPDATA%\BatchMover\archive_passwords.json`, copied once from the former default.
+  Sessions written before round 2 load with the current default. During the migration, point it at the Python app's vault to share it, for
   example `E:\Batch Rename - Mover\config\archive_passwords.json`; the field's note says so.
 - Validation (`vault::load`): a folder, an unreadable file, text that is not UTF-8, JSON
   that does not parse, a value that is not an object with a `"passwords"` list, or an entry

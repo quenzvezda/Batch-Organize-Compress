@@ -4,7 +4,8 @@
 > and `src/main.py`. The Rust app extracts with 7-Zip into the batch workspace and plans
 > afterwards. It reads and writes the same vault format (`{"passwords": [...]}`) and tries
 > passwords in the same order (none, then the vault in list order), passing them on 7-Zip's
-> stdin. Its vault defaults to its own `config\archive_passwords.json` and can point at this
+> stdin. Its vault defaults to `%LOCALAPPDATA%\BatchMover\archive_passwords.json` (copied
+> once from its own `config\archive_passwords.json` when that exists) and can point at this
 > app's file to share it. Its behavior, the verified 7-Zip results and the divergences from
 > this page are in
 > [porting-milestones.md](porting-milestones.md#6-auto-extract-archives-and-password-vault--done)

@@ -7,7 +7,7 @@ use batch_mover::{runtime, settings};
 use eframe::egui;
 
 fn main() -> eframe::Result {
-    let locations = match runtime::discover() {
+    let mut locations = match runtime::discover() {
         Ok(locations) => locations,
         Err(error) => {
             rfd::MessageDialog::new()
@@ -21,6 +21,9 @@ fn main() -> eframe::Result {
     // Read before the window exists: it opens with the remembered size. The remembered
     // position is checked against the monitors and applied on the first frame (`ui`).
     let loaded = settings::load(&locations.settings);
+    // The former default vault beside the app is copied to the data folder once, unless the
+    // user chose a vault of their own (an installed app folder is read-only).
+    locations.migrate_vault(loaded.settings.setup.vault.is_some());
     eframe::run_native(
         "Batch Mover",
         eframe::NativeOptions {

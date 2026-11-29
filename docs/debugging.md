@@ -30,9 +30,26 @@ alone: use `job_started`, `conversion_staged` and `output_published` events.
 ## Log location and schema
 
 Use **Open logs** in the GUI. Logs are in a `logs` folder beside the active Rust
-checkpoint: normally `%LOCALAPPDATA%\BatchMover\logs`; an existing development
-checkpoint under `sessions` uses `sessions\logs` instead. The directory is also
-recorded in `engine_started`.
+checkpoint: `%LOCALAPPDATA%\BatchMover\logs`, for installed copies and development
+checkouts alike (`scripts\query-logs.ps1` reads that folder by default). Only when the
+one-time copy of an older development checkpoint failed does that launch use
+`sessions\logs` of the checkout. The directory is also recorded in `engine_started`.
+Logs written under `sessions\logs` by earlier builds stay there; pass `-LogDir` to read them.
+
+Where the files are: each launch logs `app_locations` right after `engine_started`: `root`
+(the app folder, only read), `development` (the app folder has a `Cargo.toml`), `data` (the
+data folder), `checkpoint`, `settings`, `vault` (the default vault of this launch),
+`presets` (the bundled presets folder) and `preset`. The table in
+[rust-engine.md](rust-engine.md#data-locations) lists every file the app writes. One-time
+copies from former locations follow it: `vault_migrated` (`from` the former default
+`config\archive_passwords.json` beside the app, `to` the data folder) and
+`checkpoint_migrated` (`from` `sessions\rust-session.json` of a checkout); on failure
+`vault_migration_failed` / `checkpoint_migration_failed` (WARN, with `error`), and the former
+file is used for that launch. They carry paths only, never the vault's contents. No
+`vault_migrated` while `settings_loaded` lists `vault` in `overrides` is expected: a vault
+chosen in the settings is never copied. `restored_vault_mapped` (`from`, `to`) means **Restore
+queue** loaded a checkpoint that recorded the former default vault and uses the copy in the
+data folder instead.
 
 Each line is a JSON object with UTC RFC3339 `timestamp`, monotonic `elapsed_ms`,
 ordered `sequence`, `instance_id`, `batch_id`, `job_id`, host `pid`, `app_version`,
@@ -209,8 +226,7 @@ With **Keep original modified time** on, `output_published` has
 `keep_modified_time: true`. `modified_time_failed` (WARN) means that output was still
 published, with its conversion time instead of the source's.
 
-Remembered settings: `settings.json` is always in `%LOCALAPPDATA%\BatchMover`, also for a
-development run whose checkpoint and logs are under `sessions` (see
+Remembered settings: `settings.json` is always in `%LOCALAPPDATA%\BatchMover` (see
 [rust-engine.md](rust-engine.md#remembered-settings)); it holds only paths and choices, no
 secrets, and can be opened directly. Each launch logs `settings_loaded` (`path`, `existed`,
 `file_version`, `overrides` naming the stored tool, preset and vault overrides,

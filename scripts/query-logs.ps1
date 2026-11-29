@@ -11,12 +11,8 @@ param(
     [switch]$Summary
 )
 $ErrorActionPreference = 'Stop'
-if (-not $LogDir) {
-    $root = Split-Path -Parent $PSScriptRoot
-    if (Test-Path -LiteralPath (Join-Path $root 'sessions\rust-session.json')) {
-        $LogDir = Join-Path $root 'sessions\logs'
-    } else { $LogDir = Join-Path $env:LOCALAPPDATA 'BatchMover\logs' }
-}
+# Logs sit beside the checkpoint in the data folder, for installed and development copies.
+if (-not $LogDir) { $LogDir = Join-Path $env:LOCALAPPDATA 'BatchMover\logs' }
 if (-not (Test-Path -LiteralPath $LogDir)) { Write-Host "No diagnostic logs yet: $LogDir"; exit 0 }
 $files = @(Get-ChildItem -LiteralPath $LogDir -Filter '*.jsonl' -File)
 if (-not $files.Count) { Write-Host 'No diagnostic logs yet.'; exit 0 }

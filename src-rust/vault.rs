@@ -1,8 +1,12 @@
 //! The archive password vault: the legacy `config/archive_passwords.json` format,
 //! `{"passwords": ["…", …]}`, so the Python app and this one can share one file during the
-//! migration. Saved atomically like legacy `save_passwords`, and created from
-//! `archive_passwords.example.json` beside it (else an empty skeleton) when a password is
-//! added and the file does not exist yet, like `ensure_password_vault`.
+//! migration. Saved atomically like legacy `save_passwords`, and created from the bundled
+//! `archive_passwords.example.json` (embedded in the executable) when a password is added and
+//! the file does not exist yet, like `ensure_password_vault`.
+//!
+//! The default vault lives in the application data folder (`%LOCALAPPDATA%\BatchMover`),
+//! because an installed app folder is read-only. [`migrate`] copies the former default,
+//! `config\archive_passwords.json` beside the app, there once.
 //!
 //! Passwords are stored in plain text, as legacy stored them. Errors name the file and what
 //! is wrong with it (not JSON, line and column, wrong shape, which entry), never its contents.
@@ -17,20 +21,69 @@ use std::{
 /// The vault's file name, as legacy names it.
 pub const FILE: &str = "archive_passwords.json";
 
-/// The default vault: `config/archive_passwords.json` beside the app.
-pub fn default_path(root: &Path) -> PathBuf {
+/// The template a new vault is created from: `config/archive_passwords.example.json`.
+pub const EXAMPLE: &str = include_str!("../config/archive_passwords.example.json");
+
+/// The default vault: `archive_passwords.json` in the application data folder.
+pub fn default_path(data: &Path) -> PathBuf {
+    data.join(FILE)
+}
+
+/// The default before installer-ready paths: `config/archive_passwords.json` beside the app.
+/// Only read, by [`migrate`].
+pub fn legacy_path(root: &Path) -> PathBuf {
     root.join("config").join(FILE)
 }
 
-/// The template legacy copies when the vault is missing: `<name>.example<ext>` beside it,
-/// as `os.path.splitext` splits the name.
-pub fn example_path(path: &Path) -> PathBuf {
-    let name = path.file_name().unwrap_or_default().to_string_lossy();
-    let example = match name.rfind('.') {
-        Some(dot) if dot > 0 => format!("{}.example{}", &name[..dot], &name[dot..]),
-        _ => format!("{name}.example"),
+/// What [`migrate`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Migration {
+    /// Nothing to copy: the user chose another vault, the default exists already, or there
+    /// is no former default.
+    NotNeeded,
+    /// The former default was copied to the new one; the original was kept.
+    Copied,
+    /// The copy failed (why); the former default stays in use for this launch, and the copy
+    /// is tried again at the next start.
+    Failed(String),
+}
+
+/// Copy the former default vault `legacy` to the new default `path` once: only when the user
+/// has no vault of their own in the settings (`chosen`), `path` does not exist yet and
+/// `legacy` is a file. Bytes are copied unchanged (also a vault that does not parse: reading
+/// reports that), through a flushed temporary file in the target folder that never replaces
+/// an existing file. The original is kept, so the Python app and older builds still find it.
+pub fn migrate(legacy: &Path, path: &Path, chosen: bool) -> Migration {
+    if chosen || path.exists() || !legacy.is_file() {
+        return Migration::NotNeeded;
+    }
+    match copy_new(legacy, path) {
+        Ok(()) => Migration::Copied,
+        Err(error) => Migration::Failed(format!("{error:#}")),
+    }
+}
+
+/// Copy `from` to `to` atomically without replacing an existing `to`: a flushed temporary
+/// file beside `to`, then linked into place.
+pub fn copy_new(from: &Path, to: &Path) -> Result<()> {
+    let bytes = fs::read(from).with_context(|| format!("Cannot read {}", from.display()))?;
+    let folder = to
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .context("The target has no folder")?;
+    fs::create_dir_all(folder)
+        .with_context(|| format!("Cannot create the folder {}", folder.display()))?;
+    let write = || -> std::io::Result<()> {
+        let mut temp = tempfile::Builder::new()
+            .suffix(".tmp")
+            .tempfile_in(folder)?;
+        temp.write_all(&bytes)?;
+        temp.flush()?;
+        temp.as_file().sync_all()?;
+        temp.persist_noclobber(to).map_err(|e| e.error)?;
+        Ok(())
     };
-    path.with_file_name(example)
+    write().with_context(|| format!("Cannot write {}", to.display()))
 }
 
 /// The passwords in `path`, in order. A missing file is an empty vault; anything else that
@@ -43,7 +96,12 @@ pub fn load(path: &Path) -> Result<Vec<Secret>> {
         Err(_) if path.is_dir() => bail!("The password vault {shown} is a folder, not a file"),
         Err(error) => bail!("Cannot read the password vault {shown}: {error}"),
     };
-    let text = std::str::from_utf8(&bytes)
+    parse(&bytes, &shown.to_string())
+}
+
+/// The passwords of a vault's bytes; `shown` names the file in errors.
+fn parse(bytes: &[u8], shown: &str) -> Result<Vec<Secret>> {
+    let text = std::str::from_utf8(bytes)
         .ok()
         .with_context(|| format!("The password vault {shown} is not UTF-8 text"))?;
     // Notepad may add a byte order mark; Python's json module rejects it, this does not.
@@ -78,6 +136,12 @@ pub fn load(path: &Path) -> Result<Vec<Secret>> {
 /// then renamed over the vault, as legacy `save_passwords` did. Other keys are not kept,
 /// as in legacy.
 pub fn save(path: &Path, passwords: &[Secret]) -> Result<()> {
+    // A relative path would land in the working folder, which may be the app's own.
+    ensure!(
+        path.is_absolute(),
+        r"The password vault needs a full path, such as C:\Users\…\archive_passwords.json, not {}",
+        path.display()
+    );
     let folder = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -101,8 +165,8 @@ pub fn save(path: &Path, passwords: &[Secret]) -> Result<()> {
     write().with_context(|| format!("Cannot save the password vault {shown}"))
 }
 
-/// Create the vault when it does not exist: a copy of the example file beside it, or the
-/// empty skeleton. Returns whether it was created.
+/// Create the vault when it does not exist: a copy of the bundled example ([`EXAMPLE`]).
+/// Returns whether it was created.
 pub fn ensure(path: &Path) -> Result<bool> {
     if path.is_file() {
         return Ok(false);
@@ -112,13 +176,7 @@ pub fn ensure(path: &Path) -> Result<bool> {
         "The password vault {} is not a file",
         path.display()
     );
-    let example = example_path(path);
-    // Validated first, so a broken template does not become the vault.
-    let passwords = if example.is_file() {
-        load(&example).context("The password vault template cannot be used")?
-    } else {
-        Vec::new()
-    };
+    let passwords = parse(EXAMPLE.as_bytes(), "template")?;
     save(path, &passwords)?;
     Ok(true)
 }
@@ -220,31 +278,80 @@ mod tests {
         assert_eq!(left.len(), 2, "{left:?}"); // The vault and the blocking folder.
     }
     #[test]
-    fn a_missing_vault_is_created_from_the_example_or_a_skeleton() {
-        let root = tempfile::tempdir().unwrap();
-        let path = root.path().join("config").join(FILE);
-        assert_eq!(
-            example_path(&path),
-            root.path().join("config/archive_passwords.example.json")
-        );
-        assert_eq!(example_path(Path::new("vault")), Path::new("vault.example"));
+    fn a_missing_vault_is_created_from_the_embedded_example_only() {
+        // The bundled template is a valid, empty vault.
+        assert!(parse(EXAMPLE.as_bytes(), "template").unwrap().is_empty());
+        let data = tempfile::tempdir().unwrap();
+        let path = default_path(&data.path().join("BatchMover"));
+        assert_eq!(path, data.path().join("BatchMover").join(FILE));
+        // A file named like the old template beside the vault is not read any more: the
+        // embedded one is used, so the app needs nothing beside the vault.
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(
+            path.with_file_name("archive_passwords.example.json"),
+            "{\"passwords\": [\"from a file beside it\"]}",
+        )
+        .unwrap();
         assert!(ensure(&path).unwrap());
         assert_eq!(
             fs::read_to_string(&path).unwrap(),
             "{\n  \"passwords\": []\n}"
         );
         assert!(!ensure(&path).unwrap()); // Kept as it is.
-        let other = root.path().join("other").join(FILE);
-        fs::create_dir_all(other.parent().unwrap()).unwrap();
-        fs::write(example_path(&other), "{\"passwords\": [\"from example\"]}").unwrap();
-        assert!(ensure(&other).unwrap());
-        assert_eq!(texts(&load(&other).unwrap()), ["from example"]);
-        // A broken template is refused instead of becoming the vault.
-        let third = root.path().join("third").join(FILE);
-        fs::create_dir_all(third.parent().unwrap()).unwrap();
-        fs::write(example_path(&third), "not json").unwrap();
-        assert!(ensure(&third).is_err());
-        assert!(!third.exists());
+        // A relative vault would be written into the working folder (maybe the app's own).
+        assert!(save(Path::new(FILE), &[]).is_err());
+        assert!(add(Path::new("relative.json"), "x").is_err());
+        assert!(!Path::new("relative.json").exists());
+    }
+    fn names(folder: &Path) -> Vec<String> {
+        let mut names: Vec<_> = fs::read_dir(folder)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+    #[test]
+    fn the_former_default_is_copied_once_and_kept() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("app");
+        let legacy = legacy_path(&root);
+        assert_eq!(legacy, root.join("config").join(FILE));
+        let path = default_path(&temp.path().join("data"));
+        // No former vault: nothing to do, nothing created.
+        assert_eq!(migrate(&legacy, &path, false), Migration::NotNeeded);
+        assert!(!path.exists() && !path.parent().unwrap().exists());
+        // Exact bytes, also ones that do not parse; the original stays.
+        fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+        let bytes = b"\xef\xbb\xbf{\"passwords\": [\"fixture-one\"]}\r\n";
+        fs::write(&legacy, bytes).unwrap();
+        // The user chose a vault in the settings: untouched.
+        assert_eq!(migrate(&legacy, &path, true), Migration::NotNeeded);
+        assert!(!path.exists());
+        assert_eq!(migrate(&legacy, &path, false), Migration::Copied);
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        assert_eq!(fs::read(&legacy).unwrap(), bytes);
+        assert_eq!(names(path.parent().unwrap()), [FILE]); // No temporary file left.
+        // The new default exists: never overwritten, also when the old one changes.
+        fs::write(&legacy, b"{\"passwords\": [\"fixture-two\"]}").unwrap();
+        assert_eq!(migrate(&legacy, &path, false), Migration::NotNeeded);
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        // A failed copy reports why and leaves the original alone: a file where the data
+        // folder should be.
+        let blocked = temp.path().join("blocked");
+        fs::write(&blocked, b"").unwrap();
+        let Migration::Failed(error) = migrate(&legacy, &default_path(&blocked), false) else {
+            panic!("expected a failure");
+        };
+        assert!(error.contains("blocked"), "{error}");
+        assert!(!error.contains("fixture"), "{error}");
+        assert_eq!(
+            fs::read(&legacy).unwrap(),
+            b"{\"passwords\": [\"fixture-two\"]}"
+        );
+        // `copy_new` never replaces an existing file.
+        assert!(copy_new(&legacy, &path).is_err());
+        assert_eq!(fs::read(&path).unwrap(), bytes);
     }
     #[test]
     fn invalid_vaults_are_reported_without_their_contents() {
