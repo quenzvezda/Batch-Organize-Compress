@@ -51,7 +51,87 @@ Defaults are relative to the running executable. Cargo development builds detect
 their checkout at runtime. If no adjacent preset exists, an embedded default is
 written to `%LOCALAPPDATA%\BatchMover`. HandBrakeCLI, ffprobe and ffmpeg must be
 installed separately. This is a compiled application, not yet an installer bundling all
-external media tools.
+external media tools. The sidebar starts with the choices of the last session, see
+[Remembered settings](#remembered-settings).
+
+## Remembered settings
+
+`settings.json` in the application data folder holds the sidebar choices as defaults for
+the next scan (`src-rust/settings.rs`). The folder is the one `runtime::discover` already
+uses: `%LOCALAPPDATA%\BatchMover` (else `XDG_DATA_HOME`, else beside the app). The file
+lands there for an installed copy, for `Batch Mover.exe` in the checkout and for
+`cargo run` alike, also when a development checkpoint under `sessions` is in use: the
+checkpoint follows the legacy development folder only while one exists there, and settings
+should not move between launches when it disappears. A development build and an installed
+copy of the same Windows user therefore share one settings file.
+
+**Fields** (`version` 1):
+
+| Key | Remembered |
+| --- | --- |
+| `setup.input`, `setup.output` | Last source and destination folders, without a `\\?\` prefix; `null` is `input`/`output` beside the app. |
+| `setup.convert`, `auto_extract`, `quality`, `resolution`, `reorganize`, `rename`, `keep_modified_time` | As in the sidebar. |
+| `setup.sound` | `enabled` and `repeats` of the completion sound. |
+| `setup.shutdown_delay_minutes` | Only the delay. The **Shut down when finished** checkbox is never stored and always starts off, so a later batch cannot power the PC off by surprise. |
+| `setup.parallel` | `"Auto"` or `{"Fixed": n}`. |
+| `setup.preset`, `setup.vault`, `setup.tools.{handbrake,ffprobe,ffmpeg,sevenzip}` | Only a path the user chose instead of the default or the discovered tool; `null` means discovery and the defaults still apply (a newly installed tool, item 2's new default locations). |
+| `window` | `x`, `y`: outer top-left corner in physical pixels; `width`, `height`: inner size in points; `maximized`. |
+| `sections` | Which collapsible sections are open: `completion_sound`, `shutdown`, `parallel_images`, `archive_passwords`, `advanced`. |
+
+Values are clamped to the sidebar's ranges on load. Unknown fields are ignored and missing
+ones take their defaults, so older and newer files load; a file with another `version`
+is read the same way and written back as version 1.
+
+**Tool overrides.** The sidebar field is compared with what discovery found (both without
+the `\\?\` prefix); only a difference is stored. An override whose file no longer exists
+(a bare program name such as `7z` counts as existing: it is looked up on PATH) is replaced
+by the discovered path in the sidebar, and a notice names it. It stays in `settings.json`
+until the user changes that field or scans with the default, so a disconnected drive does
+not lose it. The vault is not checked: it is created when the first password is added.
+
+**Precedence with sessions.** A restored queue keeps its own session settings, and the
+sidebar shows them while the queue exists, as before. `settings.json` only seeds new scans:
+values that merely appear in the sidebar because a queue was restored or scanned are not
+remembered. The GUI reports the sidebar every frame and only fields that changed since the
+previous frame are taken over (`settings::Remembered::observe`), so changing Parallel
+images or the shutdown delay while a restored queue runs remembers that one value, not the
+queue's folders. After **Edit setup** the sidebar keeps the queue's settings: the user is
+about to adjust and rescan that queue, and silently swapping folders and options back would
+make the next scan differ from what the sidebar showed. Each value becomes remembered when
+the user changes it, and **Scan folders** remembers every sidebar value, because the scan
+uses them all. Window size, position and open sections are remembered whenever they change,
+with or without a queue.
+
+**Saving.** The first change after a save is written one second later together with every
+change made meanwhile, so the file is written at most once a second (for example while
+dragging a slider or the window edge); a change undone within that second is not written.
+Closing the window writes what is pending, before the engine stops so the save is logged.
+Each write is atomic: a flushed temporary file beside it replaces `settings.json`.
+
+**Corrupt files.** A file that is not valid JSON, not UTF-8, has a value of the wrong type
+or cannot be read is renamed to `settings.json.bad` (when that exists already, to
+`settings.json.<yyyyMMdd-HHmmss>.bad`, so an earlier copy is kept), the defaults load, and a
+notice in the action bar names the problem and where the old file went. When it cannot be
+renamed, nothing is saved during that launch, so the unreadable file is not overwritten.
+
+**Window geometry.** `settings.json` is the only source of truth (eframe's own persistence
+is not enabled). The window opens with the remembered size; on the first frame the
+remembered position is used only when at least 100×16 pixels of the title bar would lie on
+a monitor's work area (`settings::restorable_position`, monitors listed with
+`EnumDisplayMonitors`). Otherwise, for example after the monitor it was on was removed,
+Windows places the window. A maximized window is maximized again on the monitor of its
+remembered position; while maximized or minimized the normal geometry is kept. With
+monitors of different scaling the size can be off by their ratio for the first frame
+until Windows rescales the window.
+
+**Sidebar scrolling.** The setup column and the queue lists scroll with the wheel and the
+scroll bar only (`MOUSE_SCROLL` in `ui.rs`). egui's drag-to-scroll, meant for touch
+screens, started a drag on the scroll area behind every press on a widget that does not
+drag itself (a ComboBox, a section header, a list row): the press frame scrolled the
+column by the pointer movement batched into that frame, moving the mouse while pressed
+dragged it, and the release flung it with the pointer's speed. Opening **Parallel images**
+after moving down to it therefore threw the column up towards the top, away from the open
+dropdown.
 
 ## Ownership and recovery
 

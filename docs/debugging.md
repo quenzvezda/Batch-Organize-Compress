@@ -209,6 +209,24 @@ With **Keep original modified time** on, `output_published` has
 `keep_modified_time: true`. `modified_time_failed` (WARN) means that output was still
 published, with its conversion time instead of the source's.
 
+Remembered settings: `settings.json` is always in `%LOCALAPPDATA%\BatchMover`, also for a
+development run whose checkpoint and logs are under `sessions` (see
+[rust-engine.md](rust-engine.md#remembered-settings)); it holds only paths and choices, no
+secrets, and can be opened directly. Each launch logs `settings_loaded` (`path`, `existed`,
+`file_version`, `overrides` naming the stored tool, preset and vault overrides,
+`missing_overrides` with `setting` and `path` of each one that no longer exists and was
+replaced by the default, `window`); it is WARN when an override is missing. A file that
+could not be used logs `settings_corrupt` (WARN) first: `error` (what is wrong, e.g. `not
+valid: … at line 1 column 40`), `moved_to` (the `.bad` copy) or `move_error`, and `saving`
+(false: nothing is saved this launch). With a remembered window, the first frame logs
+`settings_window_restored` (`x`, `y`, `width`, `height`, `maximized`, `position_used`,
+and `monitors`, the work areas in physical pixels); WARN with `position_used: false` means
+the position was off every monitor and Windows placed the window. Every write logs
+`settings_saved` (`path`, `bytes`, `reason` `change` or `close`), at most once a second while
+something keeps changing; `settings_save_failed` (ERROR, `error`) leaves the previous file
+in place. No `settings_saved` after a restore means the restored queue's values were only
+shown, not remembered. Filter with `-Event 'settings_*' -Json`.
+
 Fonts: each launch writes one `fonts_loaded` record with the Windows font `folder`, the
 fallback faces `loaded` (name, file, face index, bytes) and `read_ms`. It is WARN when a
 font was `skipped` (file and error) or no font folder was found. Chinese, Japanese or

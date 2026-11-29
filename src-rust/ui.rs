@@ -4,14 +4,16 @@ use batch_mover::{
     model::*,
     power::PendingShutdown,
     runtime::Locations,
-    session, vault,
+    session,
+    settings::{self, Remembered, Sections},
+    vault,
 };
 use eframe::egui::{self, Color32, RichText, Vec2};
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
     sync::mpsc,
-    time::{Duration, SystemTime},
+    time::{Duration, Instant, SystemTime},
 };
 
 const BG: Color32 = Color32::from_rgb(14, 19, 28);
@@ -235,10 +237,39 @@ pub struct App {
     limit: Option<(usize, bool)>,
     /// The running jobs Force stop was clicked for, while its confirmation is open.
     force_stop: Option<Vec<uuid::Uuid>>,
+    /// Discovered tools and the folders beside the app, for the remembered settings.
+    defaults: settings::Defaults,
+    /// `settings.json`: what is remembered and when it is written.
+    remembered: Remembered,
+    /// The open sidebar sections, as the headers show them now.
+    sections: Sections,
+    /// The remembered window placement, applied on the first frame.
+    restore_window: Option<settings::Window>,
+    /// Frames drawn; the window geometry is tracked from the third on, once the restored
+    /// placement has been applied.
+    frames: u64,
+    /// The last save failed; shown once, not on every retry.
+    settings_failed: bool,
 }
 
+/// Mouse-driven scroll areas: the wheel and the scroll bar, not dragging the content. egui's
+/// drag-to-scroll (meant for touch screens) starts on every press that lands on a widget which
+/// does not drag itself, such as a ComboBox, a section header or a list row. The press frame
+/// then scrolls by the pointer movement batched into that frame, and the release flings the
+/// area with the pointer's speed: clicking Parallel images after moving down to it threw the
+/// setup column up towards the top.
+const MOUSE_SCROLL: egui::scroll_area::ScrollSource = egui::scroll_area::ScrollSource {
+    drag: false,
+    ..egui::scroll_area::ScrollSource::ALL
+};
+
 impl App {
-    pub fn new(locations: Locations, fonts: crate::fonts::Report) -> Self {
+    /// The sidebar starts with the remembered settings (`settings.json`), else the defaults.
+    pub fn new(
+        locations: Locations,
+        fonts: crate::fonts::Report,
+        loaded: settings::Loaded,
+    ) -> Self {
         let engine = Engine::spawn(locations.checkpoint.clone());
         // Not through send(): this is no user action, so no spinner and no cleared notice.
         let _ = engine.commands.send(Command::Log {
@@ -246,37 +277,51 @@ impl App {
             event: "fonts_loaded",
             data: fonts.data(),
         });
-        Self {
+        let defaults = settings::Defaults::from_locations(&locations);
+        let setup = &loaded.settings.setup;
+        let paths = setup.resolve(&defaults);
+        let notices: Vec<String> = [loaded.notice(), paths.notice()]
+            .into_iter()
+            .flatten()
+            .collect();
+        let notice = (!notices.is_empty()).then(|| (notices.join(" "), loaded.problem.is_some()));
+        log_settings_loaded(&engine, &loaded, &paths);
+        let mut app = Self {
             engine,
             checkpoint: locations.checkpoint,
             batch: None,
-            input: locations.root.join("input").display().to_string(),
-            output: locations.root.join("output").display().to_string(),
-            handbrake: locations.handbrake.display().to_string(),
-            ffprobe: locations.ffprobe.display().to_string(),
-            ffmpeg: locations.ffmpeg.display().to_string(),
-            sevenzip: locations.sevenzip.display().to_string(),
-            vault: locations.vault.display().to_string(),
+            input: paths.input.display().to_string(),
+            output: paths.output.display().to_string(),
+            handbrake: paths.handbrake.display().to_string(),
+            ffprobe: paths.ffprobe.display().to_string(),
+            ffmpeg: paths.ffmpeg.display().to_string(),
+            sevenzip: paths.sevenzip.display().to_string(),
+            vault: paths.vault.display().to_string(),
             vault_view: VaultView::default(),
             vault_add: None,
             vault_remove: None,
             vault_hint: None,
-            preset: locations.preset.display().to_string(),
+            preset: paths.preset.display().to_string(),
             preset_name: (String::new(), None),
-            convert: true,
+            convert: setup.convert,
             // On for a fresh setup, as in the legacy app. Restored sessions keep their own.
-            auto_extract: true,
-            quality: 85,
-            width: 2000,
-            height: 2000,
-            flatten: false,
-            rename: false,
-            keep_modified_time: false,
-            sound: SoundSettings::default(),
-            shutdown: ShutdownSettings::default(),
-            parallel: Parallel::default(),
+            auto_extract: setup.auto_extract,
+            quality: setup.quality,
+            width: setup.resolution[0],
+            height: setup.resolution[1],
+            flatten: setup.reorganize,
+            rename: setup.rename,
+            keep_modified_time: setup.keep_modified_time,
+            sound: setup.sound.into(),
+            // Never remembered on: only the delay is. A later batch must not shut the PC
+            // down because an earlier one was set to.
+            shutdown: ShutdownSettings {
+                enabled: false,
+                delay_minutes: setup.shutdown_delay_minutes,
+            },
+            parallel: setup.parallel,
             pending_shutdown: None,
-            notice: None,
+            notice,
             pending: false,
             sent: 0,
             handled: 0,
@@ -291,7 +336,121 @@ impl App {
             progress: HashMap::new(),
             limit: None,
             force_stop: None,
+            remembered: Remembered::new(&loaded, settings::Setup::default()),
+            sections: loaded.settings.sections,
+            restore_window: loaded.settings.window,
+            defaults,
+            frames: 0,
+            settings_failed: false,
+        };
+        // What the sidebar starts with is not a change. A stored override that no longer
+        // exists shows the default but stays stored (the drive may come back) until the user
+        // changes that field or scans with the default.
+        let seen = app.setup();
+        app.remembered.resync(seen);
+        app
+    }
+    /// The sidebar as `settings.json` stores it: folders as typed, paths that differ from
+    /// discovery as overrides. Never the shutdown checkbox.
+    fn setup(&self) -> settings::Setup {
+        let d = &self.defaults;
+        settings::Setup {
+            input: settings::folder(&self.input),
+            output: settings::folder(&self.output),
+            convert: self.convert,
+            auto_extract: self.auto_extract,
+            quality: self.quality,
+            resolution: [self.width, self.height],
+            preset: settings::override_of(&self.preset, &d.preset),
+            reorganize: self.flatten,
+            rename: self.rename,
+            keep_modified_time: self.keep_modified_time,
+            sound: self.sound.into(),
+            shutdown_delay_minutes: self.shutdown.delay_minutes,
+            parallel: self.parallel,
+            vault: settings::override_of(&self.vault, &d.vault),
+            tools: settings::Tools {
+                handbrake: settings::override_of(&self.handbrake, &d.handbrake),
+                ffprobe: settings::override_of(&self.ffprobe, &d.ffprobe),
+                ffmpeg: settings::override_of(&self.ffmpeg, &d.ffmpeg),
+                sevenzip: settings::override_of(&self.sevenzip, &d.sevenzip),
+            },
         }
+    }
+    /// After the frame's widgets: take over what the user changed, follow the window, and
+    /// write `settings.json` when a change is due.
+    fn track_settings(&mut self, ctx: &egui::Context) {
+        let now = Instant::now();
+        self.frames += 1;
+        if self.frames == 1 {
+            self.restore_window(ctx);
+        } else if self.frames >= 3
+            && let Some(window) = current_window(ctx, self.remembered.settings().window)
+        {
+            self.remembered.set_window(window, now);
+        }
+        let setup = self.setup();
+        self.remembered.observe(setup, now);
+        self.remembered.set_sections(self.sections, now);
+        if let Some(saved) = self.remembered.poll(now) {
+            self.report_save(saved);
+        }
+    }
+    /// Put the window where it was, unless that is no longer on a monitor. The size was
+    /// already given when the window was created (`main`).
+    fn restore_window(&mut self, ctx: &egui::Context) {
+        let Some(window) = self.restore_window.take() else {
+            return;
+        };
+        let scale = ctx.pixels_per_point();
+        let position = settings::restorable_position(&window, scale);
+        if let Some([x, y]) = position {
+            ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(
+                x as f32 / scale,
+                y as f32 / scale,
+            )));
+        }
+        if window.maximized {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
+        }
+        let _ = self.engine.commands.send(Command::Log {
+            level: if position.is_some() { "INFO" } else { "WARN" },
+            event: "settings_window_restored",
+            data: serde_json::json!({
+                "x": window.x, "y": window.y, "width": window.width, "height": window.height,
+                "maximized": window.maximized, "position_used": position.is_some(),
+                "monitors": settings::work_areas(),
+            }),
+        });
+    }
+    /// Log a save; show a failure once until a save succeeds again.
+    fn report_save(&mut self, saved: settings::Saved) {
+        let path = self.remembered.path().display().to_string();
+        let (level, event, data) = match &saved.result {
+            Ok(bytes) => {
+                self.settings_failed = false;
+                (
+                    "INFO",
+                    "settings_saved",
+                    serde_json::json!({"path":path,"reason":saved.reason,"bytes":bytes}),
+                )
+            }
+            Err(error) => {
+                if !self.settings_failed {
+                    self.notice = Some((format!("{error:#}"), true));
+                }
+                self.settings_failed = true;
+                (
+                    "ERROR",
+                    "settings_save_failed",
+                    serde_json::json!({"path":path,"reason":saved.reason,"error":format!("{error:#}")}),
+                )
+            }
+        };
+        let _ = self
+            .engine
+            .commands
+            .send(Command::Log { level, event, data });
     }
     fn send(&mut self, command: Command) {
         let requested = match command {
@@ -526,6 +685,8 @@ impl App {
                         self.sound = batch.config.sound;
                         self.shutdown = batch.config.shutdown;
                         self.parallel = batch.config.parallel;
+                        // The queue's own settings: shown, not remembered (`settings`).
+                        self.remembered.resync(self.setup());
                         self.selected = None;
                         self.filter = Filter::All;
                         self.nav = Navigation::default();
@@ -704,6 +865,7 @@ impl App {
                 }
                 egui::ScrollArea::vertical()
                     .id_salt("setup_scroll")
+                    .scroll_source(MOUSE_SCROLL)
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         eyebrow(ui, "BATCH SETUP");
@@ -890,8 +1052,9 @@ impl App {
                             } else {
                                 "Off".to_owned()
                             };
-                            egui::CollapsingHeader::new(format!("Completion sound · {sound}"))
+                            let header = egui::CollapsingHeader::new(format!("Completion sound · {sound}"))
                                 .id_salt("completion_sound")
+                                .default_open(self.sections.completion_sound)
                                 .show(ui, |ui| {
                                     check(ui, &mut self.sound.enabled, "Play sound when batch finishes");
                                     ui.horizontal(|ui| {
@@ -902,11 +1065,15 @@ impl App {
                                         }
                                     });
                                 });
+                            follow_open(ui, &header, &mut self.sections.completion_sound);
                         });
                         self.shutdown_section(ui);
                         self.parallel_section(ui);
                         ui.add_enabled_ui(enabled, |ui| {
-                            egui::CollapsingHeader::new("Advanced · conversion tools").show(
+                            let header = egui::CollapsingHeader::new("Advanced · conversion tools")
+                                .id_salt("advanced_tools")
+                                .default_open(self.sections.advanced)
+                                .show(
                                 ui,
                                 |ui| {
                                     path_field(
@@ -950,6 +1117,7 @@ impl App {
                                     ui.label(RichText::new(text).size(12.0).color(color));
                                 },
                             );
+                            follow_open(ui, &header, &mut self.sections.advanced);
                         });
                         // Keep the last card clear of the panel edge when scrolled to the end.
                         ui.add_space(16.0);
@@ -964,8 +1132,9 @@ impl App {
             .as_ref()
             .is_some_and(|s| matches!(s.state, BatchState::Running | BatchState::Pausing));
         let now = self.limit.filter(|_| running).map(|(limit, _)| limit);
-        egui::CollapsingHeader::new(parallel_title(self.parallel, now))
+        let header = egui::CollapsingHeader::new(parallel_title(self.parallel, now))
             .id_salt("parallel_images_section")
+            .default_open(self.sections.parallel_images)
             .show(ui, |ui| {
                 let changed = parallel_setting(ui, &mut self.parallel);
                 if self.batch.is_some() && !self.can_edit() {
@@ -984,6 +1153,7 @@ impl App {
                     self.send(Command::SetParallel(self.parallel));
                 }
             });
+        follow_open(ui, &header, &mut self.sections.parallel_images);
     }
     /// Unlike the rest of the setup, editable while a queue exists: the engine stores the
     /// change for the upcoming finish. Locked once a shutdown is pending.
@@ -996,8 +1166,9 @@ impl App {
             (false, true) => format!("On · {} min", self.shutdown.delay_minutes),
             (false, false) => "Off".to_owned(),
         };
-        egui::CollapsingHeader::new(format!("Shut down when finished · {state}"))
+        let header = egui::CollapsingHeader::new(format!("Shut down when finished · {state}"))
             .id_salt("shutdown_when_finished")
+            .default_open(self.sections.shutdown)
             .show(ui, |ui| {
                 let mut changed = false;
                 ui.add_enabled_ui(editable, |ui| {
@@ -1039,6 +1210,7 @@ impl App {
                     self.send(Command::SetShutdown(self.shutdown));
                 }
             });
+        follow_open(ui, &header, &mut self.sections.shutdown);
     }
     /// The password vault under the Auto-extract checkbox. Unlike the rest of the setup it is
     /// editable while a queue exists, because adding a password and then Retry failed is how
@@ -1050,8 +1222,9 @@ impl App {
             Ok(count) => format!("🔑 Archive passwords · {count}"),
             Err(_) => "🔑 Archive passwords · cannot be read".to_owned(),
         };
-        egui::CollapsingHeader::new(title)
+        let header = egui::CollapsingHeader::new(title)
             .id_salt("archive_passwords")
+            .default_open(self.sections.archive_passwords)
             .show(ui, |ui| {
                 let shown = match &self.vault_view.loaded {
                     Ok(count) => *count,
@@ -1108,6 +1281,7 @@ impl App {
                     .color(MUTED),
                 );
             });
+        follow_open(ui, &header, &mut self.sections.archive_passwords);
     }
     /// A GUI-side record of a vault change: what changed and the count, never a password.
     fn log_vault(&self, action: &str, passwords: usize) {
@@ -1413,7 +1587,11 @@ impl App {
                         .clicked();
                         if clicked {
                             match action {
-                                Primary::Scan => self.send(Command::Plan(self.config())),
+                                Primary::Scan => {
+                                    // A scan uses every sidebar value: remember them all.
+                                    self.remembered.commit(self.setup(), Instant::now());
+                                    self.send(Command::Plan(self.config()));
+                                }
                                 Primary::Start | Primary::Resume => self.send(Command::Resume),
                                 Primary::Pause => self.send(Command::Pause),
                                 Primary::Pausing | Primary::Wait => {}
@@ -2031,6 +2209,7 @@ impl App {
         let row_height = 64.0;
         let mut area = egui::ScrollArea::vertical()
             .id_salt(("job_list", &group.key))
+            .scroll_source(MOUSE_SCROLL)
             .max_height(list_height);
         if let Some(id) = self.scroll_to.take()
             && let Some(row) = shown.iter().position(|j| j.id == id)
@@ -2200,6 +2379,7 @@ impl App {
             if let JobState::Failed(error) = &job.state {
                 egui::ScrollArea::vertical()
                     .id_salt("job_error")
+                    .scroll_source(MOUSE_SCROLL)
                     .max_height(75.0)
                     .show(ui, |ui| {
                         ui.label(RichText::new(error).color(RED).size(12.0));
@@ -2221,6 +2401,10 @@ impl eframe::App for App {
         if ctx.input(|i| i.viewport().close_requested()) && !self.closing {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             if self.confirm_close() {
+                // Written before the engine stops, so the save is still logged.
+                if let Some(saved) = self.remembered.flush() {
+                    self.report_save(saved);
+                }
                 self.send(Command::Shutdown);
             }
         }
@@ -2243,7 +2427,98 @@ impl eframe::App for App {
         self.workspace(ctx);
         self.force_stop_prompt(ctx);
         self.vault_prompts(ctx);
+        self.track_settings(ctx);
     }
+    /// Closing normally flushes the settings before the engine stops (`update`); this covers
+    /// any other way out.
+    fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
+        self.remembered.flush();
+    }
+}
+
+/// Keep `open` equal to whether the section is open now (a click on its header toggles it).
+fn follow_open<R>(ui: &egui::Ui, header: &egui::CollapsingResponse<R>, open: &mut bool) {
+    if let Some(state) =
+        egui::collapsing_header::CollapsingState::load(ui.ctx(), header.header_response.id)
+    {
+        *open = state.is_open();
+    }
+}
+
+/// The window as `settings.json` remembers it: position and size of the normal window; while
+/// maximized only the flag changes, so restoring it returns to the earlier size. `None` while
+/// minimized or before the window has a position.
+fn current_window(ctx: &egui::Context, last: Option<settings::Window>) -> Option<settings::Window> {
+    let scale = ctx.pixels_per_point();
+    ctx.input(|i| {
+        let viewport = i.viewport();
+        if viewport.minimized == Some(true) {
+            return None;
+        }
+        if viewport.maximized == Some(true) {
+            let last = last.unwrap_or_default();
+            return Some(settings::Window {
+                maximized: true,
+                ..last
+            });
+        }
+        let outer = viewport.outer_rect?;
+        let inner = viewport.inner_rect?;
+        Some(settings::Window {
+            x: (outer.min.x * scale).round() as i32,
+            y: (outer.min.y * scale).round() as i32,
+            width: inner.width().round(),
+            height: inner.height().round(),
+            maximized: false,
+        })
+    })
+}
+
+/// One `settings_loaded` record per launch, after `settings_corrupt` when the file was set
+/// aside. Paths only; settings hold no secrets.
+fn log_settings_loaded(engine: &Engine, loaded: &settings::Loaded, paths: &settings::Paths) {
+    let s = &loaded.settings.setup;
+    let overrides: Vec<&str> = [
+        ("preset", s.preset.is_some()),
+        ("vault", s.vault.is_some()),
+        ("handbrake", s.tools.handbrake.is_some()),
+        ("ffprobe", s.tools.ffprobe.is_some()),
+        ("ffmpeg", s.tools.ffmpeg.is_some()),
+        ("sevenzip", s.tools.sevenzip.is_some()),
+    ]
+    .into_iter()
+    .filter_map(|(name, set)| set.then_some(name))
+    .collect();
+    let missing: Vec<serde_json::Value> = paths
+        .missing
+        .iter()
+        .map(|(label, path)| serde_json::json!({"setting":label,"path":path}))
+        .collect();
+    if let Some(problem) = &loaded.problem {
+        let _ = engine.commands.send(Command::Log {
+            level: "WARN",
+            event: "settings_corrupt",
+            data: serde_json::json!({
+                "path": loaded.path,
+                "error": problem.error,
+                "moved_to": problem.moved_to.as_ref().ok(),
+                "move_error": problem.moved_to.as_ref().err(),
+                "saving": loaded.writable(),
+            }),
+        });
+    }
+    let _ = engine.commands.send(Command::Log {
+        level: if missing.is_empty() { "INFO" } else { "WARN" },
+        event: "settings_loaded",
+        data: serde_json::json!({
+            "path": loaded.path,
+            "existed": loaded.existed && loaded.problem.is_none(),
+            "file_version": loaded.file_version,
+            "overrides": overrides,
+            "missing_overrides": missing,
+            "window": loaded.settings.window,
+        }),
+    });
 }
 
 fn card() -> egui::Frame {
@@ -2968,6 +3243,7 @@ fn group_list(ui: &mut egui::Ui, shown: &Shown, height: f32) -> Option<groups::K
     let mut clicked = None;
     egui::ScrollArea::vertical()
         .id_salt("group_list")
+        .scroll_source(MOUSE_SCROLL)
         .max_height(height)
         .show_rows(ui, 64.0, rows.len(), |ui, range| {
             for row in range {

@@ -60,16 +60,24 @@ UI improvement after milestone 6:
 
 Next: toward an installable app (agreed order):
 
-1. **Remembered user settings.** `%LOCALAPPDATA%\BatchMover\settings.json` holds the
+1. **Remembered user settings** — done. `%LOCALAPPDATA%\BatchMover\settings.json` holds the
    sidebar choices as defaults for the next scan: last input/output folders, Convert,
    Auto-extract, JPEG quality, dimensions, preset, Re-organize, Rename, Keep original
-   modified time, completion sound, the shutdown *delay*, the vault location, tool paths
-   only where the user overrode discovery, window size/position and collapsed sections.
-   The shutdown *checkbox* is deliberately not remembered and always starts off, so a later
-   batch cannot power the PC off by surprise. A restored queue keeps its own session
-   settings; `settings.json` only seeds new scans. Save on change (debounced) and on close,
-   atomically; a corrupt file is renamed to `.bad`, defaults load and a notice says so;
-   new fields get serde defaults.
+   modified time, completion sound, the shutdown *delay*, Parallel images, the vault
+   location, tool paths only where the user overrode discovery, window size/position and
+   collapsed sections. The shutdown *checkbox* is deliberately not remembered and always
+   starts off, so a later batch cannot power the PC off by surprise. A restored queue keeps
+   its own session settings; `settings.json` only seeds new scans: a sidebar value becomes
+   remembered when the user changes it, and all of them when the user scans. After **Edit
+   setup** the sidebar keeps the queue's settings. Saved at most once a second while
+   something changes and on close, atomically; a corrupt file is renamed to `.bad` (older
+   ones kept), defaults load and a notice says so; unknown and new fields are tolerated
+   (`version` 1). The preset and vault are stored like tool overrides, only when they
+   differ from the default, so item 2 can move the defaults. A stored position off every
+   monitor is ignored. Also fixed: opening the **Parallel images** dropdown (or any click
+   in the setup column) could scroll the column away, through egui's drag-to-scroll; the
+   setup column and queue lists now scroll by wheel and scroll bar only. See
+   [rust-engine.md](rust-engine.md#remembered-settings).
 2. **Installer-ready default paths.** Move the vault and preset defaults (now under
    `<app>\config\`) and the checkpoint to `%LOCALAPPDATA%\BatchMover`, because an
    installed app folder is read-only.

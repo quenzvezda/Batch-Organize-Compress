@@ -3,7 +3,7 @@
 mod fonts;
 mod ui;
 
-use batch_mover::runtime;
+use batch_mover::{runtime, settings};
 use eframe::egui;
 
 fn main() -> eframe::Result {
@@ -18,18 +18,21 @@ fn main() -> eframe::Result {
             return Ok(());
         }
     };
+    // Read before the window exists: it opens with the remembered size. The remembered
+    // position is checked against the monitors and applied on the first frame (`ui`).
+    let loaded = settings::load(&locations.settings);
     eframe::run_native(
         "Batch Mover",
         eframe::NativeOptions {
             viewport: egui::ViewportBuilder::default()
-                .with_inner_size([1280.0, 860.0])
-                .with_min_inner_size([1000.0, 700.0])
+                .with_inner_size(loaded.settings.window_size())
+                .with_min_inner_size(settings::MIN_WINDOW)
                 .with_icon(ui::icon()),
             ..Default::default()
         },
         Box::new(move |cc| {
             let fonts = ui::configure(&cc.egui_ctx);
-            Ok(Box::new(ui::App::new(locations, fonts)))
+            Ok(Box::new(ui::App::new(locations, fonts, loaded)))
         }),
     )
 }

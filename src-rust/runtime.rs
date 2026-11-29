@@ -17,6 +17,9 @@ pub struct Locations {
     pub sevenzip: PathBuf,
     /// The default archive password vault, `config/archive_passwords.json` beside the app.
     pub vault: PathBuf,
+    /// Remembered user settings (`crate::settings`): always in the data folder, also for a
+    /// development checkout whose checkpoint stays under `sessions`.
+    pub settings: PathBuf,
 }
 
 fn root_for(executable: &Path) -> PathBuf {
@@ -70,6 +73,7 @@ pub fn discover() -> Result<Locations> {
         ffmpeg: find_tool("ffmpeg", &paths),
         sevenzip,
         vault,
+        settings: data.join(crate::settings::FILE),
     })
 }
 
