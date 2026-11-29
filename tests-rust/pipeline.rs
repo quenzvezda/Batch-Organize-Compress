@@ -1,7 +1,7 @@
 use batch_mover::{
     archive::{self, Archiver},
     engine::{Command, Engine, Event},
-    metadata::{self, Media},
+    metadata,
     model::*,
     planner,
     power::{Abort, Power},
@@ -72,8 +72,6 @@ fn real_image_pipeline_publishes_and_restores_completed_job() {
         input,
         output: root.path().join("output with spaces"),
         handbrake: "HandBrakeCLI".into(),
-        ffprobe: "ffprobe".into(),
-        ffmpeg: "ffmpeg".into(),
         sevenzip: "7z".into(),
         vault: "unused-vault.json".into(),
         preset: "".into(),
@@ -244,7 +242,8 @@ fn real_image_pipeline_publishes_and_restores_completed_job() {
 }
 
 /// Encode a short generated clip through the real pipeline. Returns the published output,
-/// the source and the diagnostic records. Needs HandBrakeCLI, ffprobe and ffmpeg on PATH.
+/// the source and the diagnostic records. Needs HandBrakeCLI and ffmpeg (which generates the
+/// clip) on PATH; the app itself runs neither ffmpeg nor ffprobe.
 fn encode_clip(
     root: &std::path::Path,
     preset: std::path::PathBuf,
@@ -276,13 +275,11 @@ fn encode_clip(
             .expect("ffmpeg is required to generate the test clip")
             .success()
     );
-    assert_eq!(probe(&source).0.as_deref(), creation_time);
+    assert_eq!(dates(&source).0.as_deref(), creation_time);
     let config = Config {
         input,
         output: root.join("output"),
         handbrake: "HandBrakeCLI".into(),
-        ffprobe: "ffprobe".into(),
-        ffmpeg: "ffmpeg".into(),
         sevenzip: "7z".into(),
         vault: "unused-vault.json".into(),
         preset,
@@ -299,7 +296,7 @@ fn encode_clip(
     };
     fs::create_dir_all(&config.output).unwrap();
     let engine = Engine::spawn(root.join("session.json"));
-    // Plan through the engine, which checks ffprobe and ffmpeg for video batches.
+    // Plan through the engine, like a scan.
     engine.commands.send(Command::Plan(config)).unwrap();
     let mut output = None;
     let deadline = Instant::now() + Duration::from_secs(240);
@@ -332,9 +329,33 @@ fn encode_clip(
     (output.unwrap(), source, records)
 }
 
-/// `creation_time` at format level and on the first video stream, as ffprobe prints it.
-fn probe(path: &std::path::Path) -> (Option<String>, Option<String>) {
-    let output = Process::new("ffprobe")
+/// `creation_time` at format level and on the first video stream, as the app reads it.
+/// When ffprobe is installed, it must print the same: an outside witness of the reader.
+fn dates(path: &Path) -> (Option<String>, Option<String>) {
+    let reading = metadata::read(path).unwrap();
+    let ours = (
+        reading.format.map(|f| f.value),
+        reading.stream.map(|f| f.value),
+    );
+    if let Some(theirs) = ffprobe_dates(path) {
+        assert_eq!(
+            ours,
+            theirs,
+            "reader and ffprobe differ on {}",
+            path.display()
+        );
+    }
+    ours
+}
+
+fn ffprobe() -> Process {
+    Process::new(std::env::var_os("FFPROBE").unwrap_or("ffprobe".into()))
+}
+
+/// ffprobe's `creation_time` tags exactly as the engine called it before the reader replaced
+/// it, or `None` when ffprobe is not installed. `Err` when ffprobe cannot read the file.
+fn ffprobe_json(path: &Path) -> Option<Result<serde_json::Value, String>> {
+    let output = ffprobe()
         .args(["-v", "error", "-select_streams", "v:0", "-show_entries"])
         .args([
             "format_tags=creation_time:stream_tags=creation_time",
@@ -343,12 +364,33 @@ fn probe(path: &std::path::Path) -> (Option<String>, Option<String>) {
         ])
         .arg(path)
         .output()
-        .expect("ffprobe is required");
-    assert!(output.status.success());
-    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    let tag =
-        |value: &serde_json::Value| value["tags"]["creation_time"].as_str().map(str::to_owned);
-    (tag(&json["format"]), tag(&json["streams"][0]))
+        .ok()?;
+    if !output.status.success() {
+        return Some(Err(String::from_utf8_lossy(&output.stderr)
+            .trim()
+            .to_owned()));
+    }
+    Some(serde_json::from_slice(&output.stdout).map_err(|e| e.to_string()))
+}
+
+/// The format and first video stream `creation_time` in ffprobe's JSON, the key in any case,
+/// as the engine's former `metadata::creation_time` took them.
+fn ffprobe_tags(json: &serde_json::Value) -> (Option<String>, Option<String>) {
+    let tag = |tags: &serde_json::Value| {
+        tags.as_object()?
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case("creation_time"))
+            .and_then(|(_, value)| value.as_str())
+            .map(str::to_owned)
+    };
+    (
+        tag(&json["format"]["tags"]),
+        tag(&json["streams"][0]["tags"]),
+    )
+}
+
+fn ffprobe_dates(path: &Path) -> Option<(Option<String>, Option<String>)> {
+    Some(ffprobe_tags(&ffprobe_json(path)?.unwrap()))
 }
 
 fn bundled_preset() -> std::path::PathBuf {
@@ -374,6 +416,25 @@ fn top_level_atoms(path: &std::path::Path) -> Vec<String> {
     atoms
 }
 
+/// File offset of the top-level `moov` box.
+fn moov_offset(path: &std::path::Path) -> u64 {
+    let bytes = fs::read(path).unwrap();
+    let mut at = 0usize;
+    while at + 8 <= bytes.len() {
+        let size = u32::from_be_bytes(bytes[at..at + 4].try_into().unwrap()) as u64;
+        if &bytes[at + 4..at + 8] == b"moov" {
+            return at as u64;
+        }
+        let size = match size {
+            0 => (bytes.len() - at) as u64,
+            1 => u64::from_be_bytes(bytes[at + 8..at + 16].try_into().unwrap()),
+            size => size,
+        };
+        at += size as usize;
+    }
+    panic!("no moov in {}", path.display())
+}
+
 fn moov_before_mdat(path: &std::path::Path) -> bool {
     let atoms = top_level_atoms(path);
     let index = |name| atoms.iter().position(|a| a == name).unwrap();
@@ -384,37 +445,72 @@ fn count(records: &[serde_json::Value], event: &str) -> usize {
     records.iter().filter(|r| r["event"] == event).count()
 }
 
+fn record<'a>(records: &'a [serde_json::Value], event: &str) -> &'a serde_json::Value {
+    let found: Vec<_> = records.iter().filter(|r| r["event"] == event).collect();
+    assert_eq!(found.len(), 1, "{event}");
+    &found[0]["data"]
+}
+
+/// The restore patched HandBrake's encode in place: same size, `moov` where HandBrake put it.
+fn assert_patched_in_place(output: &Path, records: &[serde_json::Value]) {
+    let encoded = record(records, "conversion_encoded");
+    assert_eq!(fs::metadata(output).unwrap().len(), encoded["bytes"]);
+    let restored = record(records, "metadata_restored");
+    assert_eq!(moov_offset(output), restored["moov_offset"]);
+    // mvhd, and the tkhd and mdhd of the video and the audio track.
+    assert_eq!(restored["boxes"], 5);
+}
+
 /// HandBrakeCLI stamps the encode time; the published output must carry the source's.
-/// `cargo test -- --ignored real_handbrake`.
+/// `cargo test --test pipeline -- --ignored real_handbrake`.
 #[test]
 #[ignore]
 fn real_handbrake_pipeline_restores_source_creation_time() {
     const TAKEN: &str = "2021-06-15T08:30:00.000000Z";
     let root = tempfile::tempdir().unwrap();
     let (output, source, records) = encode_clip(root.path(), bundled_preset(), Some(TAKEN), true);
-    assert_eq!(probe(&output), (Some(TAKEN.into()), Some(TAKEN.into())));
-    assert!(!moov_before_mdat(&output)); // `Optimize: false`: no fast start added.
-    assert_eq!(probe(&source).0.as_deref(), Some(TAKEN)); // Source untouched.
+    assert_eq!(dates(&output), (Some(TAKEN.into()), Some(TAKEN.into())));
+    assert!(!moov_before_mdat(&output)); // `Optimize: false`: HandBrake writes moov last.
+    assert_patched_in_place(&output, &records);
+    assert_eq!(dates(&source).0.as_deref(), Some(TAKEN)); // Source untouched.
     assert_eq!(
         fs::metadata(&output).unwrap().modified().unwrap(),
         fs::metadata(&source).unwrap().modified().unwrap()
     );
-    for event in [
-        "metadata_read",
-        "metadata_remux_started",
-        "metadata_remux_finished",
-    ] {
-        assert_eq!(count(&records, event), 1, "{event}");
+    assert_eq!(record(&records, "metadata_read")["tag"], "format");
+    assert_eq!(
+        record(&records, "metadata_restored")["creation_time"],
+        TAKEN
+    );
+    assert_eq!(count(&records, "metadata_restore_failed"), 0);
+    // HandBrake's own tags stay: only the dates changed.
+    if let Ok(output) = ffprobe()
+        .args([
+            "-v",
+            "error",
+            "-show_entries",
+            "format_tags=encoder",
+            "-of",
+            "json",
+        ])
+        .arg(&output)
+        .output()
+    {
+        let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let encoder = json["format"]["tags"]["encoder"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(encoder.starts_with("HandBrake"), "{encoder}");
     }
-    assert_eq!(count(&records, "metadata_remux_failed"), 0);
     // Nothing is left next to the source, unlike the legacy `<name>.txt` helper file.
     assert_eq!(fs::read_dir(source.parent().unwrap()).unwrap().count(), 1);
 }
 
-/// A web-optimized preset keeps `moov` before `mdat` through the metadata remux.
+/// A web-optimized encode (`moov` before `mdat`) stays web-optimized: the patch never moves
+/// `moov` and keeps the size.
 #[test]
 #[ignore]
-fn real_handbrake_pipeline_keeps_fast_start_for_optimized_presets() {
+fn real_handbrake_pipeline_keeps_a_fast_start_encode_fast_start() {
     const TAKEN: &str = "2021-06-15T08:30:00.000000Z";
     let root = tempfile::tempdir().unwrap();
     let mut preset: serde_json::Value =
@@ -423,34 +519,113 @@ fn real_handbrake_pipeline_keeps_fast_start_for_optimized_presets() {
     let optimized = root.path().join("optimized.json");
     fs::write(&optimized, serde_json::to_vec_pretty(&preset).unwrap()).unwrap();
     let (output, _, records) = encode_clip(root.path(), optimized, Some(TAKEN), false);
-    assert_eq!(probe(&output), (Some(TAKEN.into()), Some(TAKEN.into())));
+    assert_eq!(dates(&output), (Some(TAKEN.into()), Some(TAKEN.into())));
     assert!(moov_before_mdat(&output), "{:?}", top_level_atoms(&output));
-    let started: Vec<_> = records
-        .iter()
-        .filter(|r| r["event"] == "metadata_remux_started")
-        .collect();
-    assert_eq!(started[0]["data"]["faststart"], true);
+    assert_patched_in_place(&output, &records);
 }
 
-/// A source without a tag publishes HandBrake's output as it is, without a remux.
+/// A source without a tag publishes HandBrake's output as it is, without a restore.
 #[test]
 #[ignore]
-fn real_handbrake_pipeline_without_creation_time_skips_the_remux() {
+fn real_handbrake_pipeline_without_creation_time_skips_the_restore() {
     let root = tempfile::tempdir().unwrap();
     let (output, source, records) = encode_clip(root.path(), bundled_preset(), None, false);
     assert!(output.is_file());
-    assert_eq!(probe(&source), (None, None));
-    let read: Vec<_> = records
-        .iter()
-        .filter(|r| r["event"] == "metadata_read")
-        .collect();
-    assert_eq!(read.len(), 1);
-    assert!(read[0]["data"]["creation_time"].is_null());
-    assert_eq!(count(&records, "metadata_remux_started"), 0);
+    assert_eq!(dates(&source), (None, None));
+    assert!(record(&records, "metadata_read")["creation_time"].is_null());
+    assert_eq!(count(&records, "metadata_restored"), 0);
+    assert_eq!(count(&records, "conversion_encoded"), 0);
+    // HandBrake's encode time stays.
+    assert!(dates(&output).0.is_some());
     assert_ne!(
         fs::metadata(&output).unwrap().modified().unwrap(),
         fs::metadata(&source).unwrap().modified().unwrap()
     );
+}
+
+/// Compares the date reader with ffprobe, called as the engine called it before the reader
+/// replaced it, on every video below the folder in `BATCH_MOVER_DATE_PARITY_DIR` (phone
+/// videos, for example). Needs ffprobe on PATH or in `FFPROBE`; only reads the files.
+/// `$env:BATCH_MOVER_DATE_PARITY_DIR = 'D:\Phone'; cargo test --test pipeline -- --ignored date_reader_matches_ffprobe --nocapture`
+#[test]
+#[ignore]
+fn date_reader_matches_ffprobe() {
+    let Some(folder) = std::env::var_os("BATCH_MOVER_DATE_PARITY_DIR") else {
+        eprintln!("Set BATCH_MOVER_DATE_PARITY_DIR to a folder of videos to compare.");
+        return;
+    };
+    const VIDEOS: [&str; 9] = [
+        "mp4", "mov", "m4v", "3gp", "mkv", "webm", "avi", "ts", "m2ts",
+    ];
+    let mut files: Vec<PathBuf> = walkdir::WalkDir::new(&folder)
+        .into_iter()
+        .filter_map(Result::ok)
+        .filter(|e| e.file_type().is_file())
+        .map(|e| e.into_path())
+        .filter(|p| {
+            p.extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| VIDEOS.contains(&e.to_ascii_lowercase().as_str()))
+        })
+        .collect();
+    files.sort();
+    assert!(
+        !files.is_empty(),
+        "no videos below {}",
+        folder.to_string_lossy()
+    );
+    let mut different = Vec::new();
+    for file in &files {
+        let theirs = ffprobe_json(file)
+            .expect("ffprobe is not installed (PATH or FFPROBE)")
+            .map(|json| ffprobe_tags(&json));
+        let ours = metadata::read(file).map(|r| {
+            let chosen = r
+                .creation_time()
+                .map(|(f, tag)| (f.value.clone(), tag.name()));
+            let container = r.container;
+            (
+                r.format.map(|f| f.value),
+                r.stream.map(|f| f.value),
+                chosen,
+                container,
+            )
+        });
+        let same = match (&theirs, &ours) {
+            (Ok((format, stream)), Ok((our_format, our_stream, chosen, _))) => {
+                // The engine's choice from ffprobe: format first, then the stream; blank = none.
+                let pick = |v: &Option<String>| v.clone().filter(|v| !v.trim().is_empty());
+                let their_choice = pick(format)
+                    .map(|v| (v, "format"))
+                    .or_else(|| pick(stream).map(|v| (v, "video_stream")));
+                format == our_format && stream == our_stream && &their_choice == chosen
+            }
+            // Both refuse the file (no moov, say): the job failed before encoding then and now.
+            (Err(_), Err(_)) => true,
+            // Not a video at all (text named .mp4): ffprobe failed, the reader finds no
+            // container and the job goes on to HandBrake, which fails it. Deliberate.
+            (Err(_), Ok((None, None, None, metadata::Container::Unknown))) => true,
+            _ => false,
+        };
+        let name = file
+            .strip_prefix(&folder)
+            .unwrap_or(file)
+            .display()
+            .to_string();
+        println!(
+            "{} {name}: ffprobe {theirs:?} / reader {ours:?}",
+            if same { "same" } else { "DIFFERENT" }
+        );
+        if !same {
+            different.push(name);
+        }
+    }
+    println!(
+        "{}/{} files read alike",
+        files.len() - different.len(),
+        files.len()
+    );
+    assert!(different.is_empty(), "differences: {different:?}");
 }
 
 /// Needs HandBrakeCLI and ffmpeg on PATH: `cargo test -- --ignored real_handbrake`.
@@ -474,8 +649,6 @@ fn real_handbrake_pipeline_reports_encode_progress() {
         input,
         output: root.path().join("output"),
         handbrake: "HandBrakeCLI".into(),
-        ffprobe: "ffprobe".into(),
-        ffmpeg: "ffmpeg".into(),
         sevenzip: "7z".into(),
         vault: "unused-vault.json".into(),
         preset: std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -574,8 +747,6 @@ if sys.argv[5]=='true': rename_files(str(target))
                 input,
                 output: root.path().join("output"),
                 handbrake: "HandBrakeCLI".into(),
-                ffprobe: "ffprobe".into(),
-                ffmpeg: "ffmpeg".into(),
                 sevenzip: "7z".into(),
                 vault: "unused-vault.json".into(),
                 preset,
@@ -758,8 +929,6 @@ fn matrix_config(
         output,
         // Copies must not need any of these; conversion plans never run them here.
         handbrake: "missing-handbrake.exe".into(),
-        ffprobe: "missing-ffprobe.exe".into(),
-        ffmpeg: "missing-ffmpeg.exe".into(),
         sevenzip: "7z".into(),
         vault,
         preset,
@@ -980,20 +1149,6 @@ fn matrix_name_collisions_are_rejected_before_any_work() {
     }
 }
 
-/// Stands in for ffprobe and ffmpeg when a plan with videos is only compared, not run.
-struct NoMedia;
-impl Media for NoMedia {
-    fn check(&mut self, _: &Path, _: &str) -> anyhow::Result<()> {
-        Ok(())
-    }
-    fn probe(&mut self, _: &Path, _: &Path) -> anyhow::Result<String> {
-        Ok("{}".into())
-    }
-    fn remux(&mut self, _: &Path, _: &metadata::Remux) -> anyhow::Result<Conversion> {
-        anyhow::bail!("not used")
-    }
-}
-
 /// Extracts zip and tar archives with Python's `zipfile`/`tarfile`, as legacy did, so the
 /// legacy comparison runs without 7-Zip. The real-tool variant uses `SevenZip`.
 struct PythonArchiver;
@@ -1151,7 +1306,7 @@ fn extraction_matrix(archiver: fn() -> Box<dyn Archiver>, sevenzip: PathBuf) {
                 let engine = Engine::with_archiver(
                     root.path().join("session.json"),
                     Box::new(RecordedPower::default()),
-                    Box::new(NoMedia),
+                    Box::new(metadata::Builtin),
                     archiver(),
                 );
                 engine.commands.send(Command::Plan(config)).unwrap();

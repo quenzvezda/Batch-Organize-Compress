@@ -107,7 +107,7 @@ pub enum Status {
     Extracted,
     /// The archive failed, with its class (e.g. Password required).
     ArchiveFailed(ArchiveFailure),
-    /// One of its files runs now: a conversion, or the recording-date remux.
+    /// One of its files runs now: a conversion (a video's date restore included).
     Converting,
     Copying,
     /// Partly done while the batch is paused.
@@ -417,7 +417,8 @@ pub struct Current {
     pub job: uuid::Uuid,
     /// Its index into `Session::jobs` in the latest snapshot.
     pub index: usize,
-    /// Its kind and step while it ran: a finished remux leaves the job at `Step::Convert`.
+    /// Its kind and step while it ran: a finished date restore leaves the job at
+    /// `Step::Convert`.
     pub kind: Kind,
     pub step: Step,
     /// Running in the latest snapshot; false between it and the next file.
@@ -578,8 +579,6 @@ mod tests {
             input: "C:/in".into(),
             output: "C:/out".into(),
             handbrake: "".into(),
-            ffprobe: "".into(),
-            ffmpeg: "".into(),
             sevenzip: "".into(),
             vault: "".into(),
             preset: "".into(),
@@ -607,6 +606,7 @@ mod tests {
             source_modified: 1,
             step: Step::Convert,
             creation_time: None,
+            creation_tag: None,
             archive: None,
             failure: None,
             volumes: Vec::new(),

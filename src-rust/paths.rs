@@ -249,8 +249,6 @@ mod tests {
             input: root.join("input"),
             output: root.join("new/deep/output"),
             handbrake: "HandBrakeCLI".into(),
-            ffprobe: "ffprobe".into(),
-            ffmpeg: "ffmpeg".into(),
             sevenzip: "7z".into(),
             vault: "unused-vault.json".into(),
             preset: "".into(),

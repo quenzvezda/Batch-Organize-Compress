@@ -149,21 +149,29 @@ not be written or removed; `boot_time_unavailable` means the reboot check was sk
 Filter with `-Event 'shutdown_*' -Json`. The record holds only the batch ID and two
 timestamps; it can be inspected directly when a countdown seems wrong.
 
-Video metadata: a scan with videos emits `metadata_tool_checked` for ffprobe and
-ffmpeg (ERROR with `error` when a tool cannot run; the scan is refused). Before each
-encode, `metadata_read` records the source `creation_time` (null when the source has
-none) and `tag` (`format` or `video_stream`). `metadata_read_failed` means ffprobe
-failed and the video was not encoded. A tagged video then logs `conversion_encoded`,
-`metadata_remux_started` (ffmpeg PID, `encoded`, `target`, `creation_time`, and
-`faststart`, true when the preset is web-optimized) and
-`metadata_remux_finished`, followed by `conversion_staged`. `metadata_remux_failed`
-carries `error`, the last 2000 characters of ffmpeg's output as `stderr_tail`, and
-`encode_kept`. A retry, resume or restart that reuses the kept encode logs
-`metadata_retry_remux_only` and no `job_started`, because HandBrake does not run again.
-`metadata_encode_missing` (WARN, with `reason`) means the kept encode was unusable and
-the job encodes again. A confirmed **Force stop** in the GUI is the `stop_requeue`
-command; `partial_removed_requeued` names the removed `partial` file and
-the job `step`. Filter with `-Event 'metadata_*' -Json`.
+Video metadata (the recording date, see [video-metadata.md](video-metadata.md)): no tool
+is checked at scan time. Before each encode, `metadata_read` records the source's
+`container` (`mp4`, `matroska`, `avi`, `mpegts` or `unknown`), `creation_time` (null when the
+source has none), `tag` (`format` or `video_stream`), `source` (the box or element it came
+from, e.g. `mvhd v0 creation=3706590600`, `Info/DateUTC ns=…`, `IDIT "…"`) and `warning`.
+It is INFO, or WARN with `warning` set when the container is unknown or a QuickTime `moov` is
+compressed; neither fails the job. `metadata_read_failed` (ERROR, with `problem` and
+`error`) means the source could not be read and the video was not encoded. A dated video
+then logs `conversion_encoded` (`bytes`: the encode's size before the restore) and, once the
+date is written in place, `metadata_restored` with `creation_time`, `tag` (null for jobs
+from a build before this field), `boxes` (time boxes written: `mvhd` plus `tkhd` and `mdhd`
+per track), `changed` (how many held another value; 0 when a retry finds them done),
+`moov_offset` and `ms`, followed by `conversion_staged`. `metadata_restore_failed` (ERROR)
+carries `error`, `problem` (`unwritable`, `io` or `damaged`), `creation_time`, `tag`,
+`encode_kept`, `step` (`Metadata`, or `Convert` after a damaged encode was discarded) and
+`removal_error`. A retry, resume or restart that reuses the kept encode logs
+`metadata_retry_restore_only` and no `job_started`, because HandBrake does not run again.
+`metadata_encode_missing` (WARN, with `reason`) means the kept encode was missing, empty, not
+an MP4 or damaged and the job encodes again. Logs of earlier builds have
+`metadata_tool_checked`, `metadata_remux_started`, `metadata_remux_finished`,
+`metadata_remux_failed` and `metadata_retry_remux_only` instead. A confirmed **Force stop**
+in the GUI is the `stop_requeue` command; `partial_removed_requeued` names the removed
+`partial` file and the job `step`. Filter with `-Event 'metadata_*' -Json`.
 
 Convert off (copy-only): each copy logs `job_started` with `kind` `Copy`, `bytes` (the
 source size) and null `converter_pid` and `executable`, because no process runs; the copy
@@ -175,8 +183,8 @@ copy logs `converter_stop_requested` and `converter_reaped` with a null PID, the
 `output_published` has `kind` and `keep_modified_time: true` for every copy. After the
 files, Finalizing logs one `folder_published` per empty folder (`folder`, `existed`,
 and `left`, the folders still to create); a failure to create one is an `engine_error`
-from the tick and pauses the batch. A scan with Convert off logs no
-`metadata_tool_checked`. When it left system files out (`desktop.ini`, `Thumbs.db`,
+from the tick and pauses the batch. A scan with Convert off reads no
+recording date. When it left system files out (`desktop.ini`, `Thumbs.db`,
 `ehthumbs.db`, `.DS_Store`, any case), it logs `system_files_skipped` with the new batch
 ID, `count`, the first 50 `paths` relative to the source, `truncated` and the matched
 `names`. Filter with `-Event 'folder_*' -Json` or `-Event 'system_files_*' -Json`.

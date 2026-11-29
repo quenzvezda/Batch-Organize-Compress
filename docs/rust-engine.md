@@ -12,8 +12,9 @@ documented in [debugging.md](debugging.md). Use Open logs in the GUI and
 
 Open `Batch Mover.exe` beside the README. Normal launches require no Cargo, Rust
 compiler, terminal or batch file, and no Python: images are converted inside the app
-(see [image-conversion.md](image-conversion.md)). HandBrakeCLI, ffprobe and ffmpeg are
-still external conversion dependencies for videos, and 7-Zip (`7z.exe`) extracts
+(see [image-conversion.md](image-conversion.md)), and no ffmpeg or ffprobe: the recording
+date of videos is restored in the app too (see [video-metadata.md](video-metadata.md)).
+HandBrakeCLI is still an external conversion dependency for videos, and 7-Zip (`7z.exe`) extracts
 archives when Auto-extract is on. Executable discovery checks the inherited PATH
 and Windows user/machine PATH registry entries without changing the environment.
 
@@ -61,8 +62,8 @@ The app only reads beside its executable (bundled presets, an optional bundled 7
 everything it writes goes to the application data folder, the output folder or the system
 temp folder, so it also runs from a read-only install folder. See
 [Data locations](#data-locations). Cargo development builds detect their checkout at
-runtime. HandBrakeCLI, ffprobe and ffmpeg must be installed separately. This is a compiled
-application, not yet an installer bundling all external media tools. The sidebar starts
+runtime. HandBrakeCLI must be installed separately. This is a compiled application, not yet
+an installer bundling all external media tools. The sidebar starts
 with the choices of the last session, see [Remembered settings](#remembered-settings).
 
 ## Data locations
@@ -134,7 +135,7 @@ and one default vault; the checkpoint lock keeps two copies from owning the queu
 | `setup.sound` | `enabled` and `repeats` of the completion sound. |
 | `setup.shutdown_delay_minutes` | Only the delay. The **Shut down when finished** checkbox is never stored and always starts off, so a later batch cannot power the PC off by surprise. |
 | `setup.parallel` | `"Auto"` or `{"Fixed": n}`. |
-| `setup.preset`, `setup.vault`, `setup.tools.{handbrake,ffprobe,ffmpeg,sevenzip}` | Only a path the user chose instead of the default or the discovered tool; `null` means discovery and the defaults still apply (a newly installed tool, the vault in the data folder). |
+| `setup.preset`, `setup.vault`, `setup.tools.{handbrake,sevenzip}` | Only a path the user chose instead of the default or the discovered tool; `null` means discovery and the defaults still apply (a newly installed tool, the vault in the data folder). `ffprobe` and `ffmpeg` overrides of earlier builds are ignored and dropped at the next save. |
 | `window` | `x`, `y`: outer top-left corner in physical pixels; `width`, `height`: inner size in points; `maximized`. |
 | `sections` | Which collapsible sections are open: `completion_sound`, `shutdown`, `parallel_images`, `archive_passwords`, `advanced`. |
 
@@ -212,7 +213,7 @@ dropdown.
   named preset. Separate threads continuously drain its stdout and stderr into a
   bounded diagnostic buffer so a full pipe does not block encoding.
 - **Pause** enters Pausing, finishes every job in flight (a video including its date
-  remux), writes the checkpoint, then enters Paused. No new job is scheduled in that
+  restore, which takes milliseconds), writes the checkpoint, then enters Paused. No new job is scheduled in that
   state. Nothing is lost.
 - **Force stop** (engine command `StopAndRequeue`, logged as `stop_requeue`) asks for
   confirmation, then stops every job in flight: it terminates/reaps a process, and asks all
@@ -251,8 +252,8 @@ dropdown.
   worker thread, right before the conversion; for other jobs on the engine thread before
   they start. This is a lightweight change check, not a content hash or a lock against
   external modification.
-- Several image or copy jobs run at once, each on its own worker thread; a video, a
-  metadata remux or an archive always runs alone (see
+- Several image or copy jobs run at once, each on its own worker thread; a video or an
+  archive always runs alone (see
   [Parallel image and copy jobs](#parallel-image-and-copy-jobs)).
 
 ## Chinese, Japanese and Korean names
@@ -337,13 +338,14 @@ tooltip, also while it is disabled.
 | Paused | 🗁 (Open output folder), ↻ Retry failed (when jobs failed), ✏ Edit setup, **▶ Resume** |
 | Finished | Restore queue, 🗁, ↻ Retry failed (when jobs failed), **Scan folders** |
 
-**Pause** finishes the files in progress, including the recording-date remux, then
-pauses; nothing is lost. No file starts once the engine has applied it. For a video this
+**Pause** finishes the files in progress, then pauses; nothing is lost. No file starts once the engine has applied it. For a video this
 can take minutes, so while pausing the status line says what it waits for and what Force
 stop would cost: *Pausing · waiting for ORGE_女巫 (4).mp4 to finish (42%)* with *Force stop
 discards it; it restarts from the beginning when you resume.* below; *Pausing · finishing 8
-files* while several run; *… to finish (restoring its recording date)* during the remux,
-whose Force stop keeps the encode; *… to finish extracting (42%)* for an archive. A long
+files* while several run; *… to finish extracting (42%)* for an archive. The recording
+date is restored within the engine tick that collects the encode, so the status never waits
+for it (the *… restoring its recording date* texts remain for a snapshot that would catch
+it). A long
 name is cut to one line (the full text is in its tooltip), and the button keeps the same
 width in every state, so the bar does not move.
 
@@ -357,8 +359,7 @@ enabled Pause button again. **Force stop** discards the files in progress now. I
 in an in-app window that names the file and its progress, e.g. *Force stop ORGE_女巫
 (4).mp4 at 42%?*, with **Force stop** and **Keep converting**; with several files it asks
 *Force stop 8 files?* and names up to three (*IMG_0045.jpg, IMG_0046.jpg, IMG_0047.jpg and
-5 more*). Escape or a click outside keeps converting. During the remux the window says the
-encode is kept and only the date restore runs again. If a single named file finishes
+5 more*). Escape or a click outside keeps converting. If a single named file finishes
 before the answer, nothing is stopped and a notice says so. Several images end and start
 all the time, so that window lists the files running at each moment and stops those; it
 closes with the notice only once none runs. The icons come from egui's bundled emoji/icon fonts, so no extra
@@ -366,8 +367,8 @@ system font is needed.
 
 ## Parallel image and copy jobs
 
-Image and copy jobs run side by side; a video (HandBrake), its metadata remux and an archive
-extraction always run alone. The engine dispatches in plan order: it starts the first
+Image and copy jobs run side by side; a video (HandBrake, then the restore of its date) and
+an archive extraction always run alone. The engine dispatches in plan order: it starts the first
 pending job, then the next, while the job is an image or a copy, fewer than the limit run,
 and its memory estimate fits. A pending video or archive waits until every job in flight
 has finished (drain), then runs with nothing beside it, and no image starts while it runs.
@@ -420,7 +421,7 @@ starts.
 
 **Wake-up.** An image or copy worker sets its done flag and wakes the engine loop
 (`Command::Wake`, internal) when it ends, so the engine collects it and starts the next one
-at once instead of at its next 50 ms poll; processes (HandBrake, ffmpeg, 7-Zip) and progress
+at once instead of at its next 50 ms poll; processes (HandBrake, 7-Zip) and progress
 are still polled. At most one Wake is queued at a time (see below). Finalization publishes
 files for up to 100 ms per loop turn and goes on without waiting.
 
@@ -461,8 +462,8 @@ dispatch or finalize). The GUI's commands and the workers' Wakes share one queue
   output found already published from its staging file (a crash before the checkpoint
   recorded it) is Staged and completed by finalization. Force stop keeps such a staging
   file (`published_kept`). The workspace and the output folder are checked once per run
-  instead of at every dispatch. Video, remux, archive and copy starts still do their file
-  checks on the engine thread.
+  instead of at every dispatch. Video, date restore, archive and copy starts still do their
+  file checks on the engine thread.
 
 **Root cause of the unresponsive Pause** (log of a real run, 6-core/12-thread i5-12400F, 300
 3000×2000 JPEGs of 11 MB on a SATA hard disk, Auto with 11 in flight): the loop handled
@@ -487,8 +488,10 @@ cache, release build; `command_received.queued_ms`, `loop_stats`):
 | Header read, mean | 146 ms (engine thread) | 410–530 ms (prober threads, four at once) |
 
 Throughput is unchanged (about 6.5 images a second; the disk is the limit). The remaining
-longer ticks are a video's: syncing its finished encode and starting the remux (about
-300 ms on that disk), and reading its recording date with ffprobe before the encode.
+longer ticks are a video's: syncing its finished encode (about 300 ms on that disk, measured
+when the ffmpeg remux still started in that tick) and reading its recording date before the
+encode. The date restore itself took 7–9 ms per video in the end-to-end run (temp folder on
+C:), including the read back.
 
 ## Checkpoints
 
@@ -505,7 +508,7 @@ folder published — is written with the next write, at most once a second
 (`Actor::save_later`). Starting a job needs no write at all (a restored Running job is
 Pending anyway). Written at once (`Actor::save`): every command (Start, Resume, Pause,
 Force stop, Retry, Edit setup, close, a changed shutdown or Parallel images setting), batch state changes (Running → Finalizing →
-Finished, Pausing → Paused, errors that pause the batch), every video, remux and archive
+Finished, Pausing → Paused, errors that pause the batch), every video, date restore and archive
 step, archives appended after Start, and the completion marker. A batch of 2000 small
 images now writes about 10 checkpoints (51 ms in all, 0.9 % of 5.5 s) instead of 6000.
 
@@ -519,8 +522,8 @@ images now writes about 10 checkpoints (51 ms in all, 0.9 % of 5.5 s) instead of
   staging files of published jobs are removed only after the write that records them
   Completed. After a crash the checkpoint says Staged, the staging file exists, and
   finalization finds the output already linked to it and marks it Completed.
-- A video's encode and remux, archives and every state change are written at once, as
-  before.
+- A video's encode (before its date is restored, so a crash resumes with only the restore),
+  archives and every state change are written at once, as before.
 
 ## Completion sound
 
@@ -559,14 +562,18 @@ legacy are described in
 ## Video recording date and modified time
 
 HandBrakeCLI 1.8.1 replaces `creation_time` with the encode time. Before each encode the
-engine reads the source's tag with ffprobe (format first, then the first video stream)
-and stores it in the job. After a tagged video is encoded, ffmpeg remuxes the staged
-encode into a second staging file with the tag (`-map 0 -map -0:d? -c copy -metadata
-creation_time=…`, plus `-movflags +faststart` when the preset has `Optimize: true`), the
-engine checks the result and replaces the staged encode with it, all before Finalizing. A source without a tag is published as encoded. A failed remux
-fails the job but keeps the encode, and **Retry failed** runs only the remux; the
-persisted job step makes this survive Force stop, pause and restart. A scan that
-contains videos checks that ffprobe and ffmpeg run. Their paths are under **Advanced**.
+engine reads the source's date in the app, the way ffprobe reports it (format first, then
+the first video stream; MP4/MOV, MKV/WebM and AVI), and stores it in the job. After a
+dated video is encoded, the job is checkpointed at the `Metadata` step and the date is
+written into the staged MP4 in place: the creation and modification time of `mvhd` and of
+every track's `tkhd` and `mdhd`, as ffmpeg's muxer wrote them. Size, the other bytes and the
+position of `moov` do not change, so a web-optimized encode stays web-optimized. The engine
+reads the result back before the job is Staged. A source without a date is published as
+encoded; a source that cannot be read fails before encoding. A failed restore fails the job:
+the encode is kept and **Retry failed** runs only the restore, unless the encode is damaged,
+then it is discarded and encoded again. No tool is needed or checked for this. Containers,
+rules, the patch and its differences from the former ffmpeg remux:
+[video-metadata.md](video-metadata.md).
 
 **Keep original modified time** (Output organization, off by default) gives each
 published image or video the source's modified time. It is set on the staged file just
@@ -581,8 +588,8 @@ queue exists), the scan plans every file below the source, media or not, as a co
 keeps its name and extension. System files (`desktop.ini`, `Thumbs.db`, `ehthumbs.db`,
 `.DS_Store`) are skipped and the queue says how many. Re-organize and Rename apply as with conversion, and
 non-media files share their counters, as in the legacy app. Empty folders are created
-too; with Re-organize only empty first-level folders remain. No HandBrake, ffprobe or
-ffmpeg is needed or checked. A copy runs on a worker thread in the engine's
+too; with Re-organize only empty first-level folders remain. No HandBrake is needed or
+checked. A copy runs on a worker thread in the engine's
 converter slot, stages as `<job UUID>.copy`, keeps the source's modified time whatever
 **Keep original modified time** says, and is published by the same hard link after
 Finalizing. Pause waits for the current copy; Force stop ends it within one 1 MiB
@@ -669,8 +676,9 @@ not. Image conversion is tested in Rust (`src-rust/image_convert.rs`). An opt-in
 check against Pillow is described in
 [image-conversion.md](image-conversion.md#re-checking-parity-with-pillow).
 All conversion fixtures use temporary folders; no real input/output collection is
-used. HandBrake runtime tests are separate from these checks. They need HandBrakeCLI,
-ffprobe and ffmpeg on PATH and cover encode progress and `creation_time` restoration:
+used. HandBrake runtime tests are separate from these checks. They need HandBrakeCLI and
+ffmpeg (which generates the test clip) on PATH, cover encode progress and `creation_time`
+restoration, and use ffprobe as an extra witness when it is installed:
 
 ```powershell
 cargo test -- --ignored real_handbrake

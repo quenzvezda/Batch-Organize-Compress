@@ -141,8 +141,6 @@ impl From<Sound> for SoundSettings {
 #[serde(default)]
 pub struct Tools {
     pub handbrake: Option<PathBuf>,
-    pub ffprobe: Option<PathBuf>,
-    pub ffmpeg: Option<PathBuf>,
     pub sevenzip: Option<PathBuf>,
 }
 
@@ -204,8 +202,6 @@ impl Settings {
             &mut s.preset,
             &mut s.vault,
             &mut s.tools.handbrake,
-            &mut s.tools.ffprobe,
-            &mut s.tools.ffmpeg,
             &mut s.tools.sevenzip,
         ] {
             if path.as_ref().is_some_and(|p| p.as_os_str().is_empty()) {
@@ -239,8 +235,6 @@ pub struct Defaults {
     pub preset: PathBuf,
     pub vault: PathBuf,
     pub handbrake: PathBuf,
-    pub ffprobe: PathBuf,
-    pub ffmpeg: PathBuf,
     pub sevenzip: PathBuf,
 }
 impl Defaults {
@@ -251,8 +245,6 @@ impl Defaults {
             preset: l.preset.clone(),
             vault: l.vault.clone(),
             handbrake: l.handbrake.clone(),
-            ffprobe: l.ffprobe.clone(),
-            ffmpeg: l.ffmpeg.clone(),
             sevenzip: l.sevenzip.clone(),
         }
     }
@@ -266,8 +258,6 @@ pub struct Paths {
     pub preset: PathBuf,
     pub vault: PathBuf,
     pub handbrake: PathBuf,
-    pub ffprobe: PathBuf,
-    pub ffmpeg: PathBuf,
     pub sevenzip: PathBuf,
     /// (label, stored path) of each override that was replaced by the default.
     pub missing: Vec<(&'static str, PathBuf)>,
@@ -304,8 +294,6 @@ impl Setup {
         };
         let preset = pick("Video preset", &self.preset, &defaults.preset);
         let handbrake = pick("HandBrakeCLI", &self.tools.handbrake, &defaults.handbrake);
-        let ffprobe = pick("ffprobe", &self.tools.ffprobe, &defaults.ffprobe);
-        let ffmpeg = pick("ffmpeg", &self.tools.ffmpeg, &defaults.ffmpeg);
         let sevenzip = pick("7-Zip", &self.tools.sevenzip, &defaults.sevenzip);
         Paths {
             input: self.input.clone().unwrap_or_else(|| defaults.input.clone()),
@@ -317,8 +305,6 @@ impl Setup {
             vault: self.vault.clone().unwrap_or_else(|| defaults.vault.clone()),
             preset,
             handbrake,
-            ffprobe,
-            ffmpeg,
             sevenzip,
             missing,
         }
@@ -571,8 +557,6 @@ impl Remembered {
         take!(parallel);
         take!(vault);
         take!(tools.handbrake);
-        take!(tools.ffprobe);
-        take!(tools.ffmpeg);
         take!(tools.sevenzip);
         self.seen = now;
         self.touch(at);
@@ -714,8 +698,6 @@ mod tests {
             preset: root.join("preset.json"),
             vault: root.join("config").join("archive_passwords.json"),
             handbrake: root.join("found").join("HandBrakeCLI.exe"),
-            ffprobe: root.join("found").join("ffprobe.exe"),
-            ffmpeg: root.join("found").join("ffmpeg.exe"),
             sevenzip: root.join("found").join("7z.exe"),
         }
     }
@@ -743,8 +725,6 @@ mod tests {
                 vault: Some(root.join("vault.json")),
                 tools: Tools {
                     handbrake: Some(root.join("tools").join("HandBrakeCLI.exe")),
-                    ffprobe: Some(root.join("tools").join("ffprobe.exe")),
-                    ffmpeg: Some(root.join("tools").join("ffmpeg.exe")),
                     sevenzip: Some(root.join("tools").join("7z.exe")),
                 },
             },
@@ -803,6 +783,32 @@ mod tests {
     }
 
     #[test]
+    fn ffprobe_and_ffmpeg_overrides_of_earlier_builds_are_ignored() {
+        // Earlier builds restored the recording date with ffprobe and ffmpeg.
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join(FILE);
+        fs::write(
+            &path,
+            r#"{"version":1,"setup":{"quality":70,"tools":{"handbrake":"D:/HB/HandBrakeCLI.exe",
+                "ffprobe":"D:/ff/ffprobe.exe","ffmpeg":"D:/ff/ffmpeg.exe"}}}"#,
+        )
+        .unwrap();
+        let loaded = load(&path);
+        assert!(loaded.problem.is_none());
+        assert_eq!(loaded.settings.setup.quality, 70);
+        assert_eq!(
+            loaded.settings.setup.tools.handbrake,
+            Some(PathBuf::from("D:/HB/HandBrakeCLI.exe"))
+        );
+        save(&loaded.settings, &path).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(
+            !text.contains("ffprobe") && !text.contains("ffmpeg"),
+            "{text}"
+        );
+    }
+
+    #[test]
     fn the_shutdown_checkbox_is_never_stored() {
         let settings = every_field_changed(Path::new("C:\\x"));
         let value = serde_json::to_value(&settings).unwrap();
@@ -824,13 +830,11 @@ mod tests {
         let defaults = defaults(temp.path());
         let tools = temp.path().join("tools");
         fs::create_dir(&tools).unwrap();
-        fs::write(tools.join("ffmpeg.exe"), b"x").unwrap();
+        fs::write(tools.join("7z.exe"), b"x").unwrap();
         let setup = Setup {
             tools: Tools {
-                handbrake: None,
-                ffprobe: Some(tools.join("ffprobe.exe")), // missing
-                ffmpeg: Some(tools.join("ffmpeg.exe")),   // exists
-                sevenzip: Some("7z".into()),              // a program name on PATH
+                handbrake: Some(tools.join("HandBrakeCLI.exe")), // missing
+                sevenzip: Some(tools.join("7z.exe")),            // exists
             },
             preset: Some(temp.path().join("gone.json")),
             vault: Some(temp.path().join("new vault.json")), // not created yet: still used
@@ -838,23 +842,30 @@ mod tests {
         };
         let paths = setup.resolve(&defaults);
         assert_eq!(paths.handbrake, defaults.handbrake);
-        assert_eq!(paths.ffprobe, defaults.ffprobe);
-        assert_eq!(paths.ffmpeg, tools.join("ffmpeg.exe"));
-        assert_eq!(paths.sevenzip, PathBuf::from("7z"));
+        assert_eq!(paths.sevenzip, tools.join("7z.exe"));
         assert_eq!(paths.preset, defaults.preset);
         assert_eq!(paths.vault, temp.path().join("new vault.json"));
         assert_eq!(
             paths.missing,
             vec![
                 ("Video preset", temp.path().join("gone.json")),
-                ("ffprobe", tools.join("ffprobe.exe")),
+                ("HandBrakeCLI", tools.join("HandBrakeCLI.exe")),
             ]
         );
         let notice = paths.notice().unwrap();
         assert!(
-            notice.contains("ffprobe") && notice.contains("gone.json"),
+            notice.contains("HandBrakeCLI") && notice.contains("gone.json"),
             "{notice}"
         );
+        // A program name is looked up on PATH, so it is kept.
+        let named = Setup {
+            tools: Tools {
+                handbrake: None,
+                sevenzip: Some("7z".into()),
+            },
+            ..Setup::default()
+        };
+        assert_eq!(named.resolve(&defaults).sevenzip, PathBuf::from("7z"));
 
         // The sidebar stores an override only where it differs from discovery.
         let found = defaults.handbrake.display().to_string();
@@ -961,7 +972,7 @@ mod tests {
         )
         .unwrap();
         let loaded = load(&path);
-        assert!(loaded.problem.is_none(), "{:?}", loaded.problem);
+        assert!(loaded.problem.is_none());
         assert_eq!(loaded.file_version, Some(7));
         let s = &loaded.settings;
         assert_eq!(s.version, VERSION);

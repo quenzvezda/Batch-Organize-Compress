@@ -1,7 +1,7 @@
 use crate::{
     archive::{self, Archiver, Failure},
     diagnostics::Log,
-    metadata::{self, Media},
+    metadata::{self, Media, Problem},
     model::*,
     parallel, paths, planner,
     power::{self, Abort, PendingShutdown, Power},
@@ -165,9 +165,9 @@ impl Engine {
     }
     /// Spawn with an injected shutdown backend; tests pass a recorder instead of the real command.
     pub fn with_power(checkpoint: PathBuf, power: Box<dyn Power>) -> Self {
-        Self::with_backends(checkpoint, power, Box::new(metadata::Ffmpeg))
+        Self::with_backends(checkpoint, power, Box::new(metadata::Builtin))
     }
-    /// Spawn with injected shutdown and ffprobe/ffmpeg backends.
+    /// Spawn with injected shutdown and video metadata backends.
     pub fn with_backends(
         checkpoint: PathBuf,
         power: Box<dyn Power>,
@@ -175,7 +175,7 @@ impl Engine {
     ) -> Self {
         Self::with_archiver(checkpoint, power, media, Box::new(archive::SevenZip))
     }
-    /// Spawn with injected shutdown, ffprobe/ffmpeg and 7-Zip backends.
+    /// Spawn with injected shutdown, video metadata and 7-Zip backends.
     pub fn with_archiver(
         checkpoint: PathBuf,
         power: Box<dyn Power>,
@@ -351,7 +351,7 @@ struct Actor {
     send: Sender<Event>,
     session: Option<Session>,
     /// Jobs in flight, in the order they started: any number of image and copy jobs, or a
-    /// single video, metadata remux or archive (`exclusive`).
+    /// single video or archive (`exclusive`).
     active: Vec<(usize, Conversion)>,
     /// Last progress sent per job in flight, to send only changes.
     progress: HashMap<usize, VideoProgress>,
@@ -905,8 +905,6 @@ impl Actor {
             self.check_archiver(&planned)?;
             // Extraction starts at once; the queue is Ready once the files are planned.
             planned.state = BatchState::Running;
-        } else if planned.jobs.iter().any(|j| j.kind == Kind::Video) {
-            self.check_tools(&planned.config)?;
         }
         review.prepare_output()?;
         if let Some(previous) = &self.session {
@@ -1323,14 +1321,8 @@ impl Actor {
     /// its folder is removed; no other job changes.
     fn append_archive(&mut self, index: usize) -> Result<()> {
         let s = self.session.as_ref().context("Missing session")?;
-        let (id, config) = (s.jobs[index].id, s.config.clone());
-        let planned = planner::plan_archive(s, id).and_then(|planned| {
-            if planned.jobs.iter().any(|j| j.kind == Kind::Video) {
-                self.check_tools(&config)?;
-            }
-            Ok(planned)
-        });
-        match planned {
+        let id = s.jobs[index].id;
+        match planner::plan_archive(s, id) {
             Ok(planned) => {
                 let s = self.session.as_mut().context("Missing session")?;
                 let (files, folders) = (planned.jobs.len(), planned.folders.len());
@@ -1357,13 +1349,7 @@ impl Actor {
     /// extracted data and leaves the queue to be set up again, like a refused scan.
     fn finish_extraction(&mut self) -> Result<()> {
         let s = self.session.as_ref().context("Missing session")?;
-        let config = s.config.clone();
-        let planned = planner::plan_files(s).and_then(|planned| {
-            if planned.jobs.iter().any(|j| j.kind == Kind::Video) {
-                self.check_tools(&config)?;
-            }
-            Ok(planned)
-        });
+        let planned = planner::plan_files(s);
         let s = self.session.as_mut().context("Missing session")?;
         match planned {
             Ok(planned) => {
@@ -1407,65 +1393,53 @@ impl Actor {
             "names":SYSTEM_FILES});
         self.record("INFO", "system_files_skipped", None, data)
     }
-    /// Every video needs ffprobe, and ffmpeg when its source has a `creation_time`. Checked
-    /// at scan time so a missing tool surfaces before hours of encoding, not after.
-    fn check_tools(&mut self, config: &Config) -> Result<()> {
-        for (tool, name) in [(&config.ffprobe, "ffprobe"), (&config.ffmpeg, "ffmpeg")] {
-            let result = self.media.check(tool, name);
-            self.record(
-                if result.is_ok() { "INFO" } else { "ERROR" },
-                "metadata_tool_checked",
-                None,
-                json!({"tool":name,"path":tool,"error":result.as_ref().err().map(|e|format!("{e:#}"))}),
-            )?;
-            result.with_context(|| {
-                format!(
-                    "{name} is needed to keep the recording date of videos. Set its path under Advanced · conversion tools ({})",
-                    tool.display()
-                )
-            })?;
-        }
-        Ok(())
-    }
     /// Read the source `creation_time` before encoding, so the staged encode can get it back.
+    /// A source the reader cannot read fails here, before HandBrake runs: the app could not
+    /// tell whether the output would lose a date. A file in no container that keeps a date
+    /// reads as untagged (logged as a warning when the container is unknown).
     fn read_creation_time(&mut self, index: usize) -> Result<()> {
         let s = self.session.as_ref().context("Missing session")?;
-        let (job, ffprobe) = (&s.jobs[index], &s.config.ffprobe);
-        let found = self
-            .media
-            .probe(ffprobe, &job.input)
-            .and_then(|probe| metadata::creation_time(&probe));
-        let found = match found {
-            Ok(found) => found,
+        let job = &s.jobs[index];
+        let reading = match self.media.read(&job.input) {
+            Ok(reading) => reading,
             Err(error) => {
-                let message = format!("{error:#}");
                 self.record(
                     "ERROR",
                     "metadata_read_failed",
                     Some(job.id),
-                    json!({"input":job.input,"ffprobe":ffprobe,"error":message}),
+                    json!({"input":job.input,"problem":error.problem,"error":error.to_string()}),
                 )?;
                 anyhow::bail!(
-                    "Cannot read the recording date (creation_time) of the source with ffprobe, so the video was not encoded: {message}"
+                    "Cannot read the recording date (creation_time) of the source, so the video was not encoded: {error}"
                 );
             }
         };
+        let found = reading.creation_time();
         self.record(
-            "INFO",
+            if reading.warning.is_some() {
+                "WARN"
+            } else {
+                "INFO"
+            },
             "metadata_read",
             Some(job.id),
-            json!({"input":job.input,"creation_time":found.as_ref().map(|f|&f.0),
-                "tag":found.as_ref().map(|f|f.1.name())}),
+            json!({"input":job.input,"container":reading.container.name(),
+                "creation_time":found.map(|f|&f.0.value),"tag":found.map(|f|f.1.name()),
+                "source":found.map(|f|&f.0.source),"warning":reading.warning}),
         )?;
+        let (value, tag) = found.map(|(f, tag)| (f.value.clone(), tag)).unzip();
         let s = self.session.as_mut().context("Missing session")?;
-        s.jobs[index].creation_time = found.map(|(value, _)| value);
+        s.jobs[index].creation_time = value;
+        s.jobs[index].creation_tag = tag;
         Ok(())
     }
-    /// Check the encode kept for a metadata-only run. `Ok(Err(reason))` means it is missing
-    /// or unreadable and the job encodes again; `Err` fails the job and keeps the encode.
+    /// Check the encode kept for a restore-only run. `Ok(Err(reason))` means it is missing,
+    /// not an MP4 or damaged, and the job is converted again; `Err` fails the job and keeps
+    /// the encode, because a file that cannot be read (another program holds it, a disk
+    /// error) says nothing about an encode that may have taken hours.
     fn check_kept_encode(&mut self, index: usize) -> Result<std::result::Result<(), String>> {
         let s = self.session.as_ref().context("Missing session")?;
-        let (job, ffprobe) = (&s.jobs[index], &s.config.ffprobe);
+        let job = &s.jobs[index];
         if job.creation_time.is_none() {
             return Ok(Err("the source creation_time was not recorded".into()));
         }
@@ -1474,68 +1448,90 @@ impl Actor {
             Ok(_) => return Ok(Err("the kept encode is empty".into())),
             Err(error) => return Ok(Err(format!("the kept encode is missing: {error}"))),
         }
-        let Err(error) = self
-            .media
-            .probe(ffprobe, &job.staging)
-            .and_then(|probe| metadata::creation_time(&probe))
-        else {
-            return Ok(Ok(()));
-        };
-        // A broken ffprobe says nothing about the encode, which may have taken hours: keep it.
-        self.media
-            .check(ffprobe, "ffprobe")
-            .context("ffprobe cannot run, so the kept encode could not be checked")?;
-        Ok(Err(format!(
-            "ffprobe cannot read the kept encode: {error:#}"
-        )))
-    }
-    /// Start copying the staged encode into the second staging file with `creation_time` set.
-    fn start_remux(&mut self, index: usize) -> Result<Conversion> {
-        let s = self.session.as_ref().context("Missing session")?;
-        let (job, ffmpeg) = (&s.jobs[index], &s.config.ffmpeg);
-        let creation_time = job
-            .creation_time
-            .as_deref()
-            .context("Missing creation_time for the metadata step")?;
-        let target = metadata::remux_path(&job.staging);
-        if target.exists() {
-            fs::remove_file(&target)?; // A partial remux from a stop or crash.
+        match self.media.read(&job.staging) {
+            Ok(reading) if reading.container == metadata::Container::Mp4 => Ok(Ok(())),
+            Ok(reading) => Ok(Err(format!(
+                "the kept encode is not an MP4 ({})",
+                reading.container.name()
+            ))),
+            Err(error) if error.problem == Problem::Io => {
+                Err(anyhow::Error::new(error).context("The kept encode could not be read"))
+            }
+            Err(error) => Ok(Err(format!("the kept encode is damaged: {error}"))),
         }
-        // Read now, so a retry follows the preset as it is when the remux runs.
-        let faststart = metadata::faststart(&s.config.preset)?;
-        let remux = metadata::Remux {
-            encoded: &job.staging,
-            target: &target,
-            creation_time,
-            faststart,
-        };
-        let process = self.media.remux(ffmpeg, &remux)?;
-        self.record(
-            "INFO",
-            "metadata_remux_started",
-            Some(job.id),
-            json!({"converter_pid":process.id(),"ffmpeg":ffmpeg,"encoded":job.staging,
-                "target":target,"creation_time":creation_time,"faststart":faststart}),
-        )?;
-        Ok(process)
     }
-    /// The encode stays in staging, so Retry failed runs only the remux.
-    fn fail_remux(&mut self, index: usize, error: &anyhow::Error, output: &str) -> Result<()> {
+    /// Write the source's `creation_time` into the staged encode in place, then read it back.
+    /// It changes a few dozen bytes and takes milliseconds, so it runs right here on the
+    /// engine thread: no process starts, and Pause and Force stop have nothing to wait for.
+    /// The job is Staged afterwards, or Failed without ever being published undated.
+    fn restore(&mut self, index: usize) -> Result<()> {
+        let s = self.session.as_ref().context("Missing session")?;
+        let job = &s.jobs[index];
+        let value = job
+            .creation_time
+            .clone()
+            .context("Missing creation_time for the metadata step")?;
+        let started = Instant::now();
+        let media = &mut self.media;
+        let result = media.restore(&job.staging, &value).and_then(|restored| {
+            metadata::carries(&media.read(&job.staging)?, &value)?;
+            Ok(restored)
+        });
+        let ms = started.elapsed().as_secs_f64() * 1000.0;
+        let restored = match result {
+            Ok(restored) => restored,
+            Err(error) => return self.fail_restore(index, error.problem, &error),
+        };
         let s = self.session.as_mut().context("Missing session")?;
         let job = &mut s.jobs[index];
-        let target = metadata::remux_path(&job.staging);
-        let removed = !target.exists() || fs::remove_file(&target).is_ok();
-        job.state = JobState::Failed(format!(
-            "Could not restore the recording date (creation_time): {error:#}. The converted video is kept; Retry failed runs only this step."
-        ));
-        let data = json!({"error":format!("{error:#}"),"stderr_tail":tail(output),"staging":job.staging,
-            "encode_kept":job.staging.is_file(),"partial_removed":removed});
+        job.state = JobState::Staged;
+        job.step = Step::Convert; // Nothing is left to run for this job.
         let job_id = job.id;
-        self.record("ERROR", "metadata_remux_failed", Some(job_id), data)
+        let restored = json!({"staging":job.staging,"creation_time":value,
+            "tag":job.creation_tag.map(|t|t.name()),"boxes":restored.boxes,
+            "changed":restored.changed,"moov_offset":restored.moov_offset,"ms":ms});
+        let staged = json!({"staging":job.staging,"creation_time":value});
+        self.record("INFO", "metadata_restored", Some(job_id), restored)?;
+        self.record("INFO", "conversion_staged", Some(job_id), staged)
+    }
+    /// The date could not be restored: the job fails and is never published without it. A
+    /// damaged encode is removed, so Retry failed converts the video again; otherwise the
+    /// encode stays in staging and Retry failed runs only the restore.
+    fn fail_restore(
+        &mut self,
+        index: usize,
+        problem: Problem,
+        error: &dyn std::fmt::Display,
+    ) -> Result<()> {
+        let s = self.session.as_mut().context("Missing session")?;
+        let job = &mut s.jobs[index];
+        let damaged = problem == Problem::Damaged;
+        let removal = if damaged {
+            job.step = Step::Convert;
+            match fs::remove_file(&job.staging) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => Some(e.to_string()),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        job.state = JobState::Failed(if damaged {
+            format!(
+                "Could not restore the recording date (creation_time): {error}. The converted video is damaged and was discarded; Retry failed converts it again."
+            )
+        } else {
+            format!(
+                "Could not restore the recording date (creation_time): {error}. The converted video is kept; Retry failed runs only this step."
+            )
+        });
+        let data = json!({"error":error.to_string(),"problem":problem,"creation_time":job.creation_time,
+            "tag":job.creation_tag.map(|t|t.name()),"staging":job.staging,
+            "encode_kept":job.staging.is_file(),"step":job.step,"removal_error":removal});
+        let job_id = job.id;
+        self.record("ERROR", "metadata_restore_failed", Some(job_id), data)
     }
     /// A finished HandBrake run, copy or image conversion. A video whose source has a
-    /// `creation_time` moves straight on to the metadata remux, which still counts as the
-    /// current file for Pause.
+    /// `creation_time` gets it back at once (`restore`), as part of the current file.
     fn finish_conversion(&mut self, index: usize, mut process: Conversion) -> Result<()> {
         let s = self.session.as_mut().context("Missing session")?;
         let job = &mut s.jobs[index];
@@ -1561,26 +1557,23 @@ impl Actor {
             }
             Ok(())
         });
-        let remux = result.is_ok() && job.kind == Kind::Video && job.creation_time.is_some();
+        let restore = result.is_ok() && job.kind == Kind::Video && job.creation_time.is_some();
         job.state = match result {
             Ok(()) => JobState::Staged,
             Err(error) => JobState::Failed(format!("{error:#}")),
         };
         let job_id = job.id;
         let failed = matches!(job.state, JobState::Failed(_));
-        if remux {
+        if restore {
             job.step = Step::Metadata;
-            job.state = JobState::Pending; // Running again once the remux has started.
-            let data = json!({"converter_pid":converter_pid,"staging":job.staging,"creation_time":job.creation_time});
+            job.state = JobState::Running; // Still the current file until the date is back.
+            let bytes = fs::metadata(&job.staging).map(|m| m.len()).ok();
+            let data = json!({"converter_pid":converter_pid,"staging":job.staging,"bytes":bytes,"creation_time":job.creation_time});
             self.record("INFO", "conversion_encoded", Some(job_id), data)?;
-            match self.start_remux(index) {
-                Ok(process) => {
-                    let s = self.session.as_mut().context("Missing session")?;
-                    s.jobs[index].state = JobState::Running;
-                    self.active.push((index, process));
-                }
-                Err(error) => self.fail_remux(index, &error, "")?,
-            }
+            // Before the encode is touched: a crash in the restore resumes with only the
+            // restore, and HandBrake does not run again.
+            self.save()?;
+            self.restore(index)?;
         } else {
             let mut data = json!({"converter_pid":converter_pid,"state":job.state,"staging":job.staging,
                 "output":job.output,"creation_time":job.creation_time});
@@ -1606,50 +1599,6 @@ impl Actor {
         }
         Ok(())
     }
-    /// A finished metadata remux: verify the tag, then replace the staged encode atomically.
-    fn finish_remux(&mut self, index: usize, mut process: Conversion) -> Result<()> {
-        let s = self.session.as_ref().context("Missing session")?;
-        let (job, ffprobe) = (&s.jobs[index], &s.config.ffprobe);
-        let target = metadata::remux_path(&job.staging);
-        let creation_time = job.creation_time.clone().unwrap_or_default();
-        let media = &mut self.media;
-        let result = process
-            .finish()
-            .and_then(|_| {
-                ensure!(
-                    fs::metadata(&target)?.len() > 0,
-                    "ffmpeg produced an empty file"
-                );
-                fs::OpenOptions::new()
-                    .write(true)
-                    .open(&target)?
-                    .sync_all()?;
-                metadata::carries(&media.probe(ffprobe, &target)?, &creation_time)
-            })
-            // Same folder, so the encode is replaced in one step. Nothing links to it yet.
-            .and_then(|_| {
-                fs::rename(&target, &job.staging)
-                    .context("Cannot replace the staged encode with the remuxed file")
-            });
-        if let Err(error) = result {
-            self.fail_remux(index, &error, &process.output())?;
-        } else {
-            let s = self.session.as_mut().context("Missing session")?;
-            let job = &mut s.jobs[index];
-            job.state = JobState::Staged;
-            job.step = Step::Convert; // Nothing is left to run for this job.
-            let job_id = job.id;
-            let data = json!({"staging":job.staging,"creation_time":job.creation_time});
-            self.record(
-                "INFO",
-                "metadata_remux_finished",
-                Some(job_id),
-                data.clone(),
-            )?;
-            self.record("INFO", "conversion_staged", Some(job_id), data)?;
-        }
-        self.finish_step(index)
-    }
     /// A step of the job at `index` ended: settle a pause once nothing runs, then
     /// checkpoint. At once for a state change, a video or an archive; an image or a copy
     /// within `save_interval`, because one that is staged but not yet in the checkpoint is
@@ -1673,9 +1622,8 @@ impl Actor {
             self.save_later()
         }
     }
-    /// Prepare and launch the next step of a pending job. `None` means its output was
-    /// already published before a crash.
-    fn start_job(&mut self, index: usize) -> Result<Option<Conversion>> {
+    /// Prepare and launch the next step of a pending job.
+    fn start_job(&mut self, index: usize) -> Result<Start> {
         let s = self.session.as_mut().context("Missing session")?;
         if s.jobs[index].kind == Kind::Image {
             // Checked on the worker thread: on a hard disk busy with the images in flight
@@ -1690,10 +1638,10 @@ impl Actor {
                 self.wake.clone(),
                 move || prepare_job(&job),
             )
-            .map(Some);
+            .map(Start::Running);
         }
         if prepare_job(&s.jobs[index])? {
-            return Ok(None);
+            return Ok(Start::Published);
         }
         if s.jobs[index].step == Step::Metadata {
             match self.check_kept_encode(index)? {
@@ -1701,8 +1649,8 @@ impl Actor {
                     let s = self.session.as_ref().context("Missing session")?;
                     let job = &s.jobs[index];
                     let data = json!({"staging":job.staging,"creation_time":job.creation_time});
-                    self.record("INFO", "metadata_retry_remux_only", Some(job.id), data)?;
-                    return self.start_remux(index).map(Some);
+                    self.record("INFO", "metadata_retry_restore_only", Some(job.id), data)?;
+                    return Ok(Start::Restore);
                 }
                 Err(reason) => {
                     let s = self.session.as_mut().context("Missing session")?;
@@ -1721,7 +1669,7 @@ impl Actor {
             self.read_creation_time(index)?;
         }
         let s = self.session.as_ref().context("Missing session")?;
-        Conversion::spawn_with(&s.jobs[index], &s.config, self.wake.clone()).map(Some)
+        Conversion::spawn_with(&s.jobs[index], &s.config, self.wake.clone()).map(Start::Running)
     }
     /// Stop an extraction whose output has not grown for `stall_timeout`, and fail it.
     fn watch_stall(&mut self, index: usize) -> Result<()> {
@@ -1889,11 +1837,9 @@ impl Actor {
             self.stall = None;
             let s = self.session.as_mut().context("Missing active session")?;
             let job = &mut s.jobs[index];
-            // A stopped remux keeps the finished encode, so resume runs only the remux.
-            let partial = match job.step {
-                Step::Convert => job.staging.clone(),
-                Step::Metadata => metadata::remux_path(&job.staging),
-            };
+            // Only a conversion is ever in flight: the date restore of a finished encode
+            // runs on this thread and ends before a command is handled.
+            let partial = job.staging.clone();
             if job.kind == Kind::Archive {
                 // The partly extracted folder; the archive is extracted again from the start,
                 // its password attempts too (a password that already worked goes first).
@@ -1909,7 +1855,7 @@ impl Actor {
                 let data = json!({"staging":job.staging,"output":job.output,"state":job.state});
                 self.record("INFO", "published_kept", job_id, data)?;
                 continue;
-            } else if partial.exists() {
+            } else if job.step == Step::Convert && partial.exists() {
                 fs::remove_file(&partial)?;
             }
             job.state = JobState::Pending;
@@ -2285,10 +2231,9 @@ impl Actor {
             self.stall = None;
             let job = &self.session.as_ref().context("Missing session")?.jobs[index];
             self.note(exclusive(job));
-            match (job.kind, job.step) {
-                (Kind::Archive, _) => self.finish_archive(index, process)?,
-                (_, Step::Convert) => self.finish_conversion(index, process)?,
-                (_, Step::Metadata) => self.finish_remux(index, process)?,
+            match job.kind {
+                Kind::Archive => self.finish_archive(index, process)?,
+                _ => self.finish_conversion(index, process)?,
             }
         }
         // The pause settled with the last of several jobs: the checkpoint has them all.
@@ -2347,8 +2292,8 @@ impl Actor {
         }
     }
     /// A running batch: start pending jobs in plan order. Image and copy jobs run side by
-    /// side up to the limit and the memory budget; a video, a metadata remux or an archive
-    /// waits until nothing runs and then runs alone. Nothing pending and nothing running
+    /// side up to the limit and the memory budget; a video or an archive waits until nothing
+    /// runs and then runs alone. Nothing pending and nothing running
     /// moves on to the planning of the extracted files or to Finalizing.
     fn dispatch(&mut self) -> Result<()> {
         let s = self.session.as_ref().context("Missing session")?;
@@ -2376,7 +2321,7 @@ impl Actor {
             }
             let s = self.session.as_ref().context("Missing session")?;
             if s.state != BatchState::Running {
-                break; // A failed archive or remux start can end the run.
+                break; // A failed archive start can end the run.
             }
             let Some(index) = s.jobs.iter().position(|j| j.state == JobState::Pending) else {
                 break;
@@ -2531,7 +2476,8 @@ impl Actor {
             }
         }
     }
-    /// Start an archive, a video or a metadata remux, which runs alone. Checkpointed at once.
+    /// Start an archive or a video (or restore a kept encode's date), which runs alone.
+    /// Checkpointed at once.
     fn start_alone(&mut self, index: usize) -> Result<()> {
         let s = self.session.as_ref().context("Missing session")?;
         if s.jobs[index].kind == Kind::Archive {
@@ -2551,18 +2497,19 @@ impl Actor {
         self.note(true);
         self.save()
     }
-    /// Start a video, image or copy job (or a kept encode's remux): Running, or Completed
-    /// when its output was published before a crash, or Failed when it cannot start.
+    /// Start a video, image or copy job: Running, or Completed when its output was published
+    /// before a crash, or Failed when it cannot start. A kept encode only gets its date back
+    /// (`restore`), which ends before this returns.
     fn start_file(&mut self, index: usize, estimate: u64) -> Result<()> {
         if let Some(s) = &self.session {
             self.prober.forget(s.jobs[index].id);
         }
         let result = self.start_job(index);
-        let in_flight = self.active.len() + usize::from(matches!(result, Ok(Some(_))));
+        let in_flight = self.active.len() + usize::from(matches!(result, Ok(Start::Running(_))));
         let s = self.session.as_mut().context("Missing session")?;
         let job = &mut s.jobs[index];
         match result {
-            Ok(Some(process)) => {
+            Ok(Start::Running(process)) => {
                 if let Some(log) = &self.log
                     && job.step == Step::Convert
                 {
@@ -2576,8 +2523,15 @@ impl Actor {
                     self.reserved.insert(index, estimate);
                 }
             }
-            Ok(None) => job.state = JobState::Completed,
-            Err(error) if job.step == Step::Metadata => self.fail_remux(index, &error, "")?,
+            Ok(Start::Published) => job.state = JobState::Completed,
+            Ok(Start::Restore) => {
+                job.state = JobState::Running;
+                self.restore(index)?;
+            }
+            // The kept encode could not be checked: it stays for the next retry.
+            Err(error) if job.step == Step::Metadata => {
+                self.fail_restore(index, Problem::Io, &format!("{error:#}"))?
+            }
             Err(error) => {
                 if let Some(log) = &self.log {
                     log.event(
@@ -2876,9 +2830,19 @@ fn cleanup_workspace(log: &Option<Log>, s: &Session) -> Result<()> {
     result
 }
 
-/// A video, a metadata remux or an archive: it runs with no other job.
+/// A video (its encode or the restore of its date) or an archive: it runs with no other job.
 fn exclusive(job: &Job) -> bool {
-    matches!(job.kind, Kind::Video | Kind::Archive) || job.step == Step::Metadata
+    matches!(job.kind, Kind::Video | Kind::Archive)
+}
+
+/// What `Actor::start_job` did with a pending job.
+enum Start {
+    /// A converter process or worker thread runs it.
+    Running(Conversion),
+    /// Its output was published before a crash.
+    Published,
+    /// Its encode is kept and usable: only the date restore is left.
+    Restore,
 }
 
 /// Estimated memory of an image or copy job, for the memory budget. An image whose header
@@ -2907,7 +2871,7 @@ fn prepare_job(job: &Job) -> Result<bool> {
         return Ok(true);
     }
     if job.step == Step::Metadata {
-        return Ok(false); // The staged encode is kept for the remux.
+        return Ok(false); // The staged encode is kept for the date restore.
     }
     if job.staging.exists() {
         fs::remove_file(&job.staging)?;
@@ -3167,8 +3131,6 @@ mod tests {
             input: root.join("in"),
             output: root.join("out"),
             handbrake: "does-not-exist".into(),
-            ffprobe: "does-not-exist".into(),
-            ffmpeg: "does-not-exist".into(),
             sevenzip: "7z".into(),
             vault: root.join("vault.json"),
             preset: "".into(),
@@ -3794,70 +3756,98 @@ mod tests {
             assert!(events.try_iter().any(|e| matches!(e, Event::Notice(_))));
         }
     }
-    /// Stands in for ffprobe and ffmpeg. A probe answers from `probes` by path; other paths
-    /// probe as untagged. A remux copies the encode and tags the copy, or fails like ffmpeg.
+    /// Stands in for the date reader and the in-place patch. A read answers from `readings`
+    /// by path, else as an MP4 without a date; a restore makes the next read of that path
+    /// carry the value, or fails with the problem set in `fail_restore`.
     #[derive(Clone, Default)]
     struct FakeMedia {
         calls: Arc<Mutex<Vec<String>>>,
-        probes: Arc<Mutex<std::collections::HashMap<PathBuf, String>>>,
-        fail_check: bool,
-        fail_probe: Arc<Mutex<bool>>,
-        fail_remux: Arc<Mutex<bool>>,
-        /// The ffmpeg arguments of each remux.
-        args: Arc<Mutex<Vec<Vec<String>>>>,
+        readings: Arc<Mutex<HashMap<PathBuf, metadata::Reading>>>,
+        fail_read: Arc<Mutex<Option<Problem>>>,
+        fail_restore: Arc<Mutex<Option<Problem>>>,
+        /// The restore "succeeds" but the file reads back with another date.
+        wrong_value: Arc<Mutex<bool>>,
+        /// The checkpoint to look at when a restore starts, and the job state and step it
+        /// held at that moment.
+        checkpoint: Option<PathBuf>,
+        checkpointed: Arc<Mutex<Vec<(JobState, Step)>>>,
     }
     impl FakeMedia {
         fn calls(&self) -> Vec<String> {
             self.calls.lock().unwrap().clone()
         }
-        fn tag(&self, path: &std::path::Path, probe: String) {
-            self.probes.lock().unwrap().insert(path.into(), probe);
+        fn tag(&self, path: &std::path::Path, reading: metadata::Reading) {
+            self.readings.lock().unwrap().insert(path.into(), reading);
+        }
+    }
+    fn failure(problem: Problem) -> metadata::Error {
+        match problem {
+            Problem::Io => metadata::Error::io(std::io::Error::other("fixture: file in use")),
+            Problem::Damaged => metadata::Error::damaged("fixture: no moov box"),
+            Problem::Unwritable => metadata::Error::unwritable("fixture: after 2040"),
+        }
+    }
+    fn mp4(format: Option<&str>, stream: Option<&str>) -> metadata::Reading {
+        let found = |value: Option<&str>, source: &str| {
+            value.map(|value| metadata::Found {
+                value: value.into(),
+                source: source.into(),
+            })
+        };
+        metadata::Reading {
+            container: metadata::Container::Mp4,
+            format: found(format, "mvhd v0"),
+            stream: found(stream, "trak[0]/mdhd v0"),
+            warning: None,
         }
     }
     impl Media for FakeMedia {
-        fn check(&mut self, _: &std::path::Path, name: &str) -> Result<()> {
-            self.calls.lock().unwrap().push(format!("check {name}"));
-            ensure!(!self.fail_check, "fixture: {name} not found");
-            Ok(())
-        }
-        fn probe(&mut self, _: &std::path::Path, path: &std::path::Path) -> Result<String> {
+        fn read(&mut self, path: &std::path::Path) -> Result<metadata::Reading, metadata::Error> {
             let name = path.file_name().unwrap().to_string_lossy();
-            self.calls.lock().unwrap().push(format!("probe {name}"));
-            ensure!(!*self.fail_probe.lock().unwrap(), "fixture: ffprobe failed");
-            Ok(self
-                .probes
-                .lock()
-                .unwrap()
-                .get(path)
-                .cloned()
-                .unwrap_or("{}".into()))
+            self.calls.lock().unwrap().push(format!("read {name}"));
+            if let Some(problem) = *self.fail_read.lock().unwrap() {
+                return Err(failure(problem));
+            }
+            let readings = self.readings.lock().unwrap();
+            Ok(readings.get(path).cloned().unwrap_or(mp4(None, None)))
         }
-        fn remux(&mut self, _: &std::path::Path, remux: &metadata::Remux) -> Result<Conversion> {
+        fn restore(
+            &mut self,
+            path: &std::path::Path,
+            value: &str,
+        ) -> Result<metadata::Restored, metadata::Error> {
+            let name = path.file_name().unwrap().to_string_lossy();
             self.calls
                 .lock()
                 .unwrap()
-                .push(format!("remux {}", remux.creation_time));
-            self.args.lock().unwrap().push(
-                remux
-                    .args()
-                    .iter()
-                    .map(|a| a.to_string_lossy().into_owned())
-                    .collect(),
-            );
-            if *self.fail_remux.lock().unwrap() {
-                fs::write(remux.target, b"partial")?;
-                return Ok(Conversion::exit_fixture(1, "fixture: Invalid data found"));
+                .push(format!("restore {name} {value}"));
+            if let Some(checkpoint) = &self.checkpoint {
+                let job = session::load(checkpoint).unwrap().jobs.remove(0);
+                self.checkpointed
+                    .lock()
+                    .unwrap()
+                    .push((job.state, job.step));
             }
-            fs::copy(remux.encoded, remux.target)?;
-            self.tag(remux.target, tagged(remux.creation_time));
-            Ok(Conversion::exit_fixture(0, ""))
+            if let Some(problem) = *self.fail_restore.lock().unwrap() {
+                return Err(failure(problem));
+            }
+            fs::metadata(path).map_err(metadata::Error::io)?;
+            let written = if *self.wrong_value.lock().unwrap() {
+                "2001-01-01T00:00:00.000000Z"
+            } else {
+                value
+            };
+            self.tag(path, mp4(Some(written), Some(written)));
+            Ok(metadata::Restored {
+                raw: 0,
+                boxes: 5,
+                changed: 5,
+                moov_offset: 32,
+            })
         }
     }
     const TAKEN: &str = "2021-06-15T08:30:00.000000Z";
-    fn tagged(creation_time: &str) -> String {
-        format!(r#"{{"streams":[],"format":{{"tags":{{"creation_time":"{creation_time}"}}}}}}"#)
-    }
-    /// An actor with a log and the given fake tools.
+    /// An actor with a log and the given fake reader and patch.
     fn media_actor(root: &std::path::Path, media: &FakeMedia) -> (Actor, Receiver<Event>) {
         let (mut a, events) = actor_with(root, FakePower::default());
         a.log = Some(Log::open(&root.join("logs")).unwrap());
@@ -3884,6 +3874,7 @@ mod tests {
         fs::write(&s.jobs[0].staging, b"encoded").unwrap();
         s.jobs[0].state = JobState::Running;
         s.jobs[0].creation_time = creation_time.map(Into::into);
+        s.jobs[0].creation_tag = creation_time.map(|_| metadata::Tag::Format);
         s.state = BatchState::Running;
         a.session = Some(s);
         a.active = vec![(0, Conversion::exit_fixture(0, ""))];
@@ -3913,51 +3904,68 @@ mod tests {
     fn job(a: &Actor) -> &Job {
         &a.session.as_ref().unwrap().jobs[0]
     }
+    fn filename(path: &std::path::Path) -> String {
+        path.file_name().unwrap().to_string_lossy().into_owned()
+    }
     #[test]
     fn source_creation_time_is_read_before_the_encoder_starts() {
-        for (probe, tag) in [
-            (tagged(TAKEN), "format"),
+        for (reading, tag) in [
             (
-                format!(
-                    r#"{{"streams":[{{"tags":{{"creation_time":"{TAKEN}"}}}}],"format":{{}}}}"#
-                ),
-                "video_stream",
+                mp4(Some(TAKEN), Some("2020-01-01T00:00:00.000000Z")),
+                "format",
             ),
+            (mp4(None, Some(TAKEN)), "video_stream"),
         ] {
             let root = tempfile::tempdir().unwrap();
             let media = FakeMedia::default();
             let (mut a, _events) = media_actor(root.path(), &media);
             let s = planned_video(root.path());
-            media.tag(&s.jobs[0].input, probe);
+            media.tag(&s.jobs[0].input, reading);
             a.session = Some(s);
             a.command(Command::Resume).unwrap();
             a.tick().unwrap();
-            assert_eq!(media.calls(), ["probe clip.mp4"]);
+            assert_eq!(media.calls(), ["read clip.mp4"]);
             assert_eq!(job(&a).creation_time.as_deref(), Some(TAKEN));
             let read = records(root.path(), "metadata_read");
+            assert_eq!(read[0]["level"], "INFO");
             assert_eq!(read[0]["data"]["tag"], tag);
             assert_eq!(read[0]["data"]["creation_time"], TAKEN);
+            assert_eq!(read[0]["data"]["container"], "mp4");
             // The fixture HandBrake does not exist, so the encode was attempted after the read.
             assert_eq!(records(root.path(), "job_start_failed").len(), 1);
             let restored = session::load(&a.checkpoint).unwrap();
             assert_eq!(restored.jobs[0].creation_time.as_deref(), Some(TAKEN));
+            assert_eq!(restored.jobs[0].creation_tag.map(|t| t.name()), Some(tag));
         }
     }
     #[test]
-    fn untagged_source_is_staged_and_published_without_a_remux() {
-        let root = tempfile::tempdir().unwrap();
-        let media = FakeMedia::default();
-        let (mut a, _events) = media_actor(root.path(), &media);
-        let s = planned_video(root.path());
-        a.session = Some(s);
-        a.command(Command::Resume).unwrap();
-        a.tick().unwrap();
-        let read = records(root.path(), "metadata_read");
-        assert_eq!(read[0]["level"], "INFO");
-        assert!(read[0]["data"]["creation_time"].is_null());
-        assert_eq!(job(&a).creation_time, None);
+    fn untagged_and_unknown_sources_are_encoded_and_published_without_a_restore() {
+        let unknown = metadata::Reading {
+            container: metadata::Container::Unknown,
+            format: None,
+            stream: None,
+            warning: Some("fixture: not a container".into()),
+        };
+        for (reading, level) in [(mp4(None, None), "INFO"), (unknown, "WARN")] {
+            let root = tempfile::tempdir().unwrap();
+            let media = FakeMedia::default();
+            let (mut a, _events) = media_actor(root.path(), &media);
+            let s = planned_video(root.path());
+            media.tag(&s.jobs[0].input, reading);
+            a.session = Some(s);
+            a.command(Command::Resume).unwrap();
+            a.tick().unwrap();
+            let read = records(root.path(), "metadata_read");
+            assert_eq!(read[0]["level"], level);
+            assert!(read[0]["data"]["creation_time"].is_null());
+            assert_eq!(job(&a).creation_time, None);
+            // Not a failure: the encode was attempted (the fixture HandBrake is missing).
+            assert!(records(root.path(), "metadata_read_failed").is_empty());
+            assert_eq!(records(root.path(), "job_start_failed").len(), 1);
+        }
 
         let root = tempfile::tempdir().unwrap();
+        let media = FakeMedia::default();
         let (mut a, _events) = media_actor(root.path(), &media);
         encoded(&mut a, root.path(), None);
         let output = job(&a).output.clone();
@@ -3965,60 +3973,76 @@ mod tests {
         assert_eq!(a.session.as_ref().unwrap().state, BatchState::Finished);
         assert_eq!(job(&a).state, JobState::Completed);
         assert_eq!(fs::read(output).unwrap(), b"encoded");
-        assert!(!media.calls().iter().any(|c| c.starts_with("remux")));
+        assert!(media.calls().is_empty());
     }
     #[test]
-    fn failed_source_read_fails_the_job_before_encoding() {
+    fn unreadable_source_fails_the_job_before_encoding() {
+        for problem in [Problem::Io, Problem::Damaged] {
+            let root = tempfile::tempdir().unwrap();
+            let media = FakeMedia::default();
+            *media.fail_read.lock().unwrap() = Some(problem);
+            let (mut a, _events) = media_actor(root.path(), &media);
+            a.session = Some(planned_video(root.path()));
+            a.command(Command::Resume).unwrap();
+            a.tick().unwrap();
+            let JobState::Failed(error) = &job(&a).state else {
+                panic!("expected a failed job");
+            };
+            assert!(error.contains("was not encoded"), "{error}");
+            let failed = records(root.path(), "metadata_read_failed");
+            assert_eq!(failed[0]["data"]["problem"], json!(problem));
+            assert!(records(root.path(), "job_started").is_empty());
+        }
+    }
+    #[test]
+    fn tagged_encode_gets_its_date_in_staging_before_publish_and_pause_does_not_wait() {
         let root = tempfile::tempdir().unwrap();
-        let media = FakeMedia::default();
-        *media.fail_probe.lock().unwrap() = true;
-        let (mut a, _events) = media_actor(root.path(), &media);
-        a.session = Some(planned_video(root.path()));
-        a.command(Command::Resume).unwrap();
-        a.tick().unwrap();
-        let JobState::Failed(error) = &job(&a).state else {
-            panic!("expected a failed job");
+        let (mut a, _events) = media_actor(root.path(), &FakeMedia::default());
+        let media = FakeMedia {
+            checkpoint: Some(a.checkpoint.clone()),
+            ..FakeMedia::default()
         };
-        assert!(error.contains("was not encoded"), "{error}");
-        assert_eq!(records(root.path(), "metadata_read_failed").len(), 1);
-        assert!(records(root.path(), "job_started").is_empty());
-    }
-    #[test]
-    fn tagged_encode_is_remuxed_in_staging_before_publish_and_pause_waits_for_it() {
-        let root = tempfile::tempdir().unwrap();
-        let media = FakeMedia::default();
-        let (mut a, _events) = media_actor(root.path(), &media);
+        a.media = Box::new(media.clone());
         encoded(&mut a, root.path(), Some(TAKEN));
         let (staging, output) = (job(&a).staging.clone(), job(&a).output.clone());
         let source = fs::read(&job(&a).input).unwrap();
         a.command(Command::Pause).unwrap();
         assert_eq!(a.session.as_ref().unwrap().state, BatchState::Pausing);
-        while job(&a).step == Step::Convert {
+        // The tick that collects the encode restores its date and settles the pause: there
+        // is no process to wait for, so the restore step is never seen in progress.
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while a.session.as_ref().unwrap().state == BatchState::Pausing {
+            assert_eq!(job(&a).step, Step::Convert);
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the pause did not settle"
+            );
+            thread::sleep(Duration::from_millis(5));
             a.tick().unwrap();
-            thread::sleep(Duration::from_millis(10));
         }
-        // The encode finished; the remux runs as part of the current file.
-        assert_eq!(
-            (job(&a).state.clone(), job(&a).step),
-            (JobState::Running, Step::Metadata)
-        );
-        assert_eq!(a.session.as_ref().unwrap().state, BatchState::Pausing);
-        assert!(!output.exists());
-        settle(&mut a);
         assert_eq!(a.session.as_ref().unwrap().state, BatchState::Paused);
         assert_eq!(
             (job(&a).state.clone(), job(&a).step),
             (JobState::Staged, Step::Convert)
         );
-        assert!(!metadata::remux_path(&staging).exists());
-        assert!(!output.exists()); // Publication still waits for Finalizing.
+        // The checkpoint said Metadata before the encode was touched; a restart at that
+        // moment loads it as pending with only the restore left.
+        assert_eq!(
+            *media.checkpointed.lock().unwrap(),
+            [(JobState::Pending, Step::Metadata)]
+        );
         assert_eq!(
             media.calls(),
             [
-                format!("remux {TAKEN}"),
-                format!("probe {}", filename(&metadata::remux_path(&staging)))
+                format!("restore {} {TAKEN}", filename(&staging)),
+                format!("read {}", filename(&staging))
             ]
         );
+        assert!(!output.exists()); // Publication still waits for Finalizing.
+        let restored = records(root.path(), "metadata_restored");
+        assert_eq!(restored[0]["data"]["creation_time"], TAKEN);
+        assert_eq!(restored[0]["data"]["tag"], "format");
+        assert_eq!(restored[0]["data"]["boxes"], 5);
         a.command(Command::Resume).unwrap();
         settle(&mut a);
         assert_eq!(a.session.as_ref().unwrap().state, BatchState::Finished);
@@ -4026,191 +4050,221 @@ mod tests {
         assert_eq!(fs::read(&job(&a).input).unwrap(), source); // Source untouched.
         for event in [
             "conversion_encoded",
-            "metadata_remux_started",
-            "metadata_remux_finished",
+            "metadata_restored",
             "conversion_staged",
             "output_published",
         ] {
             assert_eq!(records(root.path(), event).len(), 1, "{event}");
         }
+        assert!(records(root.path(), "metadata_restore_failed").is_empty());
     }
-    fn filename(path: &std::path::Path) -> String {
-        path.file_name().unwrap().to_string_lossy().into_owned()
-    }
-    #[test]
-    fn remux_keeps_fast_start_only_for_web_optimized_presets() {
-        for (preset, faststart) in [
-            (
-                r#"{"PresetList":[{"PresetName":"Fixture","Optimize":true}]}"#,
-                true,
-            ),
-            (
-                r#"{"PresetList":[{"PresetName":"Fixture","Optimize":false}]}"#,
-                false,
-            ),
-        ] {
-            let root = tempfile::tempdir().unwrap();
-            let media = FakeMedia::default();
-            let (mut a, _events) = media_actor(root.path(), &media);
-            encoded(&mut a, root.path(), Some(TAKEN));
-            fs::write(&a.session.as_ref().unwrap().config.preset, preset).unwrap();
-            settle(&mut a);
-            assert_eq!(job(&a).state, JobState::Completed);
-            let args = media.args.lock().unwrap().clone();
-            assert_eq!(args.len(), 1);
-            let movflags = args[0].windows(2).any(|w| w == ["-movflags", "+faststart"]);
-            assert_eq!(movflags, faststart, "{preset}");
-            let started = records(root.path(), "metadata_remux_started");
-            assert_eq!(started[0]["data"]["faststart"], faststart);
-        }
-    }
-    #[test]
-    fn failed_remux_keeps_the_encode_and_retry_runs_only_the_remux() {
-        let root = tempfile::tempdir().unwrap();
-        let media = FakeMedia::default();
-        *media.fail_remux.lock().unwrap() = true;
-        let (mut a, _events) = media_actor(root.path(), &media);
-        encoded(&mut a, root.path(), Some(TAKEN));
+    /// A batch whose only video failed in the date restore, settled.
+    fn failed_restore(
+        root: &std::path::Path,
+        media: &FakeMedia,
+        problem: Option<Problem>,
+    ) -> (Actor, PathBuf, PathBuf) {
+        *media.fail_restore.lock().unwrap() = problem;
+        let (mut a, _events) = media_actor(root, media);
+        encoded(&mut a, root, Some(TAKEN));
         let (staging, output) = (job(&a).staging.clone(), job(&a).output.clone());
         settle(&mut a);
         let s = a.session.as_ref().unwrap();
         assert_eq!((s.state, s.failed()), (BatchState::Finished, 1));
+        assert!(!output.exists()); // Never published without its date.
+        (a, staging, output)
+    }
+    #[test]
+    fn restore_failures_keep_the_encode_and_retry_runs_only_the_restore() {
+        for (problem, wrong_value, expected) in [
+            (Some(Problem::Unwritable), false, "unwritable"),
+            (Some(Problem::Io), false, "io"),
+            // The patch reported success, but the file reads back with another date.
+            (None, true, "unwritable"),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let media = FakeMedia::default();
+            *media.wrong_value.lock().unwrap() = wrong_value;
+            let (mut a, staging, output) = failed_restore(root.path(), &media, problem);
+            let JobState::Failed(error) = &job(&a).state else {
+                panic!("expected a failed job");
+            };
+            assert!(error.contains("converted video is kept"), "{error}");
+            assert_eq!(job(&a).step, Step::Metadata);
+            assert_eq!(fs::read(&staging).unwrap(), b"encoded");
+            let failed = records(root.path(), "metadata_restore_failed");
+            assert_eq!(failed[0]["data"]["problem"], expected);
+            assert_eq!(failed[0]["data"]["encode_kept"], true);
+            assert_eq!(failed[0]["data"]["creation_time"], TAKEN);
+            // The step and the date survive a restart.
+            let restored = session::load(&a.checkpoint).unwrap();
+            assert_eq!(restored.jobs[0].step, Step::Metadata);
+            assert_eq!(restored.jobs[0].creation_time.as_deref(), Some(TAKEN));
+            a.session = Some(restored);
+            *media.fail_restore.lock().unwrap() = None;
+            *media.wrong_value.lock().unwrap() = false;
+            media.calls.lock().unwrap().clear();
+            a.command(Command::RetryFailed).unwrap();
+            a.command(Command::Resume).unwrap();
+            settle(&mut a);
+            assert_eq!(a.session.as_ref().unwrap().state, BatchState::Finished);
+            assert_eq!(job(&a).state, JobState::Completed);
+            assert_eq!(fs::read(&output).unwrap(), b"encoded");
+            // Only the kept encode was checked and restored; HandBrake never ran again (its
+            // fixture path does not exist, so an encode attempt would have failed the job).
+            let name = filename(&staging);
+            assert_eq!(
+                media.calls(),
+                [
+                    format!("read {name}"),
+                    format!("restore {name} {TAKEN}"),
+                    format!("read {name}")
+                ]
+            );
+            assert!(records(root.path(), "job_started").is_empty());
+            assert!(records(root.path(), "job_start_failed").is_empty());
+            assert_eq!(records(root.path(), "metadata_retry_restore_only").len(), 1);
+        }
+    }
+    #[test]
+    fn a_damaged_encode_is_discarded_and_retry_encodes_again() {
+        let root = tempfile::tempdir().unwrap();
+        let media = FakeMedia::default();
+        let (mut a, staging, _) = failed_restore(root.path(), &media, Some(Problem::Damaged));
         let JobState::Failed(error) = &job(&a).state else {
             panic!("expected a failed job");
         };
-        assert!(error.contains("converted video is kept"), "{error}");
-        assert_eq!(job(&a).step, Step::Metadata);
-        assert_eq!(fs::read(&staging).unwrap(), b"encoded");
-        assert!(!metadata::remux_path(&staging).exists());
-        assert!(!output.exists()); // Never published without the tag.
-        let failed = records(root.path(), "metadata_remux_failed");
-        assert!(
-            failed[0]["data"]["stderr_tail"]
-                .as_str()
-                .unwrap()
-                .contains("Invalid data found")
-        );
-        // The step and the tag survive a restart.
-        let restored = session::load(&a.checkpoint).unwrap();
-        assert_eq!(restored.jobs[0].step, Step::Metadata);
-        assert_eq!(restored.jobs[0].creation_time.as_deref(), Some(TAKEN));
-        a.session = Some(restored);
-        *media.fail_remux.lock().unwrap() = false;
-        media.calls.lock().unwrap().clear();
-        a.command(Command::RetryFailed).unwrap();
-        a.command(Command::Resume).unwrap();
-        settle(&mut a);
-        assert_eq!(a.session.as_ref().unwrap().state, BatchState::Finished);
-        assert_eq!(job(&a).state, JobState::Completed);
-        assert_eq!(fs::read(&output).unwrap(), b"encoded");
-        // Only the kept encode was checked and remuxed; HandBrake never ran again (its
-        // fixture path does not exist, so an encode attempt would have failed the job).
-        let calls = media.calls();
-        assert_eq!(calls.len(), 3, "{calls:?}");
-        assert_eq!(calls[0], format!("probe {}", filename(&staging)));
-        assert_eq!(calls[1], format!("remux {TAKEN}"));
-        assert!(records(root.path(), "job_started").is_empty());
-        assert!(records(root.path(), "job_start_failed").is_empty());
-        assert_eq!(records(root.path(), "metadata_retry_remux_only").len(), 1);
-    }
-    #[test]
-    fn missing_kept_encode_falls_back_to_a_full_encode() {
-        let root = tempfile::tempdir().unwrap();
-        let media = FakeMedia::default();
-        *media.fail_remux.lock().unwrap() = true;
-        let (mut a, _events) = media_actor(root.path(), &media);
-        encoded(&mut a, root.path(), Some(TAKEN));
-        settle(&mut a);
-        fs::remove_file(&job(&a).staging).unwrap();
+        assert!(error.contains("converts it again"), "{error}");
+        assert_eq!(job(&a).step, Step::Convert);
+        assert!(!staging.exists());
+        let failed = records(root.path(), "metadata_restore_failed");
+        assert_eq!(failed[0]["data"]["problem"], "damaged");
+        assert_eq!(failed[0]["data"]["encode_kept"], false);
         media.calls.lock().unwrap().clear();
         a.command(Command::RetryFailed).unwrap();
         a.command(Command::Resume).unwrap();
         a.tick().unwrap();
-        let missing = records(root.path(), "metadata_encode_missing");
-        assert_eq!(missing[0]["level"], "WARN");
-        assert!(
-            missing[0]["data"]["reason"]
-                .as_str()
-                .unwrap()
-                .contains("missing")
-        );
-        assert_eq!(job(&a).step, Step::Convert);
         // The source is read again, then the encoder is launched (and fails in this fixture).
-        assert_eq!(media.calls(), ["probe clip.mp4"]);
+        assert_eq!(media.calls(), ["read clip.mp4"]);
         assert_eq!(records(root.path(), "job_start_failed").len(), 1);
-        assert!(!media.calls().iter().any(|c| c.starts_with("remux")));
     }
     #[test]
-    fn broken_ffprobe_at_retry_keeps_the_encode() {
+    fn missing_or_damaged_kept_encode_falls_back_to_a_full_encode() {
+        for damaged in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let media = FakeMedia::default();
+            let (mut a, staging, _) =
+                failed_restore(root.path(), &media, Some(Problem::Unwritable));
+            if damaged {
+                // The kept encode reads as damaged at retry, the source still reads.
+                let input = job(&a).input.clone();
+                media.tag(&input, mp4(Some(TAKEN), None));
+                media.tag(
+                    &staging,
+                    metadata::Reading {
+                        container: metadata::Container::Unknown,
+                        ..mp4(None, None)
+                    },
+                );
+            } else {
+                fs::remove_file(&staging).unwrap();
+            }
+            media.calls.lock().unwrap().clear();
+            a.command(Command::RetryFailed).unwrap();
+            a.command(Command::Resume).unwrap();
+            a.tick().unwrap();
+            let missing = records(root.path(), "metadata_encode_missing");
+            assert_eq!(missing[0]["level"], "WARN");
+            let reason = missing[0]["data"]["reason"].as_str().unwrap();
+            assert!(
+                reason.contains(if damaged { "not an MP4" } else { "missing" }),
+                "{reason}"
+            );
+            assert_eq!(job(&a).step, Step::Convert);
+            assert!(!staging.exists());
+            // The source is read again, then the encoder is launched (and fails here).
+            let mut expected = vec![];
+            if damaged {
+                expected.push(format!("read {}", filename(&staging)));
+            }
+            expected.push("read clip.mp4".to_owned());
+            assert_eq!(media.calls(), expected);
+            assert_eq!(records(root.path(), "job_start_failed").len(), 1);
+        }
+    }
+    #[test]
+    fn an_unreadable_kept_encode_at_retry_is_kept() {
         let root = tempfile::tempdir().unwrap();
-        let mut media = FakeMedia::default();
-        *media.fail_remux.lock().unwrap() = true;
-        let (mut a, _events) = media_actor(root.path(), &media);
-        encoded(&mut a, root.path(), Some(TAKEN));
-        settle(&mut a);
-        *media.fail_probe.lock().unwrap() = true;
-        media.fail_check = true;
-        a.media = Box::new(media.clone());
+        let media = FakeMedia::default();
+        let (mut a, staging, _) = failed_restore(root.path(), &media, Some(Problem::Io));
+        *media.fail_read.lock().unwrap() = Some(Problem::Io);
         a.command(Command::RetryFailed).unwrap();
         a.command(Command::Resume).unwrap();
         settle(&mut a);
-        assert!(matches!(job(&a).state, JobState::Failed(_)));
+        let JobState::Failed(error) = &job(&a).state else {
+            panic!("expected a failed job");
+        };
+        assert!(error.contains("could not be read"), "{error}");
         assert_eq!(job(&a).step, Step::Metadata);
-        assert_eq!(fs::read(&job(&a).staging).unwrap(), b"encoded");
+        assert_eq!(fs::read(&staging).unwrap(), b"encoded");
         assert!(records(root.path(), "metadata_encode_missing").is_empty());
+        assert_eq!(records(root.path(), "metadata_restore_failed").len(), 2);
     }
     #[test]
-    fn stop_during_the_remux_keeps_the_encode_for_resume() {
+    fn a_checkpoint_of_the_ffmpeg_remux_build_resumes_with_only_the_restore() {
+        // Written while the former ffmpeg remux ran (Running) or after it was stopped
+        // (Pending): no `creation_tag`, and possibly a partial `.remux.mp4` beside the encode.
+        for state in ["Running", "Pending"] {
+            let root = tempfile::tempdir().unwrap();
+            let media = FakeMedia::default();
+            let (mut a, _events) = media_actor(root.path(), &media);
+            let mut s = planned_video(root.path());
+            workspace::create(&s).unwrap();
+            fs::write(&s.jobs[0].staging, b"encoded").unwrap();
+            fs::write(s.jobs[0].staging.with_extension("remux.mp4"), b"partial").unwrap();
+            s.state = BatchState::Paused;
+            let mut value = serde_json::to_value(&s).unwrap();
+            let job_value = &mut value["jobs"][0];
+            job_value["state"] = json!(state);
+            job_value["step"] = json!("Metadata");
+            job_value["creation_time"] = json!(TAKEN);
+            value["config"]["ffprobe"] = json!("C:/ffmpeg/bin/ffprobe.exe");
+            value["config"]["ffmpeg"] = json!("C:/ffmpeg/bin/ffmpeg.exe");
+            fs::write(&a.checkpoint, serde_json::to_vec(&value).unwrap()).unwrap();
+            let loaded = session::load(&a.checkpoint).unwrap();
+            assert_eq!(
+                (loaded.jobs[0].state.clone(), loaded.jobs[0].step),
+                (JobState::Pending, Step::Metadata)
+            );
+            let staging = loaded.jobs[0].staging.clone();
+            a.session = Some(loaded);
+            a.command(Command::Resume).unwrap();
+            settle(&mut a);
+            assert_eq!(job(&a).state, JobState::Completed, "{state}");
+            assert_eq!(fs::read(&job(&a).output).unwrap(), b"encoded");
+            assert!(records(root.path(), "job_started").is_empty());
+            assert_eq!(records(root.path(), "metadata_retry_restore_only").len(), 1);
+            let restored = records(root.path(), "metadata_restored");
+            assert!(restored[0]["data"]["tag"].is_null());
+            assert_eq!(
+                media.calls(),
+                [
+                    format!("read {}", filename(&staging)),
+                    format!("restore {} {TAKEN}", filename(&staging)),
+                    format!("read {}", filename(&staging))
+                ]
+            );
+        }
+    }
+    #[test]
+    fn a_scan_with_videos_needs_no_metadata_tool() {
         let root = tempfile::tempdir().unwrap();
         let media = FakeMedia::default();
         let (mut a, _events) = media_actor(root.path(), &media);
-        encoded(&mut a, root.path(), Some(TAKEN));
-        let staging = job(&a).staging.clone();
-        let s = a.session.as_mut().unwrap();
-        s.jobs[0].step = Step::Metadata;
-        fs::write(metadata::remux_path(&staging), b"partial").unwrap();
-        a.active = vec![(0, Conversion::sleeping_fixture())];
-        a.command(Command::StopAndRequeue).unwrap();
-        assert!(a.active.is_empty());
-        let restored = session::load(&a.checkpoint).unwrap();
-        assert_eq!(restored.state, BatchState::Paused);
-        assert_eq!(
-            (restored.jobs[0].state.clone(), restored.jobs[0].step),
-            (JobState::Pending, Step::Metadata)
-        );
-        assert_eq!(fs::read(&staging).unwrap(), b"encoded");
-        assert!(!metadata::remux_path(&staging).exists());
-        a.session = Some(restored);
-        a.command(Command::Resume).unwrap();
-        settle(&mut a);
-        assert_eq!(job(&a).state, JobState::Completed);
-        assert!(records(root.path(), "job_started").is_empty());
-        assert_eq!(fs::read(&job(&a).output).unwrap(), b"encoded");
-    }
-    #[test]
-    fn scan_checks_ffprobe_and_ffmpeg_only_when_videos_are_queued() {
-        let root = tempfile::tempdir().unwrap();
-        let media = FakeMedia {
-            fail_check: true,
-            ..FakeMedia::default()
-        };
-        let (mut a, _events) = media_actor(root.path(), &media);
         let config = planned_video(root.path()).config;
-        let error = a.command(Command::Plan(config)).unwrap_err().to_string();
-        assert!(error.contains("ffprobe is needed"), "{error}");
-        assert!(a.session.is_none());
-        assert_eq!(
-            records(root.path(), "metadata_tool_checked")[0]["level"],
-            "ERROR"
-        );
-
-        let images = tempfile::tempdir().unwrap();
-        let (mut a, _events) = media_actor(images.path(), &media);
-        media.calls.lock().unwrap().clear();
-        let config = planned(images.path()).config;
         a.command(Command::Plan(config)).unwrap();
         assert!(a.session.is_some());
-        assert!(media.calls().is_empty());
+        assert!(media.calls().is_empty()); // The source is read when its encode starts.
     }
     /// A paused image batch, staged, whose source was last modified in 2001.
     fn staged_old_source(root: &std::path::Path, keep: bool) -> Session {
@@ -4434,11 +4488,7 @@ mod tests {
     #[test]
     fn copy_only_batch_needs_no_tool_and_keeps_bytes_times_and_empty_folders() {
         let root = tempfile::tempdir().unwrap();
-        // Any tool check would fail the scan.
-        let media = FakeMedia {
-            fail_check: true,
-            ..FakeMedia::default()
-        };
+        let media = FakeMedia::default();
         let (mut a, _events) = media_actor(root.path(), &media);
         let config = planned_copy(root.path()).config;
         assert!(!config.keep_modified_time);
@@ -4825,7 +4875,7 @@ mod tests {
             )
         }
     }
-    /// An actor with a log, the fake 7-Zip and fake ffprobe/ffmpeg.
+    /// An actor with a log, the fake 7-Zip and the fake date reader and patch.
     fn archive_actor(root: &std::path::Path, fake: &FakeArchiver) -> (Actor, Receiver<Event>) {
         let (mut a, events) = media_actor(root, &FakeMedia::default());
         a.archiver = Box::new(fake.clone());

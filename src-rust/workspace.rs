@@ -69,7 +69,8 @@ pub fn cleanup(s: &Session) -> Result<()> {
         // Old layouts have no ownership marker. Remove only known files, then
         // the empty session directory; never recursively delete an unmarked tree.
         for job in &s.jobs {
-            for file in [&job.staging, &crate::metadata::remux_path(&job.staging)] {
+            // Also the second staging file that the former ffmpeg date remux wrote.
+            for file in [&job.staging, &job.staging.with_extension("remux.mp4")] {
                 if file.is_file() {
                     fs::remove_file(file)?;
                 }
@@ -108,8 +109,6 @@ mod tests {
             input,
             output: dir.path().join("out"),
             handbrake: "HandBrakeCLI".into(),
-            ffprobe: "ffprobe".into(),
-            ffmpeg: "ffmpeg".into(),
             sevenzip: "7z".into(),
             vault: "unused-vault.json".into(),
             preset: "".into(),

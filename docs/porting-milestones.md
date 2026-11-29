@@ -14,7 +14,7 @@ the password vault.
 | --- | --- | --- | --- |
 | 1 | Open source/destination folders | Small | Done (`5e19835`) |
 | 2 | Live video progress and ETA | Small–medium | Done (`d378e5d`) |
-| 3 | Restore video `creation_time` metadata | Medium | Done (`6078ca8`) |
+| 3 | Restore video `creation_time` metadata | Medium | Done (`6078ca8`; in-app restore without ffmpeg follows) |
 | 4 | Shut down when the batch finishes | Medium | Done (`6c58d46`) |
 | 5 | Convert Off (copy-only) | Large | Done (`1908755`) |
 | 6 | Auto-extract archives and password vault | Largest | Done (round 1 `cf24cb7`, round 2 `25221db`) |
@@ -33,10 +33,11 @@ Known issues to fix separately (not part of a milestone):
   **Video preset** field and the queue's **File details** (`\\?\E:\...\input\...`).
   The session config stores `input`, `output` and `preset` in that form. Display
   paths without the prefix; decide whether the stored form should change too.
-- HandBrakeCLI is not validated at scan time. Only ffprobe and ffmpeg are, and only
-  when the batch has videos (milestone 3). Validate it the same way, by running the tool
-  before any folder is created, so a wrong path does not surface only when the first
-  job starts. (Images need no tool since the Rust converter replaced Pillow.)
+- HandBrakeCLI is not validated at scan time. Validate it when the batch has videos, by
+  running the tool before any folder is created (as 7-Zip is for archives), so a wrong
+  path does not surface only when the first job starts. (Images need no tool since the
+  Rust converter replaced Pillow, and the recording date none since it is restored in the
+  app; see [video-metadata.md](video-metadata.md).)
 - After **Edit setup** the closed queue still lists its jobs as Pending, the footer says
   "Ready to scan", and **Restore queue** silently brings back the settings the queue was
   scanned with, even if the sidebar now differs. Mark the list as a previous scan and warn
@@ -132,8 +133,8 @@ Next: toward an installable app (agreed order):
    For items 4 and 5: the installer must ship `Batch Mover.exe` and `config\*.json` (the four
    presets; the app reads `config\NVENC 1080p30 35Q.json` as the default and falls back to its
    embedded copy). `archive_passwords.example.json` and `Complete.wav` are embedded and need
-   not be shipped; never ship a filled `archive_passwords.json`. Optional:
-   `bin\7z.exe` with `bin\7z.dll` (found before Program Files and PATH). The install folder
+   not be shipped; never ship a filled `archive_passwords.json`. `bin\7z.exe` with
+   `bin\7z.dll` is bundled (found before Program Files and PATH; see item 4). The install folder
    may be read-only and needs no write permission. Uninstall should leave
    `%LOCALAPPDATA%\BatchMover` alone unless the user asks (settings, the queue, logs and the
    vault live there). Tool paths chosen in first-run setup (item 4) belong in `settings.json`
@@ -157,12 +158,17 @@ Next: toward an installable app (agreed order):
    runs. See [rust-engine.md](rust-engine.md#engine-loop-and-command-latency).
    Follow-up — done: JPEGs that zune-jpeg mis-decodes or refuses (e.g. separate scans) convert
    through jpeg-decoder; see [image-conversion.md](image-conversion.md#jpeg-decoders-and-layouts).
-4. **First-run setup.** Detect 7-Zip, HandBrakeCLI and ffmpeg/ffprobe (Python is no
-   longer needed), offer downloads from the official sources with SHA-256 verification,
-   and write the chosen paths into `settings.json`. 7-Zip may be bundled; HandBrakeCLI
-   and ffmpeg are GPL, so prefer downloading them.
+4. **First-run setup.** Only HandBrakeCLI is still needed from outside the app: Python is
+   gone since item 3, and ffmpeg/ffprobe since the recording date is restored in the app
+   (milestone 3 follow-up, [video-metadata.md](video-metadata.md)). *(decision)* 7-Zip
+   (`bin\7z.exe`, `bin\7z.dll`) is bundled in the installer. HandBrakeCLI (GPL) is
+   downloaded at setup from the official release, a pinned version whose SHA-256 is checked
+   before it is used; an installed HandBrakeCLI that discovery finds is used instead. A path
+   the user chooses goes into `settings.json` as an override, as today.
 5. **Installer package.** Per-user install under `%LOCALAPPDATA%\Programs` without admin
-   rights (e.g. Inno Setup). No Python runtime has to be installed or bundled.
+   rights (e.g. Inno Setup). No Python runtime, ffmpeg or ffprobe has to be installed or
+   bundled. The root `install.bat` belongs to the legacy Python app (Python packages,
+   UnRAR, HandBrakeCLI and ffmpeg for `src\convert_video.py`) and is not the installer.
 
 Candidate, not scheduled: pause a running encode in place through HandBrakeCLI's
 interactive `p`/`r` over a ConPTY (see
@@ -191,7 +197,7 @@ image and video durations are not comparable.
 
 ## 3. Restore video `creation_time` metadata — done
 
-### Why a remux is needed
+### Why a restore is needed
 
 HandBrakeCLI 1.8.1 has no metadata passthrough option. A source tagged
 `creation_time=2021-06-15T08:30:00.000000Z` at format and stream level, encoded with
@@ -201,58 +207,56 @@ first audio track only, no subtitles and no web optimization (`Optimize: false`,
 `Mp4HttpOptimize: false` in the two older exports). Images are already covered because
 the image converter keeps EXIF.
 
+**In the app since the follow-up.** The milestone first read the source with ffprobe and
+remuxed the encode with ffmpeg into a second staging file. The app now reads the date and
+writes it into the encode itself, in place; ffprobe and ffmpeg are no longer needed. The
+containers, ffprobe's rules, the patch design and the measured differences from the remux
+are in [video-metadata.md](video-metadata.md).
+
 ### Settings
 
-`Config.ffprobe` and `Config.ffmpeg` are discovered like HandBrakeCLI (inherited PATH
-plus the Windows user/machine PATH entries) and editable under **Advanced · conversion
-tools**. Sessions without the fields load with the discovered tools. When a scan finds
-at least one video, the engine runs `<tool> -version` for both and refuses the scan if
-either fails, before any folder is created. A missing tool therefore shows up before
-hours of encoding, not after. HandBrakeCLI is still not checked at scan time.
+None. The date needs no tool, so there is nothing to configure under **Advanced** and
+nothing to check at scan time. Sessions and `settings.json` files written while ffprobe and
+ffmpeg were used still load: their `ffprobe`/`ffmpeg` paths are ignored and dropped at the
+next save. HandBrakeCLI is still not checked at scan time.
 
 ### Behavior
 
-1. Before HandBrake starts, the engine reads the **source** with
-   `ffprobe -select_streams v:0 -show_entries format_tags=creation_time:stream_tags=creation_time -of json`.
-   The format tag wins; the first video stream's tag is the fallback. The value is
-   stored in the job (`Job.creation_time`, checkpointed) exactly as ffprobe printed it,
-   without reformatting or time zone conversion. Nothing is written next to the source.
-2. No tag: not an error. The encode is staged and published as HandBrake wrote it.
-3. ffprobe fails on the source: the job fails before encoding, because the app cannot
-   tell whether the output would lose a tag.
-4. With a tag: when HandBrake exits, the job moves to `Step::Metadata` and ffmpeg starts
-   at once on the staged encode, writing a second staging file in the same `converted`
-   folder:
-   `ffmpeg -n -i <job>.mp4 -map 0 -map -0:d? -c copy -metadata creation_time=<value> <job>.remux.mp4`.
-   Other metadata is copied (`-map_metadata 0` is the default) and the MP4 muxer writes
-   the value at format level and on every stream. `-map 0` keeps every audio and video
-   track if a future preset has more. Data tracks are excluded: HandBrake stores
-   chapters as a text track that ffmpeg reads as `bin_data`, and with `-map 0` alone the
-   muxer both copied it and rebuilt it from the chapter list, giving two chapter tracks.
-   With the exclusion the chapters appear once (checked with a two-chapter source).
-   When `PresetList[0]` of the preset has `Optimize: true` (or the older key
-   `Mp4HttpOptimize: true`), the remux also gets `-movflags +faststart`. Without it the
-   MP4 muxer writes `moov` after `mdat` and would undo a web-optimized encode. The
-   preset is read when the remux starts, so a retry follows the preset as it is then.
-5. After ffmpeg exits, the engine checks that the remuxed file carries the value. MP4
-   stores whole seconds, so RFC 3339 values are compared to the second; any other value
-   only has to be present. It then replaces the staged encode with a same-folder rename
-   (an atomic replace on NTFS). Only then is the job Staged; publication is unchanged.
-6. The remux belongs to the current file: **Pause** waits for it.
+1. Before HandBrake starts, the engine reads the **source** (`metadata::read`). The format
+   value wins; the first video stream's is the fallback, as with ffprobe. The value is
+   stored in the job (`Job.creation_time`, checkpointed) exactly as ffprobe would print it,
+   without time zone conversion, and where it was found in `Job.creation_tag`. Nothing is
+   written next to the source.
+2. No date: not an error. The encode is staged and published as HandBrake wrote it. A file
+   whose container is unknown is treated the same, with a warning in the log.
+3. The source cannot be read (no `moov`, file in use, broken header): the job fails before
+   encoding, because the app cannot tell whether the output would lose a date.
+4. With a date: when HandBrake exits, the job moves to `Step::Metadata` and the checkpoint is
+   written. Then `metadata::restore` sets the creation and modification time of `mvhd`, every
+   `tkhd` and every `mdhd` of the staged encode to the value, in place, which is what ffmpeg's
+   MP4 muxer wrote. The size, every other byte and the position of `moov` stay as HandBrake
+   wrote them, so a web-optimized encode stays web-optimized without reading the preset.
+5. The encode is read back: the reader must find the value at format level and on the video
+   stream, to the second. Only then is the job Staged; publication is unchanged.
+6. The restore takes milliseconds and runs on the engine thread, inside the tick that
+   collects the encode. Pause and Force stop never wait for it and never interrupt it.
 
-The job step (`Job.step`: `Convert` or `Metadata`) is persisted in the checkpoint, so
-it survives pause, Force stop and an app restart. Older sessions load as `Convert`.
+The job step (`Job.step`: `Convert` or `Metadata`) is persisted in the checkpoint, so a
+crash after HandBrake exited resumes with only the restore. Older sessions load as `Convert`;
+checkpoints of the ffmpeg build with a job at `Metadata` resume the same way (a partial
+`.remux.mp4` they left goes with the workspace).
 
 ### Failure and retry
 
 | Situation | Result |
 | --- | --- |
-| The preset cannot be read, ffmpeg cannot start, exits non-zero or writes an empty file, or the tag check or replace fails | Job Failed. The encode stays in staging, the partial `.remux.mp4` is removed, `step` stays `Metadata`. The output is never published. |
-| **Retry failed** or resume of a `Metadata` job | The kept encode is checked (exists, not empty, ffprobe reads it). If it is usable, only the remux runs; HandBrake is not started. |
-| Kept encode missing, empty or unreadable at that point | Logged with the reason, then a full re-encode that reads the source tag again. |
-| ffprobe itself cannot run at that point | The encode is not judged: the job fails again and the encode stays. |
-| **Force stop** during the remux | ffmpeg is reaped, the partial `.remux.mp4` removed and the encode kept. The job is Pending with the `Metadata` step, so Resume runs only the remux. Closing the app does the same. |
-| Crash or restart during the remux | The checkpoint says Running/`Metadata`; on load it becomes Pending/`Metadata` and only the remux runs. A crash between HandBrake exiting and that checkpoint re-encodes. |
+| The value cannot be written (not a date ffmpeg accepts, before 1970, after 2040-02-06 in the 32-bit boxes HandBrake writes, hidden by an mdta key) or reads back differently | Job Failed (`unwritable`). The encode stays in staging, `step` stays `Metadata`. Never published without the date. |
+| The encode cannot be opened or written (in use by another program, disk error) | Job Failed (`io`). Encode kept, `step` stays `Metadata`. |
+| The encode is damaged (cut off, no `moov`, broken boxes) | Job Failed (`damaged`). The encode is discarded and `step` is `Convert`. |
+| **Retry failed** or resume of a `Metadata` job | The kept encode is read. If it is an MP4, only the restore runs; HandBrake is not started. |
+| Kept encode missing, empty, not an MP4 or damaged at that point | Logged with the reason, then a full re-encode that reads the source again. |
+| Kept encode cannot be read (`io`) at that point | The encode is not judged: the job fails again and the encode stays. |
+| Crash or restart during the restore | The checkpoint says Running/`Metadata`; on load it becomes Pending/`Metadata` and only the restore runs. The patch is idempotent. |
 | **Edit setup** | The workspace is discarded, so every job goes back to `Convert`. |
 
 Force stop during the encode itself behaves as before: the partial encode is
@@ -272,37 +276,48 @@ shown. The legacy app had no such option.
 
 ### Intentional divergence from legacy
 
-- Legacy read only the `v:0` stream tag. Rust reads the format tag first.
+- Legacy read only the `v:0` stream tag. Rust reads the format value first.
 - Legacy wrote `<source name>.txt` next to the source and deleted it afterwards, which
   could overwrite or delete a user's file of that name. Rust keeps the value in memory
   and in the checkpoint.
 - Legacy treated a failed metadata apply as a non-fatal warning and kept the output
-  without the tag. Rust fails the job, keeps the encode and never publishes without it.
-- Legacy used ffmpeg's default stream selection. Rust maps all streams except data.
+  without the tag. Rust fails the job, keeps the encode (unless it is damaged) and never
+  publishes without the date.
+- Legacy remuxed with ffmpeg, which rewrote the container (encoder tag, brands, chapter
+  track). Rust changes only the time fields; see
+  [video-metadata.md](video-metadata.md#differences-from-the-former-ffmpeg-remux).
 
 ### Tests
 
-Unit tests use a fake `metadata::Media` (the ffprobe/ffmpeg seam): tag found and
-remuxed in staging before publish, Pause waiting for the remux, no tag (no remux, no
-failure), format versus stream fallback, ffprobe failure before encoding, remux failure
-with the encode kept, retry running only the remux (HandBrake is never started), a
-missing kept encode falling back to a full encode, a broken ffprobe at retry keeping
-the encode, Stop & requeue (Force stop) during the remux, the step surviving a checkpoint round
-trip, the scan-time tool check, the modified time option on and off, and a failure to
-set it, and `-movflags +faststart` present only for a web-optimized preset. Opt-in tests
-run the real tools on an ffmpeg-generated clip: with a tag, without a tag, and with a
-temporary copy of the bundled preset set to `Optimize: true`, where `moov` must precede
-`mdat` in the output (and follow it with the bundled preset). Run them with
-`cargo test -- --ignored real_handbrake`.
+Unit tests in `metadata.rs` use fixtures built byte by byte (no tool needed); the list is in
+[video-metadata.md](video-metadata.md#verification). Engine tests use a fake
+`metadata::Media` (the reader/restore seam): the source read before encoding (format and
+stream level, logged with its level), untagged and unknown sources published without a
+restore, an unreadable source failing before encoding, the restore in staging before publish
+with the checkpoint at `Metadata` before the encode is touched and Pause settling in the
+same tick, each failure mapping (`unwritable`, `io`, a read-back mismatch: encode kept and
+Retry runs only the restore without HandBrake; `damaged`: encode discarded and Retry
+encodes again), a missing or damaged kept encode falling back to a full encode, an
+unreadable kept encode staying, a checkpoint of the ffmpeg build resuming with only the
+restore, a scan with videos needing no tool, the step and tag surviving a checkpoint round
+trip, and the modified time option on and off, and a failure to set it. Opt-in tests
+encode a generated clip with the real HandBrakeCLI and check the output with the reader and,
+when installed, ffprobe: with a date (size and `moov` offset unchanged by the restore, `moov`
+last), without a date (no restore), and with a web-optimized copy of the bundled preset
+(`moov` first and still first). `date_reader_matches_ffprobe` compares the reader with
+ffprobe on a folder of your videos. Run them with
+`cargo test --test pipeline -- --ignored real_handbrake` and see
+[video-metadata.md](video-metadata.md#verification) for the parity check.
 
 Known limitations (documented, not fixed):
 
 - Videos that a build from before this milestone already staged are published
-  without a remux. Their source was never read, so the app cannot know whether a tag
-  was lost. Videos that were still pending or converting are read and remuxed normally.
-- ffprobe and ffmpeg paths, like the other tool paths, can only be changed through
-  **Edit setup**. That discards the workspace, so kept encodes are encoded again.
-- The remux shows no progress. For a large file on a slow disk it can take a while.
+  without a restore. Their source was never read, so the app cannot know whether a tag
+  was lost. Videos that were still pending or converting are read and restored normally.
+- A date after 2040-02-06 cannot be written into the 32-bit boxes HandBrake 1.8.1 writes;
+  such a video fails and its encode is kept.
+- Value forms ffmpeg accepted beyond `YYYY-MM-DD HH:MM:SS[.f][zone]` (compact dates, `now`)
+  are refused; only a free-text Matroska tag or mdta key could hold one.
 
 ## 4. Shut down when the batch finishes — done
 
@@ -408,8 +423,7 @@ dimensions are not validated while Convert is off.
   folder needs (new, and applied to conversions too), any existing output path (no
   overwrite), and a file where an empty folder goes.
 - No tool is needed. The scan runs no tool check, because a copy batch has no video job,
-  and no job starts HandBrake, ffprobe or ffmpeg. Their paths may be empty or
-  invalid.
+  and no job starts HandBrake. Its path may be empty or invalid.
 - Copies stage as `converted/<job UUID>.copy`.
 
 ### Empty folders
@@ -521,8 +535,8 @@ tooltip lists the first 20 paths. The Force stop window offers **Keep copying**.
 - Worker: byte-for-byte copy larger than one buffer, an empty file, the modified time,
   a source changing during the copy, and Stop ending a slow copy within two seconds
   with progress reported and the partial file closed.
-- Engine: a copy batch planned and run with ffprobe/ffmpeg checks that would fail and
-  tools that do not exist (bytes, modified times, empty folder, workspace cleanup,
+- Engine: a copy batch planned and run with tools that do not exist and no call to the
+  date reader (bytes, modified times, empty folder, workspace cleanup,
   `job_started` without PID or executable); Pause waiting for a copy; Force stop
   during a copy with progress events, partial removal and resume; a failed copy retried
   after the source is restored; a file that appears in place of an empty folder pausing
@@ -611,7 +625,7 @@ so plan before work still holds for the output.
    others.
 5. **Plan.** When no archive is pending, `planner::plan_files` plans the source tree plus
    every extracted folder, which acts as a first-level folder named after its archive.
-   Videos then need ffprobe/ffmpeg as before. The queue becomes `Ready` with the archive
+   The queue becomes `Ready` with the archive
    jobs first and the files after them; Start converts or copies as before. A queue whose
    only result is failed archives still becomes Ready, so they are visible.
 6. **Plan error after extraction** (an extracted file collides with an existing output,
@@ -1047,8 +1061,7 @@ files were converted or published and after the batch finished:
 - The appended group still gets every check a whole plan gets: name collisions inside the
   group, against the outputs and empty folders of the session's other jobs, and against
   what exists in the output now (`paths::check_destination`), including files published
-  since the scan. A group that fails these checks (or whose videos lack ffprobe/ffmpeg)
-  fails the archive as Other ("Extracted, but its files could not be added to the queue, so
+  since the scan. A group that fails these checks fails the archive as Other ("Extracted, but its files could not be added to the queue, so
   they were discarded: …"), removes its folder and changes no other job. An archive without
   files to plan appends nothing.
 - The session grows only by appending, so the indexes of running and finished jobs stay

@@ -31,8 +31,6 @@ pub struct Locations {
     pub presets: PathBuf,
     pub preset: PathBuf,
     pub handbrake: PathBuf,
-    pub ffprobe: PathBuf,
-    pub ffmpeg: PathBuf,
     pub sevenzip: PathBuf,
     /// The default archive password vault, `archive_passwords.json` in the data folder; the
     /// former default beside the app only while copying it failed (see `migrate_vault`).
@@ -145,8 +143,6 @@ fn locate(root: PathBuf, data: PathBuf) -> Result<Locations> {
         vault: crate::vault::default_path(&data),
         settings: data.join(crate::settings::FILE),
         handbrake: find_tool("HandBrakeCLI", &paths),
-        ffprobe: find_tool("ffprobe", &paths),
-        ffmpeg: find_tool("ffmpeg", &paths),
         sevenzip,
         root,
         data,
@@ -222,16 +218,6 @@ impl Locations {
             error,
         });
     }
-}
-
-/// `ffprobe` on the search path, or the bare name. Also the serde default for sessions
-/// written before metadata restoration.
-pub fn ffprobe() -> PathBuf {
-    find_tool("ffprobe", &search_paths())
-}
-/// `ffmpeg` on the search path, or the bare name.
-pub fn ffmpeg() -> PathBuf {
-    find_tool("ffmpeg", &search_paths())
 }
 
 /// `7z.exe` as `discover` finds it. Also the serde default for sessions written before

@@ -10,15 +10,10 @@ pub struct Config {
     pub input: PathBuf,
     pub output: PathBuf,
     // Sessions written while images were converted by Python with Pillow also hold a
-    // `python` path. Unknown fields are ignored, so they load without it.
+    // `python` path, and those written while ffprobe and ffmpeg restored the recording date
+    // hold `ffprobe` and `ffmpeg` paths. Unknown fields are ignored, so they load without
+    // them; the date is now read and written in the app (`crate::metadata`).
     pub handbrake: PathBuf,
-    /// Reads the source `creation_time`. Sessions written before metadata restoration load
-    /// with the tool found on PATH.
-    #[serde(default = "crate::runtime::ffprobe")]
-    pub ffprobe: PathBuf,
-    /// Writes `creation_time` into the encoded video.
-    #[serde(default = "crate::runtime::ffmpeg")]
-    pub ffmpeg: PathBuf,
     /// Extracts the archives of an Auto-extract batch. Sessions written before archive
     /// support load with the tool found by discovery.
     #[serde(default = "crate::runtime::sevenzip")]
@@ -61,8 +56,8 @@ fn converting() -> bool {
     true
 }
 
-/// How many image and copy jobs may run at the same time (`crate::parallel`). Videos,
-/// metadata remuxes and archives always run alone.
+/// How many image and copy jobs may run at the same time (`crate::parallel`). Videos (with
+/// their date restore) and archives always run alone.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Parallel {
     /// A limit that follows the load of other programs and the free memory.
@@ -211,7 +206,8 @@ pub fn media_kind(path: &Path) -> Option<Kind> {
 }
 
 /// Which step a job runs when it is dispatched next. Persisted so an interrupted or failed
-/// metadata remux runs again on its own instead of repeating an encode that can take hours.
+/// date restore runs again on its own instead of repeating an encode that can take hours.
+/// Checkpoints from the ffmpeg remux build use the same `Metadata` step and resume alike.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Step {
     /// Convert the source into the staging file.
@@ -243,10 +239,14 @@ pub struct Job {
     /// Absent from sessions written before metadata restoration; those load as `Convert`.
     #[serde(default)]
     pub step: Step,
-    /// The source `creation_time` exactly as ffprobe returned it, read before encoding.
-    /// `None` when the source has no tag or has not been read yet.
+    /// The source `creation_time` read before encoding, as ffprobe prints it (an older build
+    /// stored ffprobe's own output here). `None` when the source has no tag or has not been
+    /// read yet.
     #[serde(default)]
     pub creation_time: Option<String>,
+    /// Where the source kept `creation_time`, for the log. Absent from older sessions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub creation_tag: Option<crate::metadata::Tag>,
     /// For a file extracted from an archive: that archive's job. Its `input` lies in the
     /// archive's extraction folder. Absent for source files and from older sessions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -389,8 +389,6 @@ mod tests {
         assert_eq!(config.shutdown, ShutdownSettings::default());
         assert!(!config.shutdown.enabled);
         assert!(!config.keep_modified_time);
-        assert!(config.ffprobe.to_string_lossy().contains("ffprobe"));
-        assert!(config.ffmpeg.to_string_lossy().contains("ffmpeg"));
         assert!(config.convert); // Older sessions always converted.
         assert_eq!(config.parallel, Parallel::Auto);
         let fixed: Config = serde_json::from_value(serde_json::json!({
@@ -415,7 +413,36 @@ mod tests {
         assert_eq!(session.jobs[0].kind, Kind::Image);
         let saved = serde_json::to_value(&session).unwrap();
         assert!(saved["config"].get("python").is_none());
+        // Nor are ffprobe and ffmpeg: the recording date no longer needs them.
+        assert!(saved["config"].get("ffprobe").is_none());
+        assert!(saved["config"].get("ffmpeg").is_none());
         assert_eq!(saved["config"]["handbrake"], "HandBrakeCLI");
+    }
+    #[test]
+    fn a_job_waiting_for_the_ffmpeg_remux_loads_with_its_step_and_date() {
+        // Written by the build that restored the date with ffmpeg, during or after a remux.
+        let job: Job = serde_json::from_value(serde_json::json!({
+            "id":uuid::Uuid::nil(),"input":"C:/in/a.mp4","output":"C:/out/a.mp4",
+            "staging":"C:/temp/a.mp4","kind":"Video","state":"Running",
+            "source_size":1,"source_modified":2,"step":"Metadata",
+            "creation_time":"2021-06-15T08:30:00.000000Z"}))
+        .unwrap();
+        assert_eq!(job.step, Step::Metadata);
+        assert_eq!(
+            job.creation_time.as_deref(),
+            Some("2021-06-15T08:30:00.000000Z")
+        );
+        assert_eq!(job.creation_tag, None);
+        let saved = serde_json::to_value(&job).unwrap();
+        assert!(saved.get("creation_tag").is_none());
+        let tagged = Job {
+            creation_tag: Some(crate::metadata::Tag::VideoStream),
+            ..job
+        };
+        let saved = serde_json::to_value(&tagged).unwrap();
+        assert_eq!(saved["creation_tag"], "video_stream");
+        let back: Job = serde_json::from_value(saved).unwrap();
+        assert_eq!(back.creation_tag, Some(crate::metadata::Tag::VideoStream));
     }
     #[test]
     fn sessions_without_folders_load_and_copy_jobs_round_trip() {

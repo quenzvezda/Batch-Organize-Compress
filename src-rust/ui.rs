@@ -210,8 +210,6 @@ pub struct App {
     input: String,
     output: String,
     handbrake: String,
-    ffprobe: String,
-    ffmpeg: String,
     sevenzip: String,
     /// The archive password vault file. Only its path and password count live in the UI.
     vault: String,
@@ -331,8 +329,6 @@ impl App {
             input: paths.input.display().to_string(),
             output: paths.output.display().to_string(),
             handbrake: paths.handbrake.display().to_string(),
-            ffprobe: paths.ffprobe.display().to_string(),
-            ffmpeg: paths.ffmpeg.display().to_string(),
             sevenzip: paths.sevenzip.display().to_string(),
             vault: paths.vault.display().to_string(),
             vault_view: VaultView::default(),
@@ -409,8 +405,6 @@ impl App {
             vault: settings::override_of(&self.vault, &d.vault),
             tools: settings::Tools {
                 handbrake: settings::override_of(&self.handbrake, &d.handbrake),
-                ffprobe: settings::override_of(&self.ffprobe, &d.ffprobe),
-                ffmpeg: settings::override_of(&self.ffmpeg, &d.ffmpeg),
                 sevenzip: settings::override_of(&self.sevenzip, &d.sevenzip),
             },
         }
@@ -524,8 +518,6 @@ impl App {
             input: self.input.clone().into(),
             output: self.output.clone().into(),
             handbrake: self.handbrake.clone().into(),
-            ffprobe: self.ffprobe.clone().into(),
-            ffmpeg: self.ffmpeg.clone().into(),
             sevenzip: self.sevenzip.clone().into(),
             vault: self.vault.trim().into(),
             preset: self.preset.clone().into(),
@@ -604,7 +596,7 @@ impl App {
                 .as_ref()
                 .is_some_and(|s| matches!(s.state, BatchState::Running | BatchState::Pausing))
     }
-    /// Encoded fraction of a running video. `None` for images and during the date remux,
+    /// Encoded fraction of a running video. `None` for images and during the date restore,
     /// whose last encode progress would read as a stuck 100%.
     fn file_progress(&self, job: &Job) -> Option<f32> {
         (job.step == Step::Convert)
@@ -708,8 +700,6 @@ impl App {
                         self.output = batch.config.output.display().to_string();
                         self.preset = batch.config.preset.display().to_string();
                         self.handbrake = batch.config.handbrake.display().to_string();
-                        self.ffprobe = batch.config.ffprobe.display().to_string();
-                        self.ffmpeg = batch.config.ffmpeg.display().to_string();
                         self.sevenzip = batch.config.sevenzip.display().to_string();
                         self.vault = batch.config.vault.display().to_string();
                         self.vault_hint = None;
@@ -977,7 +967,7 @@ impl App {
                             full_card(ui, |ui| {
                                 section(ui, "Conversion", "Image and video output settings.");
                                 check(ui, &mut self.convert, "Convert")
-                                    .on_hover_text("Convert images to JPEG and videos to MP4; other files are skipped. Off copies every source file unchanged, including non-media files, without HandBrake or ffmpeg.");
+                                    .on_hover_text("Convert images to JPEG and videos to MP4; other files are skipped. Off copies every source file unchanged, including non-media files, without HandBrake.");
                                 check_hint(
                                     ui,
                                     if self.convert {
@@ -1135,19 +1125,6 @@ impl App {
                                         ui,
                                         "HandBrakeCLI executable",
                                         &mut self.handbrake,
-                                        PathPicker::Executable,
-                                    );
-                                    // Videos need both to keep their recording date.
-                                    path_field(
-                                        ui,
-                                        "ffprobe executable",
-                                        &mut self.ffprobe,
-                                        PathPicker::Executable,
-                                    );
-                                    path_field(
-                                        ui,
-                                        "ffmpeg executable",
-                                        &mut self.ffmpeg,
                                         PathPicker::Executable,
                                     );
                                     // Checked at scan time only when the source has archives.
@@ -2564,8 +2541,6 @@ fn log_settings_loaded(engine: &Engine, loaded: &settings::Loaded, paths: &setti
         ("preset", s.preset.is_some()),
         ("vault", s.vault.is_some()),
         ("handbrake", s.tools.handbrake.is_some()),
-        ("ffprobe", s.tools.ffprobe.is_some()),
-        ("ffmpeg", s.tools.ffmpeg.is_some()),
         ("sevenzip", s.tools.sevenzip.is_some()),
     ]
     .into_iter()
@@ -2856,7 +2831,7 @@ struct PausingFile {
     name: String,
     kind: Kind,
     step: Step,
-    /// Its encoded, copied or extracted share, when known (not for an image or the remux).
+    /// Its encoded, copied or extracted share, when known (not for an image or the restore).
     progress: Option<f32>,
 }
 
@@ -2909,7 +2884,8 @@ fn percent(fraction: f32) -> String {
 /// The Force stop confirmation for one file: the question and what stopping costs.
 fn force_stop_question(name: &str, step: Step, progress: Option<f32>) -> (String, &'static str) {
     match (step, progress) {
-        // Stopping the remux keeps the finished encode; only the remux runs again.
+        // The date restore of a finished encode runs within one engine tick, so this shows
+        // only if a snapshot ever catches it; stopping keeps the encode either way.
         (Step::Metadata, _) => (
             format!("Force stop {name} while its recording date is restored?"),
             "The encoded video is kept. Only the date restore runs again when you resume.",
@@ -3507,6 +3483,7 @@ mod tests {
             source_modified: 1,
             step: Step::Convert,
             creation_time: None,
+            creation_tag: None,
             archive: None,
             failure: None,
             volumes: Vec::new(),
@@ -3543,6 +3520,7 @@ mod tests {
             source_modified: 1,
             step: Step::Convert,
             creation_time: None,
+            creation_tag: None,
             archive: None,
             failure: None,
             volumes: Vec::new(),
@@ -3601,6 +3579,7 @@ mod tests {
             source_modified: 1,
             step: Step::Convert,
             creation_time: None,
+            creation_tag: None,
             archive: None,
             failure: None,
             volumes: Vec::new(),
@@ -3672,8 +3651,6 @@ mod tests {
                 input: "C:/in".into(),
                 output: "C:/out".into(),
                 handbrake: "".into(),
-                ffprobe: "".into(),
-                ffmpeg: "".into(),
                 sevenzip: "".into(),
                 vault: "".into(),
                 preset: "".into(),
@@ -3784,7 +3761,7 @@ mod tests {
             "Pausing · waiting for ORGE_女巫 (4).mp4 to finish (42%)"
         );
         assert!(hint.starts_with("Force stop discards it") && hint.contains("beginning"));
-        // An image has no progress; the remux keeps the encode.
+        // An image has no progress; the date restore keeps the encode.
         let (title, _) = pausing_text(&[file("a.jpg", Kind::Image, Step::Convert, None)], None);
         assert_eq!(title, "Pausing · waiting for a.jpg to finish");
         let (title, hint) = pausing_text(&[file("v.mp4", Kind::Video, Step::Metadata, None)], None);
@@ -3841,6 +3818,7 @@ mod tests {
             source_modified: 1,
             step: Step::Convert,
             creation_time: None,
+            creation_tag: None,
             archive: None,
             failure: None,
             volumes: Vec::new(),
@@ -3886,7 +3864,7 @@ mod tests {
         assert!(detail.contains("restart from the beginning"));
         let (_, detail) = force_stop_many(&names[..2]);
         assert!(detail.starts_with("photo 1.jpg, photo 2.jpg: "), "{detail}");
-        // A stopped remux keeps the encode, so the text must not claim a full restart.
+        // A stopped date restore keeps the encode, so the text must not claim a full restart.
         let (_, detail) = force_stop_question("clip.mp4", Step::Metadata, Some(1.0));
         assert!(detail.contains("encoded video is kept"));
         assert!(!detail.contains("beginning"));

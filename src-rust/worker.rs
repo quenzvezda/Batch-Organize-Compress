@@ -129,7 +129,7 @@ impl Conversion {
         let active = Process::start(&mut command).context("Cannot launch conversion executable")?;
         Ok(Self(Task::Process(active)))
     }
-    /// Run any helper tool (e.g. the ffmpeg metadata remux) with the same handling as a
+    /// Run any helper tool (e.g. 7-Zip) with the same handling as a
     /// converter: Windows job object, drained output, stop and reap. Stdin must be set.
     pub fn start(command: &mut Command) -> Result<Self> {
         Process::start(command).map(|p| Self(Task::Process(p)))
@@ -950,6 +950,7 @@ mod tests {
             source_modified,
             step: Step::Convert,
             creation_time: None,
+            creation_tag: None,
             archive: None,
             failure: None,
             volumes: Vec::new(),
