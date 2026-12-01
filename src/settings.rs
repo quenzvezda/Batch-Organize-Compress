@@ -47,6 +47,7 @@ pub struct Settings {
     /// window was maximized. `None` until the window was first seen.
     pub window: Option<Window>,
     pub sections: Sections,
+    pub ui: UiPrefs,
     /// How first-run tool setup was closed; `None` until it was (it opens at start then).
     #[serde(
         default,
@@ -62,7 +63,50 @@ impl Default for Settings {
             setup: Setup::default(),
             window: None,
             sections: Sections::default(),
+            ui: UiPrefs::default(),
             tools_setup: None,
+        }
+    }
+}
+
+/// Supported display languages. Defaults to English (`En`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Language {
+    #[default]
+    En,
+    Id,
+}
+
+fn lenient_language<'de, D>(deserializer: D) -> std::result::Result<Language, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(value).unwrap_or_default())
+}
+
+/// Persisted UI preferences for the main layout and Settings dialog.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UiPrefs {
+    #[serde(deserialize_with = "lenient_language")]
+    pub language: Language,
+    pub show_title_progress: bool,
+    pub confirm_force_stop: bool,
+    pub open_output_on_finish: bool,
+    pub check_updates_on_startup: bool,
+    pub sidebar_collapsed: bool,
+}
+impl Default for UiPrefs {
+    fn default() -> Self {
+        Self {
+            language: Language::En,
+            show_title_progress: true,
+            confirm_force_stop: true,
+            open_output_on_finish: false,
+            check_updates_on_startup: true,
+            sidebar_collapsed: false,
         }
     }
 }
@@ -635,6 +679,12 @@ impl Remembered {
             self.touch(at);
         }
     }
+    pub fn set_ui(&mut self, ui: UiPrefs, at: Instant) {
+        if self.current.ui != ui {
+            self.current.ui = ui;
+            self.touch(at);
+        }
+    }
     fn touch(&mut self, at: Instant) {
         if self.due.is_none() && self.current != self.saved {
             self.due = Some(at + self.interval);
@@ -794,6 +844,14 @@ mod tests {
                 parallel_images: true,
                 archive_passwords: true,
                 advanced: true,
+            },
+            ui: UiPrefs {
+                language: Language::Id,
+                show_title_progress: false,
+                confirm_force_stop: false,
+                open_output_on_finish: true,
+                check_updates_on_startup: false,
+                sidebar_collapsed: true,
             },
             tools_setup: Some(ToolsSetup::Skipped),
         }
@@ -1220,5 +1278,26 @@ mod tests {
         // Title bar above the top edge.
         assert!(!title_bar_visible([100, -60, 1380, -28], &monitors));
         assert!(!title_bar_visible([100, 100, 1380, 132], &[]));
+    }
+
+    #[test]
+    fn missing_or_unknown_ui_language_defaults_to_english() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join(FILE);
+        fs::write(
+            &path,
+            r#"{"ui":{"language":"fr","show_title_progress":false}}"#,
+        )
+        .unwrap();
+        let loaded = load(&path);
+        assert!(loaded.problem.is_none());
+        assert_eq!(loaded.settings.ui.language, Language::En);
+        assert!(!loaded.settings.ui.show_title_progress);
+        assert!(loaded.settings.ui.confirm_force_stop);
+
+        fs::write(&path, r#"{"version":1}"#).unwrap();
+        let older = load(&path);
+        assert!(older.problem.is_none());
+        assert_eq!(older.settings.ui, UiPrefs::default());
     }
 }

@@ -23,7 +23,7 @@
 
 #define AppName "Batch Mover"
 #define AppExeName "Batch Mover.exe"
-#define AppPublisher "Rama"
+#define AppPublisher "Rama Almer Felix"
 #define AppUrl "https://github.com/quenzvezda/Batch-Organize-Compress"
 
 [Setup]
@@ -107,16 +107,15 @@ Filename: "{app}\{#AppExeName}"; Description: "{cm:LaunchProgram,{#AppName}}"; F
 
 const
   DataFolderName = 'BatchMover';
-  // The app's main window: winit's default class name and the title set in main.rs.
+  // The app's main window: winit's default class name (title can include live progress).
   AppWindowClass = 'Window Class';
-  AppWindowTitle = '{#AppName}';
   WM_CLOSE = $0010;
   SYNCHRONIZE = $00100000;
   PROCESS_QUERY_LIMITED_INFORMATION = $1000;
   WAIT_OBJECT_0 = 0;
   CloseTimeoutMs = 20000;
 
-function FindWindowEx(Parent, ChildAfter: HWND; ClassName, WindowName: String): HWND;
+function FindWindowEx(Parent, ChildAfter: HWND; ClassName: String; WindowName: Integer): HWND;
   external 'FindWindowExW@user32.dll stdcall';
 function GetWindowThreadProcessId(Wnd: HWND; var ProcessId: DWORD): DWORD;
   external 'GetWindowThreadProcessId@user32.dll stdcall';
@@ -144,7 +143,7 @@ begin
   Exe := ExpandConstant('{app}\{#AppExeName}');
   Wnd := 0;
   repeat
-    Wnd := FindWindowEx(0, Wnd, AppWindowClass, AppWindowTitle);
+    Wnd := FindWindowEx(0, Wnd, AppWindowClass, 0);
     if Wnd = 0 then
       Break;
     Pid := 0;

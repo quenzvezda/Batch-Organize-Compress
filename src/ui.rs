@@ -1,3 +1,5 @@
+mod i18n;
+mod settings_modal;
 mod setup;
 
 use batch_mover::{
@@ -10,7 +12,7 @@ use batch_mover::{
     power::PendingShutdown,
     runtime::{self, Locations},
     session,
-    settings::{self, Remembered, Sections},
+    settings::{self, Remembered, Sections, UiPrefs},
     tools, vault,
 };
 use eframe::egui::{self, Color32, RichText, Vec2};
@@ -24,9 +26,10 @@ use std::{
 const BG: Color32 = Color32::from_rgb(14, 19, 28);
 const PANEL: Color32 = Color32::from_rgb(19, 26, 38);
 const CARD: Color32 = Color32::from_rgb(24, 33, 47);
-const LINE: Color32 = Color32::from_rgb(43, 56, 75);
+const INPUT_BG: Color32 = Color32::from_rgb(16, 22, 33);
+const LINE: Color32 = Color32::from_rgb(39, 52, 71);
 const TEXT: Color32 = Color32::from_rgb(229, 237, 248);
-const MUTED: Color32 = Color32::from_rgb(142, 160, 184);
+const MUTED: Color32 = Color32::from_rgb(136, 155, 181);
 const BLUE: Color32 = Color32::from_rgb(105, 166, 255);
 const GREEN: Color32 = Color32::from_rgb(105, 211, 169);
 const AMBER: Color32 = Color32::from_rgb(244, 192, 104);
@@ -39,34 +42,37 @@ pub fn configure(ctx: &egui::Context) -> crate::fonts::Report {
     style.visuals = egui::Visuals::dark();
     style.visuals.panel_fill = PANEL;
     style.visuals.window_fill = CARD;
-    style.visuals.extreme_bg_color = BG;
+    style.visuals.extreme_bg_color = INPUT_BG;
     style.visuals.faint_bg_color = CARD;
     style.visuals.override_text_color = Some(TEXT);
-    style.visuals.selection.bg_fill = Color32::from_rgb(43, 78, 124);
+    style.visuals.selection.bg_fill = Color32::from_rgb(34, 52, 79);
     style.visuals.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0_f32, LINE);
-    style.visuals.widgets.inactive.bg_fill = Color32::from_rgb(33, 46, 65);
-    style.visuals.widgets.inactive.weak_bg_fill = Color32::from_rgb(33, 46, 65);
+    style.visuals.widgets.inactive.bg_fill = Color32::from_rgb(30, 42, 60);
+    style.visuals.widgets.inactive.weak_bg_fill = Color32::from_rgb(30, 42, 60);
     style.visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.0_f32, LINE);
-    style.visuals.widgets.hovered.bg_fill = Color32::from_rgb(44, 63, 89);
-    style.visuals.widgets.hovered.weak_bg_fill = Color32::from_rgb(44, 63, 89);
-    style.visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0_f32, BLUE);
-    style.visuals.widgets.active.bg_fill = Color32::from_rgb(53, 86, 132);
-    style.visuals.widgets.active.weak_bg_fill = Color32::from_rgb(53, 86, 132);
-    style.spacing.item_spacing = Vec2::new(10.0, 9.0);
-    style.spacing.button_padding = Vec2::new(14.0, 9.0);
-    style.spacing.interact_size = Vec2::new(40.0, 34.0);
+    style.visuals.widgets.inactive.corner_radius = egui::CornerRadius::same(6);
+    style.visuals.widgets.hovered.bg_fill = Color32::from_rgb(40, 57, 81);
+    style.visuals.widgets.hovered.weak_bg_fill = Color32::from_rgb(40, 57, 81);
+    style.visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0_f32, BLUE.gamma_multiply(0.75));
+    style.visuals.widgets.hovered.corner_radius = egui::CornerRadius::same(6);
+    style.visuals.widgets.active.bg_fill = Color32::from_rgb(48, 76, 114);
+    style.visuals.widgets.active.weak_bg_fill = Color32::from_rgb(48, 76, 114);
+    style.visuals.widgets.active.corner_radius = egui::CornerRadius::same(6);
+    style.spacing.item_spacing = Vec2::new(8.0, 7.0);
+    style.spacing.button_padding = Vec2::new(11.0, 6.0);
+    style.spacing.interact_size = Vec2::new(36.0, 28.0);
     style
         .text_styles
-        .insert(egui::TextStyle::Body, egui::FontId::proportional(15.0));
+        .insert(egui::TextStyle::Body, egui::FontId::proportional(13.5));
     style
         .text_styles
-        .insert(egui::TextStyle::Button, egui::FontId::proportional(14.0));
+        .insert(egui::TextStyle::Button, egui::FontId::proportional(13.0));
     style
         .text_styles
-        .insert(egui::TextStyle::Small, egui::FontId::proportional(12.0));
+        .insert(egui::TextStyle::Small, egui::FontId::proportional(11.5));
     style
         .text_styles
-        .insert(egui::TextStyle::Heading, egui::FontId::proportional(25.0));
+        .insert(egui::TextStyle::Heading, egui::FontId::proportional(20.0));
     ctx.set_style(style);
     crate::fonts::install(ctx)
 }
@@ -87,8 +93,6 @@ pub fn icon() -> egui::IconData {
     }
 }
 
-/// Displayed size of the header mark in points; the 96 px texture stays sharp up to 3x scaling.
-const HEADER_MARK_SIZE: f32 = 30.0;
 const HEADER_MARK_PNG: &[u8] =
     include_bytes!("../assets/logo/mark/png/batch-mover-mark-dark-96.png");
 
@@ -292,6 +296,22 @@ pub struct App {
     search: tools::Search,
     /// The application data folder; downloaded tools go to `tools\` in it.
     data: PathBuf,
+    /// Persisted UI preferences (language, dynamic titlebar, force-stop prompt, etc.).
+    ui_prefs: UiPrefs,
+    /// JetBrains-style two-pane Settings dialog.
+    settings_modal: settings_modal::SettingsModal,
+    /// Whether the Archived originals sub-row in the Folders card is expanded.
+    show_archived_path: bool,
+    /// Folder search filter in the workspace toolbar.
+    folder_search: String,
+    /// Last OS window title sent via `ViewportCommand::Title`.
+    last_window_title: String,
+    /// Start timestamp and initial progress fraction of the active run, for ETA calculation.
+    run_started: Option<(Instant, f32)>,
+    /// Previous batch state, to detect completion for `open_output_on_finish`.
+    prev_batch_state: Option<BatchState>,
+    /// Bundled presets discovered in `locations.presets` as `(PresetName, path)`.
+    bundled_presets: Vec<(String, PathBuf)>,
 }
 
 /// Mouse-driven scroll areas: the wheel and the scroll bar, not dragging the content. egui's
@@ -399,12 +419,21 @@ impl App {
             tools: setup::ToolsView::default(),
             search: locations.search.clone(),
             data: locations.data.clone(),
+            ui_prefs: loaded.settings.ui,
+            settings_modal: settings_modal::SettingsModal::default(),
+            show_archived_path: false,
+            folder_search: String::new(),
+            last_window_title: "Batch Mover".to_owned(),
+            run_started: None,
+            prev_batch_state: None,
+            bundled_presets: discover_presets(&locations.presets),
         };
         // What the sidebar starts with is not a change. A stored override that no longer
         // exists shows the default but stays stored (the drive may come back) until the user
         // changes that field or scans with the default.
         let seen = app.setup();
         app.remembered.resync(seen);
+        app.check_tools();
         // Until setup was closed once (also for settings written before it existed).
         if first_run {
             app.open_tools("first_run");
@@ -456,6 +485,7 @@ impl App {
         let setup = self.setup();
         self.remembered.observe(setup, now);
         self.remembered.set_sections(self.sections, now);
+        self.remembered.set_ui(self.ui_prefs, now);
         if let Some(saved) = self.remembered.poll(now) {
             self.report_save(saved);
         }
@@ -799,6 +829,16 @@ impl App {
                     self.progress.retain(|id, _| running.contains(id));
                     self.activity.sync(&batch, &self.overview);
                     self.nav.sync(&self.overview);
+                    let prev = self.prev_batch_state;
+                    let next = batch.state;
+                    self.prev_batch_state = Some(next);
+                    if self.ui_prefs.open_output_on_finish
+                        && matches!(prev, Some(BatchState::Running | BatchState::Finalizing))
+                        && next == BatchState::Finished
+                        && batch.config.output.is_dir()
+                    {
+                        let _ = open_folder(&batch.config.output);
+                    }
                     self.batch = Some(*batch);
                 }
                 Event::Error(error) => self.notice = Some((error, true)),
@@ -829,35 +869,239 @@ impl App {
             Err(error) => self.notice = Some((format!("{error:#}"), true)),
         }
     }
-    fn header(&mut self, ctx: &egui::Context) {
-        if self.header_mark.is_none() {
-            self.header_mark = Some(header_mark(ctx));
+    fn sync_window_title(&mut self, ctx: &egui::Context) {
+        let lang = self.ui_prefs.language;
+        let state = self.shown_state();
+        let extracting = self.batch.as_ref().is_some_and(|s| s.extracting);
+        let (queued, completed, failed, progress) = self.batch_counts_and_progress(extracting);
+
+        if matches!(state, Some(BatchState::Running | BatchState::Pausing)) {
+            if self.run_started.is_none() {
+                self.run_started = Some((Instant::now(), progress));
+            }
+        } else {
+            self.run_started = None;
         }
-        let mark = self.header_mark.clone().flatten();
+
+        let title = if !self.ui_prefs.show_title_progress {
+            "Batch Mover".to_owned()
+        } else if let Some(inv) = self.can_edit().then(|| self.inventory()).flatten() {
+            if inv.archive_sets > 0 {
+                i18n::archives_found_title(lang, inv.archive_sets)
+            } else {
+                "Batch Mover".to_owned()
+            }
+        } else {
+            let pct = (progress.clamp(0.0, 1.0) * 100.0).round() as u32;
+            match state {
+                Some(BatchState::Running | BatchState::Pausing) => {
+                    let eta = self.estimate_eta_text(progress, queued, completed);
+                    i18n::running_title(pct, eta.as_deref())
+                }
+                Some(BatchState::Paused) => i18n::paused_title(lang, pct),
+                Some(BatchState::Finalizing) => i18n::finalizing_title(lang).to_owned(),
+                Some(BatchState::Finished) => i18n::finished_title(lang, completed, failed),
+                _ => "Batch Mover".to_owned(),
+            }
+        };
+
+        if title != self.last_window_title {
+            self.last_window_title = title.clone();
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
+        }
+    }
+
+    fn batch_counts_and_progress(&self, extracting: bool) -> (usize, usize, usize, f32) {
+        let counted = |state: Option<&JobState>| {
+            self.batch.as_ref().map_or(0, |s| {
+                s.jobs
+                    .iter()
+                    .filter(|j| (j.kind == Kind::Archive) == extracting)
+                    .filter(|j| {
+                        state.is_none_or(|state| match state {
+                            JobState::Failed(_) => matches!(j.state, JobState::Failed(_)),
+                            state => j.state == *state,
+                        })
+                    })
+                    .count()
+            })
+        };
+        let queued = counted(None);
+        let completed = counted(Some(&JobState::Completed));
+        let staged = counted(Some(&JobState::Staged));
+        let failed = counted(Some(&JobState::Failed(String::new())));
+        let done = completed + staged + failed;
+        let partial: f32 = self
+            .running_jobs()
+            .iter()
+            .filter_map(|job| self.file_progress(job))
+            .sum();
+        let progress = if queued == 0 {
+            0.0
+        } else {
+            ((done as f32 + partial) / queued as f32).clamp(0.0, 1.0)
+        };
+        (queued, completed, failed, progress)
+    }
+
+    fn estimate_eta_text(&self, progress: f32, queued: usize, completed: usize) -> Option<String> {
+        let running = self.running_jobs();
+        if let [job] = running[..]
+            && let Some(p) = self.live_progress(job)
+            && let Some(eta) = p.eta_seconds
+            && queued.saturating_sub(completed) <= 1
+        {
+            return Some(duration_text(eta));
+        }
+        let (started, start_prog) = self.run_started?;
+        let elapsed = started.elapsed().as_secs_f32();
+        let delta = progress - start_prog;
+        if elapsed >= 3.0 && delta >= 0.02 && progress < 0.999 {
+            let rem = (elapsed * (1.0 - progress) / delta).round().max(1.0) as u64;
+            return Some(duration_text(rem));
+        }
+        None
+    }
+
+    fn header(&mut self, ctx: &egui::Context) {
+        let s = i18n::tr(self.ui_prefs.language);
+        let tools_ok = self
+            .tools
+            .status
+            .iter()
+            .all(|st| st.as_ref().is_none_or(|status| status.is_found()));
+        let inventory = self.can_edit().then(|| self.inventory()).flatten();
+        let state = self.shown_state();
+        let active_step = if state == Some(BatchState::Finished) {
+            3usize
+        } else if matches!(
+            state,
+            Some(
+                BatchState::Running
+                    | BatchState::Pausing
+                    | BatchState::Paused
+                    | BatchState::Finalizing
+            )
+        ) {
+            2
+        } else if inventory.is_some() || state == Some(BatchState::Ready) {
+            1
+        } else {
+            0
+        };
+
         egui::TopBottomPanel::top("header")
             .frame(
                 egui::Frame::new()
                     .fill(PANEL)
-                    .inner_margin(egui::Margin::symmetric(24, 10)),
+                    .inner_margin(egui::Margin::symmetric(14, 7)),
             )
             .show(ctx, |ui| {
-                // The window title already names the app, so the header stays one slim row.
-                // Batch status lives in the action bar only.
                 ui.horizontal(|ui| {
-                    if let Some(mark) = &mark {
-                        ui.add(egui::Image::from_texture(egui::load::SizedTexture::new(
-                            mark.id(),
-                            Vec2::splat(HEADER_MARK_SIZE),
-                        )));
-                    }
-                    ui.label(RichText::new("Batch Mover").size(20.0).strong());
-                    ui.label(
-                        RichText::new("A clearer path from source to finished media.")
-                            .color(MUTED)
-                            .size(13.0),
+                    // Left: Sidebar toggle icon + 3-step pipeline pills (no duplicate logo/name!)
+                    let (toggle_rect, toggle_resp) =
+                        ui.allocate_exact_size(Vec2::splat(28.0), egui::Sense::click());
+                    let bg = if toggle_resp.hovered() {
+                        Color32::from_rgb(36, 51, 72)
+                    } else {
+                        CARD
+                    };
+                    let stroke = if toggle_resp.hovered() { BLUE } else { LINE };
+                    ui.painter().rect(
+                        toggle_rect,
+                        6.0,
+                        bg,
+                        egui::Stroke::new(1.0_f32, stroke),
+                        egui::StrokeKind::Inside,
                     );
+                    let icon_rect = toggle_rect.shrink(7.0);
+                    let icon_color = if self.ui_prefs.sidebar_collapsed {
+                        MUTED
+                    } else {
+                        TEXT
+                    };
+                    ui.painter().rect_stroke(
+                        icon_rect,
+                        2.0,
+                        egui::Stroke::new(1.3_f32, icon_color),
+                        egui::StrokeKind::Inside,
+                    );
+                    let split_x = icon_rect.left() + icon_rect.width() * 0.36;
+                    ui.painter().line_segment(
+                        [
+                            egui::pos2(split_x, icon_rect.top()),
+                            egui::pos2(split_x, icon_rect.bottom()),
+                        ],
+                        egui::Stroke::new(1.3_f32, icon_color),
+                    );
+                    if toggle_resp
+                        .on_hover_text(s.toggle_sidebar_tip)
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        self.ui_prefs.sidebar_collapsed = !self.ui_prefs.sidebar_collapsed;
+                    }
+
+                    ui.add_space(4.0);
+                    ui.separator();
+                    ui.add_space(4.0);
+
+                    for (idx, label) in [s.step_setup, s.step_review, s.step_process]
+                        .into_iter()
+                        .enumerate()
+                    {
+                        let (color, bg_alpha, border_alpha) = if idx < active_step {
+                            (GREEN, 0.12, 0.30)
+                        } else if idx == active_step {
+                            (BLUE, 0.14, 0.38)
+                        } else {
+                            (MUTED, 0.0, 0.0)
+                        };
+                        let text = if idx < active_step {
+                            format!("✔ {label}")
+                        } else {
+                            label.to_owned()
+                        };
+                        egui::Frame::new()
+                            .fill(if bg_alpha > 0.0 {
+                                color.gamma_multiply(bg_alpha)
+                            } else {
+                                Color32::TRANSPARENT
+                            })
+                            .stroke(if border_alpha > 0.0 {
+                                egui::Stroke::new(1.0_f32, color.gamma_multiply(border_alpha))
+                            } else {
+                                egui::Stroke::NONE
+                            })
+                            .corner_radius(12)
+                            .inner_margin(egui::Margin::symmetric(9, 3))
+                            .show(ui, |ui| {
+                                ui.label(RichText::new(text).size(12.0).color(color));
+                            });
+                        if idx < 2 {
+                            ui.label(RichText::new("›").size(12.0).color(MUTED));
+                        }
+                    }
+
+                    // Right: Tools status, Logs, Settings (JetBrains style)
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("Open logs").clicked() {
+                        let settings_btn = egui::Button::new(
+                            RichText::new(format!("⚙  {}", s.top_settings))
+                                .size(12.5)
+                                .color(TEXT),
+                        )
+                        .fill(Color32::from_rgb(30, 44, 66))
+                        .stroke(egui::Stroke::new(1.0_f32, BLUE.gamma_multiply(0.45)))
+                        .min_size(Vec2::new(0.0, 28.0));
+                        if tip(ui.add(settings_btn), s.top_settings_tip).clicked() {
+                            self.settings_modal
+                                .open_tab(settings_modal::SettingsTab::General);
+                        }
+
+                        let logs_btn =
+                            egui::Button::new(RichText::new(s.top_logs).size(12.5).color(TEXT))
+                                .min_size(Vec2::new(0.0, 28.0));
+                        if tip(ui.add(logs_btn), s.top_logs_tip).clicked() {
                             let path = self
                                 .checkpoint
                                 .parent()
@@ -868,6 +1112,35 @@ impl App {
                             if let Err(error) = result {
                                 self.notice = Some((format!("Cannot open logs: {error}"), true));
                             }
+                        }
+
+                        let dot_color = if tools_ok { GREEN } else { AMBER };
+                        let mut tools_job = egui::text::LayoutJob::default();
+                        RichText::new("● ").size(11.0).color(dot_color).append_to(
+                            &mut tools_job,
+                            ui.style(),
+                            egui::FontSelection::Default,
+                            egui::Align::Center,
+                        );
+                        RichText::new(s.top_tools)
+                            .size(12.5)
+                            .color(if tools_ok { TEXT } else { AMBER })
+                            .append_to(
+                                &mut tools_job,
+                                ui.style(),
+                                egui::FontSelection::Default,
+                                egui::Align::Center,
+                            );
+                        let tools_btn = egui::Button::new(tools_job).min_size(Vec2::new(0.0, 28.0));
+                        let tools_tip = if tools_ok {
+                            s.top_tools_tip_ok
+                        } else {
+                            s.top_tools_tip_warn
+                        };
+                        if tip(ui.add(tools_btn), tools_tip).clicked() {
+                            self.settings_modal
+                                .open_tab(settings_modal::SettingsTab::Tools);
+                            self.check_tools();
                         }
                     });
                 });
@@ -944,459 +1217,518 @@ impl App {
         }
     }
     fn settings(&mut self, ctx: &egui::Context) {
+        if self.ui_prefs.sidebar_collapsed {
+            return;
+        }
+        let s = i18n::tr(self.ui_prefs.language);
         let enabled = self.can_edit();
         egui::SidePanel::left("setup")
             .resizable(true)
-            .default_width(420.0)
-            .width_range(360.0..=600.0)
-            .frame(egui::Frame::new().fill(PANEL).inner_margin(18))
+            .default_width(336.0)
+            .width_range(304.0..=480.0)
+            .frame(egui::Frame::new().fill(PANEL).inner_margin(0))
             .show(ctx, |ui| {
-                ui.spacing_mut().item_spacing.y = 6.0;
-                // A solid bar that reserves its own space makes it obvious the
-                // setup column scrolls; floating bars stay hidden until hovered.
-                ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
-                if !enabled {
-                    // Pinned below the scroll area, which gets only the height left over. At
-                    // the end of the scrolled content it appeared below the visible part when
-                    // the setup was scrolled down before the queue locked it.
-                    egui::TopBottomPanel::bottom("setup_locked_note")
-                        .frame(egui::Frame::new().inner_margin(egui::Margin {
-                            top: 10,
-                            ..Default::default()
-                        }))
-                        .show_separator_line(false)
-                        .show_inside(ui, |ui| {
-                            ui.label(
-                                RichText::new(
-                                    "Pause and choose Edit setup to change these settings. Parallel images and Shutdown can be changed at any time.",
-                                )
-                                .size(12.0)
-                                .color(MUTED),
-                            );
-                        });
-                }
-                egui::ScrollArea::vertical()
-                    .id_salt("setup_scroll")
-                    .scroll_source(MOUSE_SCROLL)
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        eyebrow(ui, "BATCH SETUP");
-                        ui.add_space(4.0);
-                        ui.add_enabled_ui(enabled, |ui| {
-                            full_card(ui, |ui| {
-                                section(ui, "Folders", "Choose where your media goes.");
-                                let default_archive =
-                                    input::default_archived_originals(Path::new(self.input.trim()));
-                                let follows_input = settings::override_of(
-                                    &self.archived_originals, &default_archive,
-                                ).is_none();
-                                let source_error = path_field(
-                                    ui, "Source folder", &mut self.input, PathPicker::Folder,
-                                );
-                                if follows_input {
-                                    self.archived_originals = display_path(
-                                        &input::default_archived_originals(Path::new(self.input.trim())),
-                                    );
-                                }
-                                let errors = [
-                                    source_error,
-                                    path_field(
-                                        ui,
-                                        "Destination folder",
-                                        &mut self.output,
-                                        PathPicker::Folder,
-                                    ),
-                                    path_field(
-                                        ui, "Archived originals", &mut self.archived_originals, PathPicker::Folder,
-                                    ),
-                                ];
-                                if let Some(error) = errors.into_iter().flatten().next() {
-                                    self.notice = Some((error, true));
-                                }
-                                ui.label(
-                                    RichText::new("After extraction, original archives move to Archived originals.")
-                                        .size(12.0)
-                                        .color(GREEN),
-                                );
-                            });
-                        });
-                        ui.add_space(4.0);
-                        full_card(ui, |ui| {
+                // Quick runtime strip pinned at the bottom of the sidebar (editable anytime).
+                egui::TopBottomPanel::bottom("sidebar_quick_strip")
+                    .frame(
+                        egui::Frame::new()
+                            .fill(Color32::from_rgb(16, 22, 33))
+                            .inner_margin(egui::Margin::symmetric(12, 8)),
+                    )
+                    .show_inside(ui, |ui| {
+                        self.sidebar_quick_strip(ui);
+                    });
+
+                egui::Frame::new().inner_margin(12).show(ui, |ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                    ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
+                    egui::ScrollArea::vertical()
+                        .id_salt("setup_scroll")
+                        .scroll_source(MOUSE_SCROLL)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            if !enabled {
+                                egui::Frame::new()
+                                    .fill(CARD)
+                                    .stroke(egui::Stroke::new(1.0_f32, LINE))
+                                    .corner_radius(6)
+                                    .inner_margin(egui::Margin::symmetric(9, 6))
+                                    .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        ui.label(
+                                            RichText::new(format!("🔒 {}", s.sidebar_locked))
+                                                .size(11.5)
+                                                .color(MUTED),
+                                        );
+                                    });
+                                ui.add_space(2.0);
+                            }
+
+                            // CARD 1: FOLDERS
                             ui.add_enabled_ui(enabled, |ui| {
-                                section(ui, "Archives", "Extract archives before starting a batch.");
-                                check(ui, &mut self.start_after_extract, "Start batch after extraction")
-                                    .on_hover_text(START_AFTER_EXTRACT_TIP);
-                                check_hint(
-                                    ui,
-                                    "Extracted folders are added to Input.",
-                                );
-                            });
-                            // Editable while a queue exists: add a password, then Retry failed.
-                            self.vault_section(ui);
-                        });
-                        ui.add_space(4.0);
-                        ui.add_enabled_ui(enabled, |ui| {
-                            full_card(ui, |ui| {
-                                section(ui, "Conversion", "Image and video output settings.");
-                                check(ui, &mut self.convert, "Convert")
-                                    .on_hover_text("Convert images to JPEG and videos to MP4; other files are skipped. Off copies every source file unchanged, including non-media files, without HandBrake.");
-                                check_hint(
-                                    ui,
-                                    if self.convert {
-                                        "Images become JPEG, videos MP4."
-                                    } else {
-                                        "Files are copied unchanged"
-                                    },
-                                );
-                                ui.add_enabled_ui(self.convert, |ui| {
+                                compact_card(ui, |ui| {
                                     ui.horizontal(|ui| {
-                                        ui.label("JPEG quality");
+                                        eyebrow(ui, s.sidebar_folders);
                                         ui.with_layout(
                                             egui::Layout::right_to_left(egui::Align::Center),
                                             |ui| {
-                                                ui.label(
-                                                    RichText::new(format!("{}%", self.quality))
-                                                        .color(BLUE)
-                                                        .strong(),
+                                                let arch_name = filename(Path::new(
+                                                    self.archived_originals.trim(),
+                                                ));
+                                                let arrow =
+                                                    if self.show_archived_path { "^" } else { "v" };
+                                                let toggle = egui::Button::new(
+                                                    RichText::new(format!(
+                                                        "{}: {arch_name} {arrow}",
+                                                        s.sidebar_archived_short
+                                                    ))
+                                                    .size(11.5)
+                                                    .color(MUTED),
+                                                )
+                                                .frame(false);
+                                                if tip(ui.add(toggle), s.sidebar_archived_tip)
+                                                    .clicked()
+                                                {
+                                                    self.show_archived_path =
+                                                        !self.show_archived_path;
+                                                }
+                                            },
+                                        );
+                                    });
+
+                                    let default_archive = input::default_archived_originals(
+                                        Path::new(self.input.trim()),
+                                    );
+                                    let follows_input = settings::override_of(
+                                        &self.archived_originals,
+                                        &default_archive,
+                                    )
+                                    .is_none();
+
+                                    let source_err = compact_folder_field(
+                                        ui,
+                                        s.sidebar_source,
+                                        &mut self.input,
+                                        BLUE,
+                                        s.sidebar_browse_tip,
+                                        s.sidebar_open_tip,
+                                        s.sidebar_missing_folder_tip,
+                                    );
+                                    if follows_input {
+                                        self.archived_originals =
+                                            display_path(&input::default_archived_originals(
+                                                Path::new(self.input.trim()),
+                                            ));
+                                    }
+                                    let dest_err = compact_folder_field(
+                                        ui,
+                                        s.sidebar_destination,
+                                        &mut self.output,
+                                        GREEN,
+                                        s.sidebar_browse_tip,
+                                        s.sidebar_open_tip,
+                                        s.sidebar_missing_folder_tip,
+                                    );
+                                    let mut arch_err = None;
+                                    if self.show_archived_path {
+                                        ui.add_space(2.0);
+                                        ui.separator();
+                                        arch_err = compact_folder_field(
+                                            ui,
+                                            s.sidebar_archived_originals,
+                                            &mut self.archived_originals,
+                                            AMBER,
+                                            s.sidebar_browse_tip,
+                                            s.sidebar_open_tip,
+                                            s.sidebar_missing_folder_tip,
+                                        );
+                                    }
+                                    if let Some(error) = [source_err, dest_err, arch_err]
+                                        .into_iter()
+                                        .flatten()
+                                        .next()
+                                    {
+                                        self.notice = Some((error, true));
+                                    }
+                                });
+                            });
+
+                            ui.add_space(3.0);
+
+                            // CARD 2: CONVERSION
+                            ui.add_enabled_ui(enabled, |ui| {
+                                compact_card(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        eyebrow(ui, s.sidebar_conversion);
+                                        badge(
+                                            ui,
+                                            if self.convert {
+                                                "JPG · MP4"
+                                            } else {
+                                                s.sidebar_copy_only
+                                            },
+                                            if self.convert { BLUE } else { MUTED },
+                                        );
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                tip(
+                                                    toggle_switch(ui, &mut self.convert),
+                                                    s.sidebar_convert_tip,
                                                 );
                                             },
                                         );
                                     });
-                                    ui.spacing_mut().slider_width = ui.available_width();
-                                    ui.add(
-                                        egui::Slider::new(&mut self.quality, 1..=100)
-                                            .show_value(false)
-                                            .trailing_fill(true),
-                                    );
-                                    ui.label(
-                                        RichText::new("Maximum image dimensions")
-                                            .size(13.0)
-                                            .color(MUTED),
-                                    );
-                                    ui.horizontal(|ui| {
-                                        ui.add(
-                                            egui::DragValue::new(&mut self.width)
-                                                .range(1..=20000)
-                                                .suffix(" px")
-                                                .speed(10.0),
+
+                                    if self.convert {
+                                        ui.add_space(2.0);
+                                        // JPEG Quality single row
+                                        ui.allocate_ui_with_layout(
+                                            Vec2::new(ui.available_width(), 24.0),
+                                            egui::Layout::left_to_right(egui::Align::Center),
+                                            |ui| {
+                                                ui.label(
+                                                    RichText::new(s.sidebar_jpeg_quality)
+                                                        .size(12.5)
+                                                        .color(TEXT),
+                                                );
+                                                ui.with_layout(
+                                                    egui::Layout::right_to_left(
+                                                        egui::Align::Center,
+                                                    ),
+                                                    |ui| {
+                                                        ui.label(
+                                                            RichText::new(format!(
+                                                                "{}%",
+                                                                self.quality
+                                                            ))
+                                                            .size(12.5)
+                                                            .color(BLUE)
+                                                            .strong(),
+                                                        );
+                                                        sleek_slider(
+                                                            ui,
+                                                            &mut self.quality,
+                                                            1..=100,
+                                                        );
+                                                    },
+                                                );
+                                            },
                                         );
-                                        ui.label(RichText::new("×").color(MUTED));
-                                        ui.add(
-                                            egui::DragValue::new(&mut self.height)
-                                                .range(1..=20000)
-                                                .suffix(" px")
-                                                .speed(10.0),
+
+                                        // Max size single row
+                                        ui.allocate_ui_with_layout(
+                                            Vec2::new(ui.available_width(), 26.0),
+                                            egui::Layout::left_to_right(egui::Align::Center),
+                                            |ui| {
+                                                ui.label(
+                                                    RichText::new(s.sidebar_max_size)
+                                                        .size(12.5)
+                                                        .color(TEXT),
+                                                );
+                                                ui.with_layout(
+                                                    egui::Layout::right_to_left(
+                                                        egui::Align::Center,
+                                                    ),
+                                                    |ui| {
+                                                        ui.add(
+                                                            egui::DragValue::new(&mut self.height)
+                                                                .range(1..=20000)
+                                                                .suffix(" px")
+                                                                .speed(10.0),
+                                                        );
+                                                        ui.label(RichText::new("×").color(MUTED));
+                                                        ui.add(
+                                                            egui::DragValue::new(&mut self.width)
+                                                                .range(1..=20000)
+                                                                .suffix(" px")
+                                                                .speed(10.0),
+                                                        );
+                                                    },
+                                                );
+                                            },
                                         );
-                                    });
-                                    if self.preset_name.0 != self.preset {
-                                        self.preset_name =
-                                            (self.preset.clone(), preset_name(Path::new(&self.preset)));
+
+                                        // Video preset dropdown (shows clean preset name!) + custom browse
+                                        if self.preset_name.0 != self.preset {
+                                            self.preset_name = (
+                                                self.preset.clone(),
+                                                preset_name(Path::new(&self.preset)),
+                                            );
+                                        }
+                                        let current_preset =
+                                            self.preset_name.1.clone().unwrap_or_else(|| {
+                                                filename(Path::new(&self.preset))
+                                            });
+                                        ui.allocate_ui_with_layout(
+                                            Vec2::new(ui.available_width(), 28.0),
+                                            egui::Layout::left_to_right(egui::Align::Center),
+                                            |ui| {
+                                                ui.label(
+                                                    RichText::new(s.sidebar_video_preset)
+                                                        .size(12.5)
+                                                        .color(TEXT),
+                                                );
+                                                ui.with_layout(
+                                                    egui::Layout::right_to_left(
+                                                        egui::Align::Center,
+                                                    ),
+                                                    |ui| {
+                                                        let browse = ui.add(
+                                                            egui::Button::new("…")
+                                                                .min_size(Vec2::new(28.0, 26.0)),
+                                                        );
+                                                        if tip(browse, s.sidebar_preset_browse_tip)
+                                                            .clicked()
+                                                        {
+                                                            let mut dialog = rfd::FileDialog::new()
+                                                                .set_title(s.sidebar_video_preset)
+                                                                .add_filter(
+                                                                    "HandBrake preset",
+                                                                    &["json"],
+                                                                );
+                                                            let field =
+                                                                Path::new(self.preset.trim());
+                                                            let dir = if !field.is_file()
+                                                                && self.presets.is_dir()
+                                                            {
+                                                                Some(self.presets.as_path())
+                                                            } else {
+                                                                field
+                                                                    .ancestors()
+                                                                    .find(|p| p.is_dir())
+                                                            };
+                                                            if let Some(d) = dir {
+                                                                dialog = dialog.set_directory(d);
+                                                            }
+                                                            if let Some(p) = dialog.pick_file() {
+                                                                self.preset = display_path(&p);
+                                                            }
+                                                        }
+                                                        let combo_w =
+                                                            ui.available_width().clamp(90.0, 178.0);
+                                                        egui::ComboBox::from_id_salt(
+                                                            "sidebar_video_preset",
+                                                        )
+                                                        .width(combo_w)
+                                                        .selected_text(
+                                                            RichText::new(&current_preset)
+                                                                .color(BLUE)
+                                                                .size(12.0),
+                                                        )
+                                                        .show_ui(ui, |ui| {
+                                                            for (name, path) in
+                                                                &self.bundled_presets
+                                                            {
+                                                                let p_str = display_path(path);
+                                                                if ui
+                                                                    .selectable_label(
+                                                                        self.preset == p_str,
+                                                                        name,
+                                                                    )
+                                                                    .clicked()
+                                                                {
+                                                                    self.preset = p_str;
+                                                                }
+                                                            }
+                                                        })
+                                                        .response
+                                                        .on_hover_text(&self.preset);
+                                                    },
+                                                );
+                                            },
+                                        );
+                                    } else {
+                                        egui::Frame::new()
+                                            .fill(PANEL)
+                                            .stroke(egui::Stroke::new(1.0_f32, LINE))
+                                            .corner_radius(5)
+                                            .inner_margin(egui::Margin::symmetric(8, 6))
+                                            .show(ui, |ui| {
+                                                ui.set_width(ui.available_width());
+                                                ui.label(
+                                                    RichText::new(s.sidebar_copy_note)
+                                                        .size(12.0)
+                                                        .color(MUTED),
+                                                );
+                                            });
                                     }
-                                    path_field_named(
-                                        ui,
-                                        "Video preset",
-                                        &mut self.preset,
-                                        PathPicker::Preset(self.presets.clone()),
-                                        self.preset_name.1.clone(),
-                                    );
                                 });
-                                ui.label(
-                                    RichText::new(if self.convert {
-                                        "Images: JPG    |    Videos: MP4"
-                                    } else {
-                                        "Every file is copied, also non-media files, with its name and modified time."
-                                    })
-                                    .size(12.0)
-                                    .color(MUTED),
-                                );
                             });
-                            ui.add_space(4.0);
-                            full_card(ui, |ui| {
-                                section(
-                                    ui,
-                                    "Output organization",
-                                    "Keep folders or simplify the result.",
-                                );
-                                check(ui, &mut self.flatten, "Re-organize child folders")
-                                    .on_hover_text(
-                                        "Keep each parent album and flatten child folders inside that album.",
+
+                            ui.add_space(3.0);
+
+                            // CARD 3: OPTIONS & ARCHIVES
+                            compact_card(ui, |ui| {
+                                ui.add_enabled_ui(enabled, |ui| {
+                                    eyebrow(ui, s.sidebar_options);
+                                    ui.add_space(1.0);
+                                    option_row(
+                                        ui,
+                                        &mut self.flatten,
+                                        s.sidebar_flatten,
+                                        Some(s.sidebar_flatten_hint),
+                                        s.sidebar_flatten_tip,
                                     );
-                                check_hint(
-                                    ui,
-                                    if self.flatten {
-                                        "Child folders are flattened into each parent album."
+                                    option_row(
+                                        ui,
+                                        &mut self.rename,
+                                        s.sidebar_rename,
+                                        Some("Album 1.jpg"),
+                                        s.sidebar_rename_tip,
+                                    );
+                                    let mut always = true;
+                                    let keep = if self.convert {
+                                        &mut self.keep_modified_time
                                     } else {
-                                        "The folder structure is copied as-is."
-                                    },
-                                );
-                                check(ui, &mut self.rename, "Rename within each parent")
-                                    .on_hover_text("Use the album name and a counter starting at 1 for each parent. Root files keep their names.");
-                                check_hint(
-                                    ui,
-                                    if self.rename {
-                                        "Example: Album A 1.jpg"
-                                    } else {
-                                        "Original filenames are kept."
-                                    },
-                                );
-                                // Copies always keep it, so the setting only applies to conversions.
-                                let mut always = true;
-                                let keep = if self.convert {
-                                    &mut self.keep_modified_time
-                                } else {
-                                    &mut always
-                                };
-                                ui.add_enabled_ui(self.convert, |ui| {
-                                    check(ui, keep, "Keep original modified time")
-                                        .on_hover_text("Give each published file the modified time of its source file. Videos keep their recording date either way.")
-                                        .on_disabled_hover_text("Copied files always keep their source's modified time.");
+                                        &mut always
+                                    };
+                                    ui.add_enabled_ui(self.convert, |ui| {
+                                        check(ui, keep, s.sidebar_keep_date)
+                                            .on_hover_text(s.sidebar_keep_date_tip)
+                                            .on_disabled_hover_text(
+                                                s.sidebar_keep_date_disabled_tip,
+                                            );
+                                    });
+                                    tip(
+                                        check(
+                                            ui,
+                                            &mut self.start_after_extract,
+                                            s.sidebar_auto_start,
+                                        ),
+                                        s.sidebar_auto_start_tip,
+                                    );
                                 });
-                                check_hint(
-                                    ui,
-                                    if !self.convert {
-                                        "Copies always keep their source's modified time."
-                                    } else if self.keep_modified_time {
-                                        "Files show their source's modified time."
-                                    } else {
-                                        "Files show when they were converted."
-                                    },
-                                );
+
+                                ui.add_space(2.0);
+                                ui.separator();
+                                ui.add_space(2.0);
+
+                                // Always editable even while a queue is active!
+                                self.vault_view.refresh(&self.vault);
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new("🔑").size(13.0).color(AMBER));
+                                    ui.label(
+                                        RichText::new(s.sidebar_passwords).size(12.5).color(TEXT),
+                                    );
+                                    match &self.vault_view.loaded {
+                                        Ok(count) => {
+                                            badge(ui, &count.to_string(), BLUE);
+                                        }
+                                        Err(_) => {
+                                            badge(ui, "!", RED);
+                                        }
+                                    }
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            let manage = egui::Button::new(
+                                                RichText::new(s.sidebar_manage)
+                                                    .size(12.5)
+                                                    .color(BLUE),
+                                            )
+                                            .frame(false);
+                                            if ui
+                                                .add(manage)
+                                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                                .clicked()
+                                            {
+                                                self.settings_modal.open_tab(
+                                                    settings_modal::SettingsTab::Archives,
+                                                );
+                                            }
+                                        },
+                                    );
+                                });
                             });
                             ui.add_space(6.0);
-                            // Rarely changed, so it stays collapsed with its state in the title.
-                            let sound = if self.sound.enabled {
-                                format!("On · {}×", self.sound.repeats)
-                            } else {
-                                "Off".to_owned()
-                            };
-                            let header = egui::CollapsingHeader::new(format!("Completion sound · {sound}"))
-                                .id_salt("completion_sound")
-                                .default_open(self.sections.completion_sound)
-                                .show(ui, |ui| {
-                                    check(ui, &mut self.sound.enabled, "Play sound when batch finishes");
-                                    ui.horizontal(|ui| {
-                                        ui.label("Repeat");
-                                        ui.add(egui::DragValue::new(&mut self.sound.repeats).range(1..=10).suffix(" times"));
-                                        if ui.button("Test sound").clicked() {
-                                            self.send(Command::TestSound(self.sound));
-                                        }
-                                    });
-                                });
-                            follow_open(ui, &header, &mut self.sections.completion_sound);
                         });
-                        self.shutdown_section(ui);
-                        self.parallel_section(ui);
-                        {
-                            let header = egui::CollapsingHeader::new("Advanced · conversion tools")
-                                .id_salt("advanced_tools")
-                                .default_open(self.sections.advanced)
-                                .show(
-                                ui,
-                                |ui| {
-                                    // Also while a queue exists: a tool set up now is used by
-                                    // Retry failed.
-                                    if ui
-                                        .button("🛠 Set up tools…")
-                                        .on_hover_text("Check HandBrakeCLI and 7-Zip, download HandBrakeCLI or locate them.")
-                                        .clicked()
-                                    {
-                                        self.open_tools("advanced");
-                                    }
-                                    ui.add_enabled_ui(enabled, |ui| {
-                                    path_field(
-                                        ui,
-                                        "HandBrakeCLI executable",
-                                        &mut self.handbrake,
-                                        PathPicker::Executable,
-                                    );
-                                    // Checked at scan time only when the source has archives.
-                                    path_field(
-                                        ui,
-                                        "7-Zip executable (7z.exe)",
-                                        &mut self.sevenzip,
-                                        PathPicker::Executable,
-                                    );
-                                    path_field(
-                                        ui,
-                                        "Archive password vault (JSON)",
-                                        &mut self.vault,
-                                        PathPicker::Vault,
-                                    );
-                                    self.vault_view.refresh(&self.vault);
-                                    let (text, color) = match &self.vault_view.loaded {
-                                        Err(error) => (error.clone(), RED),
-                                        Ok(_) if !self.vault_view.exists => (VAULT_NEW_HINT.to_owned(), MUTED),
-                                        Ok(count) => (format!("{} · {VAULT_SHARE_HINT}", passwords(*count)), MUTED),
-                                    };
-                                    ui.label(RichText::new(text).size(12.0).color(color));
-                                    });
-                                },
-                            );
-                            follow_open(ui, &header, &mut self.sections.advanced);
-                        }
-                        // Keep the last card clear of the panel edge when scrolled to the end.
-                        ui.add_space(16.0);
-                    });
+                });
             });
     }
-    /// Like the shutdown setting, editable while a queue exists, also while it runs: running
-    /// files go on, and the engine starts the next ones up to the new limit.
-    fn parallel_section(&mut self, ui: &mut egui::Ui) {
+
+    fn sidebar_quick_strip(&mut self, ui: &mut egui::Ui) {
+        let s = i18n::tr(self.ui_prefs.language);
         let running = self
             .batch
             .as_ref()
-            .is_some_and(|s| matches!(s.state, BatchState::Running | BatchState::Pausing));
-        let now = self.limit.filter(|_| running).map(|(limit, _)| limit);
-        let header = egui::CollapsingHeader::new(parallel_title(self.parallel, now))
-            .id_salt("parallel_images_section")
-            .default_open(self.sections.parallel_images)
-            .show(ui, |ui| {
-                let changed = parallel_setting(ui, &mut self.parallel);
-                if self.batch.is_some() && !self.can_edit() {
-                    ui.label(
-                        RichText::new(if running {
-                            "Changes apply to the next file that starts; files in progress go on."
-                        } else {
-                            "Changes apply to this queue when it runs."
-                        })
-                        .size(12.0)
-                        .color(MUTED),
-                    );
-                }
-                // Without a queue the setting travels with the next scan instead.
-                if changed && self.batch.is_some() {
+            .is_some_and(|st| matches!(st.state, BatchState::Running | BatchState::Pausing));
+        let scheduled = self.pending_shutdown.is_some();
+
+        ui.columns(3, |cols| {
+            // 1. Parallel cycle button
+            let parallel_lbl = match (self.parallel, self.limit.filter(|_| running)) {
+                (Parallel::Auto, Some((lim, _))) => format!("Auto ({lim})"),
+                (Parallel::Auto, None) => "Auto".to_owned(),
+                (Parallel::Fixed(n), _) => format!("{n}×"),
+            };
+            let p_btn =
+                egui::Button::new(dot_label(cols[0].style(), "⚡ ", BLUE, &parallel_lbl, TEXT))
+                    .fill(CARD)
+                    .min_size(Vec2::new(cols[0].available_width(), 28.0));
+            if tip(cols[0].add(p_btn), s.quick_parallel_tip).clicked() {
+                self.parallel = match self.parallel {
+                    Parallel::Auto => Parallel::Fixed(2),
+                    Parallel::Fixed(2) => Parallel::Fixed(4),
+                    Parallel::Fixed(4) => Parallel::Fixed(8),
+                    Parallel::Fixed(_) => Parallel::Auto,
+                };
+                if self.batch.is_some() {
                     self.send(Command::SetParallel(self.parallel));
                 }
-            });
-        follow_open(ui, &header, &mut self.sections.parallel_images);
-    }
-    /// Unlike the rest of the setup, editable while a queue exists: the engine stores the
-    /// change for the upcoming finish. Locked once a shutdown is pending.
-    fn shutdown_section(&mut self, ui: &mut egui::Ui) {
-        let scheduled = self.pending_shutdown.is_some();
-        let editable = !scheduled && (self.can_edit() || self.batch.is_some());
-        let queued = !self.can_edit() && self.batch.is_some();
-        let state = match (scheduled, self.shutdown.enabled) {
-            (true, _) => "Scheduled".to_owned(),
-            (false, true) => format!("On · {} min", self.shutdown.delay_minutes),
-            (false, false) => "Off".to_owned(),
-        };
-        let header = egui::CollapsingHeader::new(format!("Shut down when finished · {state}"))
-            .id_salt("shutdown_when_finished")
-            .default_open(self.sections.shutdown)
-            .show(ui, |ui| {
-                let mut changed = false;
-                ui.add_enabled_ui(editable, |ui| {
-                    changed |= check(ui, &mut self.shutdown.enabled, "Shut down Windows when batch finishes")
-                        .on_hover_text(format!("Runs once when the batch finishes, also if some files failed. Never after Stop, an error, or closing the app. {FORCE_CLOSE_WARNING}"))
-                        .changed();
-                    ui.horizontal(|ui| {
-                        ui.label("Delay");
-                        let delay = ui
-                            .add(
-                                egui::DragValue::new(&mut self.shutdown.delay_minutes)
-                                    .range(
-                                        ShutdownSettings::MIN_DELAY_MINUTES
-                                            ..=ShutdownSettings::MAX_DELAY_MINUTES,
-                                    )
-                                    .speed(0.2)
-                                    .suffix(" min"),
-                            )
-                            .on_hover_text("1 to 1440 whole minutes before Windows shuts down. You can cancel during this time.");
-                        // Send once per edit, not on every frame of a drag.
-                        changed |= delay.drag_stopped() || (delay.changed() && !delay.dragged());
-                    });
-                });
-                let note = if scheduled {
-                    "A shutdown is already scheduled. Changes here do not reschedule it; use Cancel shutdown in the banner to stop it."
-                } else {
-                    FORCE_CLOSE_WARNING
-                };
-                ui.label(RichText::new(note).size(12.0).color(AMBER));
-                if queued && !scheduled {
-                    ui.label(
-                        RichText::new("Changes apply when the current batch finishes.")
-                            .size(12.0)
-                            .color(MUTED),
-                    );
-                }
-                // Without a batch the setting travels with the next scan instead.
-                if changed && self.batch.is_some() {
+            }
+
+            // 2. Sound toggle button
+            let (sound_lbl, sound_dot, sound_txt) = if self.sound.enabled {
+                (s.quick_sound_on, GREEN, TEXT)
+            } else {
+                (s.quick_sound_off, MUTED, MUTED)
+            };
+            let s_btn = egui::Button::new(dot_label(
+                cols[1].style(),
+                "● ",
+                sound_dot,
+                sound_lbl,
+                sound_txt,
+            ))
+            .fill(CARD)
+            .min_size(Vec2::new(cols[1].available_width(), 28.0));
+            if tip(cols[1].add(s_btn), s.quick_sound_tip).clicked() {
+                self.sound.enabled = !self.sound.enabled;
+            }
+
+            // 3. Shutdown toggle button
+            let (sd_lbl, sd_dot, sd_txt) = if scheduled {
+                (s.quick_shutdown_scheduled.to_owned(), AMBER, AMBER)
+            } else if self.shutdown.enabled {
+                (format!("{}m", self.shutdown.delay_minutes), AMBER, AMBER)
+            } else {
+                (s.quick_shutdown_off.to_owned(), MUTED, MUTED)
+            };
+            let sd_btn =
+                egui::Button::new(dot_label(cols[2].style(), "● ", sd_dot, &sd_lbl, sd_txt))
+                    .fill(CARD)
+                    .stroke(egui::Stroke::new(
+                        1.0_f32,
+                        if self.shutdown.enabled || scheduled {
+                            AMBER.gamma_multiply(0.55)
+                        } else {
+                            LINE
+                        },
+                    ))
+                    .min_size(Vec2::new(cols[2].available_width(), 28.0));
+            if tip(
+                cols[2].add_enabled(!scheduled, sd_btn),
+                s.quick_shutdown_tip,
+            )
+            .clicked()
+            {
+                self.shutdown.enabled = !self.shutdown.enabled;
+                if self.batch.is_some() {
                     self.send(Command::SetShutdown(self.shutdown));
                 }
-            });
-        follow_open(ui, &header, &mut self.sections.shutdown);
-    }
-    /// The password vault under Archives. Unlike the rest of the setup it is
-    /// editable while a queue exists, because adding a password and then Retry failed is how
-    /// an encrypted archive gets extracted. The passwords never reach the UI: it shows a mask
-    /// and a position per entry, read from the file each time it changes.
-    fn vault_section(&mut self, ui: &mut egui::Ui) {
-        self.vault_view.refresh(&self.vault);
-        let title = match &self.vault_view.loaded {
-            Ok(count) => format!("🔑 Archive passwords · {count}"),
-            Err(_) => "🔑 Archive passwords · cannot be read".to_owned(),
-        };
-        let header = egui::CollapsingHeader::new(title)
-            .id_salt("archive_passwords")
-            .default_open(self.sections.archive_passwords)
-            .show(ui, |ui| {
-                let shown = match &self.vault_view.loaded {
-                    Ok(count) => *count,
-                    Err(error) => {
-                        ui.label(RichText::new(error).size(12.0).color(RED));
-                        0
-                    }
-                };
-                if shown == 0 && self.vault_view.loaded.is_ok() {
-                    ui.label(
-                        RichText::new("No passwords yet. Encrypted archives fail as Password required.")
-                            .size(12.0)
-                            .color(MUTED),
-                    );
-                }
-                for index in 0..shown {
-                    ui.allocate_ui_with_layout(
-                        Vec2::new(ui.available_width(), 26.0),
-                        egui::Layout::left_to_right(egui::Align::Center),
-                        |ui| {
-                            ui.label(RichText::new(MASK).strong().color(TEXT));
-                            ui.label(RichText::new(format!("#{}", index + 1)).size(12.0).color(MUTED));
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                let remove = egui::Button::new(RichText::new("🗑").color(RED))
-                                    .min_size(Vec2::new(30.0, 24.0));
-                                if tip(ui.add(remove), &format!("Remove password #{} from the vault", index + 1))
-                                    .clicked()
-                                {
-                                    self.vault_remove = Some((index, shown));
-                                }
-                            });
-                        },
-                    );
-                }
-                ui.horizontal(|ui| {
-                    let add = ui.add_enabled(
-                        self.vault_view.loaded.is_ok() && !self.vault.trim().is_empty(),
-                        egui::Button::new("➕ Add password"),
-                    );
-                    if tip(add, ADD_PASSWORD_TIP).clicked() {
-                        self.vault_add = Some(AddPassword::default());
-                        self.vault_hint = None;
-                    }
-                });
-                if let Some((hint, error)) = &self.vault_hint {
-                    ui.label(RichText::new(hint).size(12.0).color(if *error { RED } else { GREEN }));
-                }
-                ui.label(
-                    RichText::new(format!(
-                        "Tried in this order after no password. Saved in plain text in {}; the file is set under Advanced.",
-                        filename(Path::new(self.vault.trim()))
-                    ))
-                    .size(12.0)
-                    .color(MUTED),
-                );
-            });
-        follow_open(ui, &header, &mut self.sections.archive_passwords);
+            }
+        });
     }
     /// A GUI-side record of a vault change: what changed and the count, never a password.
     fn log_vault(&self, action: &str, passwords: usize) {
@@ -1576,11 +1908,12 @@ impl App {
         answer == rfd::MessageDialogResult::Yes
     }
     fn actions(&mut self, ctx: &egui::Context) {
+        let s = i18n::tr(self.ui_prefs.language);
         egui::TopBottomPanel::bottom("actions")
             .frame(
                 egui::Frame::new()
                     .fill(PANEL)
-                    .inner_margin(egui::Margin::symmetric(24, 16)),
+                    .inner_margin(egui::Margin::symmetric(16, 10)),
             )
             .show(ctx, |ui| {
                 if let Some((message, error)) = &self.notice {
@@ -1591,7 +1924,7 @@ impl App {
                             CARD
                         })
                         .corner_radius(6)
-                        .inner_margin(10)
+                        .inner_margin(8)
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
                             ui.label(RichText::new(message).color(if *error { RED } else { TEXT }));
@@ -1601,14 +1934,18 @@ impl App {
                 let state = self.shown_state();
                 let failed = self.batch.as_ref().map_or(0, Session::failed);
                 let retryable = self.batch.as_ref().map_or(0, Session::retryable);
-                let extracting = self.batch.as_ref().is_some_and(|s| s.extracting);
-                let extraction_only = self.batch.as_ref().is_some_and(|s| s.archive_setup.is_some());
-                let inventory_archives = self.can_edit()
+                let extracting = self.batch.as_ref().is_some_and(|st| st.extracting);
+                let extraction_only = self
+                    .batch
+                    .as_ref()
+                    .is_some_and(|st| st.archive_setup.is_some());
+                let inventory_archives = self
+                    .can_edit()
                     .then(|| self.inventory().map(|scan| scan.archive_sets))
                     .flatten();
                 let not_set_up = self.not_set_up();
-                let failed_archives = self.batch.as_ref().map_or(0, |s| {
-                    s.archives()
+                let failed_archives = self.batch.as_ref().map_or(0, |st| {
+                    st.archives()
                         .filter(|j| matches!(j.state, JobState::Failed(_)))
                         .count()
                 });
@@ -1628,62 +1965,67 @@ impl App {
                 let (title, hint): (String, String) = match (pausing, state) {
                     (Some(text), _) => text,
                     (None, state) => match state {
-                    Some(BatchState::Running) if extracting => (
-                        "Extracting archives".into(),
-                        "Pause waits for the current archive to finish.".into(),
-                    ),
-                    Some(BatchState::Paused) if extracting => (
-                        "Extraction is paused".into(),
-                        "Resume to extract the remaining archives, or edit the setup.".into(),
-                    ),
-                    Some(BatchState::Ready | BatchState::Finished) if not_set_up > 0 && inventory_archives.is_none() => (
-                        if state == Some(BatchState::Ready) { "Review your queue" } else { "Batch finished" }.into(),
-                        "Some files need a tool that is not set up. Set up tools, then Retry failed takes them; Start converts the rest.".into(),
-                    ),
-                    Some(BatchState::Ready) if failed_archives > 0 => (
-                        "Review your queue".into(),
-                        if extraction_only {
-                            "Resolve the archive errors, then select Retry failed. All archives must be handled before Start batch is available."
-                        } else {
-                            "Some archives could not be extracted. Add missing passwords under Archive passwords, then select Retry failed."
-                        }.into(),
-                    ),
-                    Some(BatchState::Finalizing) => (
-                        "Finalizing output".into(),
-                        "Publishing converted files and cleaning temporary data.".into(),
-                    ),
-                    Some(BatchState::Running) => (
-                        "Batch in progress".into(),
-                        "Pause finishes the files in progress first; Force stop discards them.".into(),
-                    ),
-                    Some(BatchState::Paused) => (
-                        "Your queue is paused".into(),
-                        "Resume from the next pending file, or edit the setup.".into(),
-                    ),
-                    Some(BatchState::Ready) => (
-                        "Review your queue".into(),
-                        "Check the destinations, then start your batch.".into(),
-                    ),
-                    Some(BatchState::Finished) if inventory_archives.is_none() => (
-                        "Batch finished".into(),
-                        "Review the results below. Failed jobs can be retried.".into(),
-                    ),
-                    _ if inventory_archives.is_some_and(|count| count > 0) => (
-                        "Archives need extraction".into(),
-                        "Extract the archives to Input before starting the batch.".into(),
-                    ),
-                    _ if inventory_archives == Some(0) => (
-                        "Input scanned".into(),
-                        "Start the batch when your Output folder and settings are ready.".into(),
-                    ),
-                    _ if self.folders_ready() => (
-                        "Ready to scan".into(),
-                        "Scan Input to list folders, archives and media.".into(),
-                    ),
-                    _ => (
-                        "Ready when you are".into(),
-                        "Choose your folders, then scan to preview the batch.".into(),
-                    ),
+                        Some(BatchState::Running) if extracting => (
+                            s.status_extracting_title.into(),
+                            s.status_extracting_detail.into(),
+                        ),
+                        Some(BatchState::Paused) if extracting => (
+                            s.status_paused_extract_title.into(),
+                            s.status_paused_extract_detail.into(),
+                        ),
+                        Some(BatchState::Ready | BatchState::Finished)
+                            if not_set_up > 0 && inventory_archives.is_none() =>
+                        {
+                            (
+                                if state == Some(BatchState::Ready) {
+                                    s.status_ready_title
+                                } else {
+                                    s.status_finished_title
+                                }
+                                .into(),
+                                s.status_not_setup_detail.into(),
+                            )
+                        }
+                        Some(BatchState::Ready) if failed_archives > 0 => (
+                            s.status_ready_title.into(),
+                            if extraction_only {
+                                s.status_failed_archives_extract_only
+                            } else {
+                                s.status_failed_archives_detail
+                            }
+                            .into(),
+                        ),
+                        Some(BatchState::Finalizing) => (
+                            s.status_finalizing_title.into(),
+                            s.status_finalizing_detail.into(),
+                        ),
+                        Some(BatchState::Running) => (
+                            s.status_running_title.into(),
+                            s.status_running_detail.into(),
+                        ),
+                        Some(BatchState::Paused) => {
+                            (s.status_paused_title.into(), s.status_paused_detail.into())
+                        }
+                        Some(BatchState::Ready) => {
+                            (s.status_ready_title.into(), s.status_ready_detail.into())
+                        }
+                        Some(BatchState::Finished) if inventory_archives.is_none() => (
+                            s.status_finished_title.into(),
+                            s.status_finished_detail.into(),
+                        ),
+                        _ if inventory_archives.is_some_and(|count| count > 0) => (
+                            s.status_inv_archives_title.into(),
+                            s.status_inv_archives_detail.into(),
+                        ),
+                        _ if inventory_archives == Some(0) => (
+                            s.status_inv_scanned_title.into(),
+                            s.status_inv_scanned_detail.into(),
+                        ),
+                        _ if self.folders_ready() => (
+                            s.status_ready_scan_title.into(),
+                            s.status_ready_scan_detail.into(),
+                        ),
+                        _ => (s.status_unset_title.into(), s.status_unset_detail.into()),
                     },
                 };
                 let status = match state {
@@ -1693,35 +2035,16 @@ impl App {
                     None if self.folders_ready() => BLUE,
                     None => MUTED,
                 };
+                let full_status = format!("{title} · {hint}");
                 ui.horizontal(|ui| {
-                    ui.vertical(|ui| {
-                        // Not ui.horizontal: that reserves a full button height for one text line.
-                        ui.allocate_ui_with_layout(
-                            Vec2::new(ui.available_width(), 18.0),
-                            egui::Layout::left_to_right(egui::Align::Center),
-                            |ui| {
-                                let (dot, _) =
-                                    ui.allocate_exact_size(Vec2::splat(10.0), egui::Sense::hover());
-                                ui.painter().circle_filled(dot.center(), 4.5, status);
-                                // One line whatever the file name: a long one is cut, not
-                                // wrapped, so the bar keeps its height.
-                                ui.add(egui::Label::new(RichText::new(&title).strong()).truncate())
-                                    .on_hover_text(&title);
-                            },
-                        );
-                        ui.add(
-                            egui::Label::new(RichText::new(&hint).size(12.0).color(MUTED))
-                                .truncate(),
-                        )
-                        .on_hover_text(&hint);
-                    });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         self.batch_workflow_buttons(ui, state, inventory_archives, extraction_only);
                         if matches!(state, Some(BatchState::Running | BatchState::Pausing))
                             && tip(
                                 ui.add_enabled(
                                     !self.pending && self.force_stop.is_none(),
-                                    egui::Button::new(RichText::new("⏹ Force stop").color(AMBER)),
+                                    egui::Button::new(RichText::new(s.force_stop).color(AMBER))
+                                        .min_size(Vec2::new(0.0, 32.0)),
                                 ),
                                 FORCE_STOP_TIP,
                             )
@@ -1730,30 +2053,37 @@ impl App {
                             let running: Vec<_> =
                                 self.running_jobs().iter().map(|job| job.id).collect();
                             if !running.is_empty() {
-                                self.force_stop = Some(running);
+                                if self.ui_prefs.confirm_force_stop {
+                                    self.force_stop = Some(running);
+                                } else {
+                                    self.send(Command::StopAndRequeue);
+                                }
                             }
                         }
                         if matches!(state, Some(BatchState::Ready | BatchState::Paused))
                             && tip(
-                                ui.add_enabled(!self.pending, egui::Button::new("✏ Edit setup")),
+                                ui.add_enabled(
+                                    !self.pending,
+                                    egui::Button::new(s.edit_setup).min_size(Vec2::new(0.0, 32.0)),
+                                ),
                                 EDIT_SETUP_TIP,
                             )
                             .clicked()
                         {
                             self.send(Command::CloseQueue);
                         }
-                        let retry_shown = matches!(
-                            state,
-                            Some(BatchState::Finished | BatchState::Paused)
-                        ) && failed > 0
-                            || state == Some(BatchState::Ready) && retryable > 0;
+                        let retry_shown =
+                            matches!(state, Some(BatchState::Finished | BatchState::Paused))
+                                && failed > 0
+                                || state == Some(BatchState::Ready) && retryable > 0;
                         let replan = failed_archives > 0
                             && self.batch.as_ref().is_some_and(Session::replannable);
                         if retry_shown
                             && tip(
                                 ui.add_enabled(
                                     !self.pending && retryable > 0,
-                                    egui::Button::new("↻ Retry failed"),
+                                    egui::Button::new(s.retry_failed)
+                                        .min_size(Vec2::new(0.0, 32.0)),
                                 ),
                                 if replan {
                                     RETRY_ARCHIVES_TIP
@@ -1767,7 +2097,7 @@ impl App {
                         {
                             self.sync_batch_tools();
                             self.send(Command::RetryFailed);
-                            self.vault_hint = None; // "Use Retry failed…" is done.
+                            self.vault_hint = None;
                         }
                         if not_set_up > 0
                             && matches!(
@@ -1775,40 +2105,79 @@ impl App {
                                 Some(BatchState::Ready | BatchState::Finished | BatchState::Paused)
                             )
                             && ui
-                                .add_enabled(!self.pending, egui::Button::new("🛠 Set up tools"))
-                                .on_hover_text("Download or locate the missing tool, then Retry failed.")
+                                .add_enabled(
+                                    !self.pending,
+                                    egui::Button::new(s.setup_tools).min_size(Vec2::new(0.0, 32.0)),
+                                )
+                                .on_hover_text(
+                                    "Download or locate the missing tool, then Retry failed.",
+                                )
                                 .clicked()
                         {
                             self.open_tools("not_set_up");
                         }
-                        // The setup column is locked while a queue exists, so offer the output
-                        // folder here once there is something to look at.
                         if matches!(state, Some(BatchState::Finished | BatchState::Paused))
                             && let Some(output) =
-                                self.batch.as_ref().map(|s| s.config.output.clone())
+                                self.batch.as_ref().map(|st| st.config.output.clone())
                             && ui
                                 .add_enabled(
                                     output.is_dir(),
-                                    egui::Button::new(RichText::new("🗁").size(17.0))
-                                        .min_size(Vec2::new(42.0, 34.0)),
+                                    egui::Button::new(RichText::new("🗁").size(16.0))
+                                        .min_size(Vec2::new(36.0, 32.0)),
                                 )
-                                .on_hover_text("Open output folder")
-                                .on_disabled_hover_text("The output folder does not exist.")
+                                .on_hover_text(s.open_output_tip)
+                                .on_disabled_hover_text(s.sidebar_missing_folder_tip)
                                 .clicked()
                             && let Err(error) = open_folder(&output)
                         {
-                            self.notice =
-                                Some((format!("Cannot open {}: {error}", display_path(&output)), true));
+                            self.notice = Some((
+                                format!("Cannot open {}: {error}", display_path(&output)),
+                                true,
+                            ));
                         }
                         if self.can_edit()
                             && self.checkpoint.is_file()
-                            && ui.button("Restore queue").clicked()
+                            && ui
+                                .add(
+                                    egui::Button::new(s.restore_queue)
+                                        .min_size(Vec2::new(0.0, 32.0)),
+                                )
+                                .clicked()
                         {
                             self.restore();
                         }
                         if self.pending {
                             ui.spinner();
                         }
+
+                        // Left: single-line status dot + title · hint (using remaining width)
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            let (dot, _) =
+                                ui.allocate_exact_size(Vec2::splat(10.0), egui::Sense::hover());
+                            ui.painter().circle_filled(dot.center(), 4.5, status);
+                            let mut job = egui::text::LayoutJob::default();
+                            RichText::new(&title)
+                                .size(13.0)
+                                .strong()
+                                .color(TEXT)
+                                .append_to(
+                                    &mut job,
+                                    ui.style(),
+                                    egui::FontSelection::Default,
+                                    egui::Align::Center,
+                                );
+                            RichText::new(format!("  ·  {hint}"))
+                                .size(12.0)
+                                .color(MUTED)
+                                .append_to(
+                                    &mut job,
+                                    ui.style(),
+                                    egui::FontSelection::Default,
+                                    egui::Align::Center,
+                                );
+                            ui.add(egui::Label::new(job).truncate())
+                                .on_hover_text(full_status);
+                        });
                     });
                 });
             });
@@ -1822,42 +2191,68 @@ impl App {
         inventory_archives: Option<usize>,
         extraction_only: bool,
     ) {
+        let s = i18n::tr(self.ui_prefs.language);
         if let Some(archive_count) = inventory_archives {
             if archive_count > 0 {
                 if ui
                     .add_enabled(
                         !self.archived_originals.trim().is_empty(),
-                        primary("Extract archives"),
+                        primary(s.extract_archives).min_size(Vec2::new(136.0, 32.0)),
                     )
                     .on_disabled_hover_text("Choose an Archived originals folder.")
                     .clicked()
                 {
                     self.extract_archives();
                 }
-                ui.add_enabled(false, egui::Button::new("Start batch"))
-                    .on_disabled_hover_text("Extract all archives in Input first.");
+                ui.add_enabled(
+                    false,
+                    egui::Button::new(s.start_batch).min_size(Vec2::new(0.0, 32.0)),
+                )
+                .on_disabled_hover_text("Extract all archives in Input first.");
             } else if ui
-                .add_enabled(!self.output.trim().is_empty(), primary("Start batch"))
+                .add_enabled(
+                    !self.output.trim().is_empty(),
+                    primary(s.start_batch).min_size(Vec2::new(136.0, 32.0)),
+                )
                 .on_disabled_hover_text("Choose an Output folder.")
                 .clicked()
             {
                 self.start_batch();
             }
-            if ui.button("Scan input").clicked() {
+            if ui
+                .add(egui::Button::new(s.rescan).min_size(Vec2::new(0.0, 32.0)))
+                .clicked()
+            {
                 self.scan_input();
             }
             return;
         }
         if extraction_only && state == Some(BatchState::Ready) {
-            ui.add_enabled(false, primary("Start batch"))
-                .on_disabled_hover_text("Retry the failed archives first.");
+            ui.add_enabled(
+                false,
+                primary(s.start_batch).min_size(Vec2::new(136.0, 32.0)),
+            )
+            .on_disabled_hover_text("Retry the failed archives first.");
             return;
         }
         let action = Primary::of(state, self.can_edit());
+        // Idle state already renders the single primary Scan input CTA in empty_state;
+        // omit the duplicate Scan button in the footer while folders are ready and no batch exists.
+        if action == Primary::Scan && self.batch.is_none() && self.folders_ready() {
+            return;
+        }
         let enabled =
             action.enabled() && !self.pending && (action != Primary::Scan || self.folders_ready());
+        let label = match action {
+            Primary::Scan => s.scan_input,
+            Primary::Start => s.start_batch,
+            Primary::Resume => s.resume,
+            Primary::Pause => s.pause,
+            Primary::Pausing => s.pausing,
+            Primary::Wait => action.label(),
+        };
         if tip(
-            ui.add_enabled(enabled, primary(action.label())),
+            ui.add_enabled(enabled, primary(label).min_size(Vec2::new(136.0, 32.0))),
             action.tooltip(),
         )
         .clicked()
@@ -1954,241 +2349,365 @@ impl App {
         }
     }
     fn workspace(&mut self, ctx: &egui::Context) {
+        let s = i18n::tr(self.ui_prefs.language);
         egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(BG).inner_margin(24))
+            .frame(egui::Frame::new().fill(BG).inner_margin(0))
             .show(ctx, |ui| {
-                let inventory = self.can_edit().then(|| self.inventory()).flatten();
-                let extracting = self.batch.as_ref().is_some_and(|s| s.extracting);
-                ui.horizontal(|ui| {
-                    ui.vertical(|ui| {
-                        ui.heading(if inventory.is_some() {
-                            "Input inventory"
-                        } else if extracting {
-                            "Archive extraction"
-                        } else {
-                            "Conversion queue"
-                        });
-                        ui.label(
-                            RichText::new(if inventory.is_some() {
-                                "Files and folders currently in Input."
-                            } else if extracting {
-                                "Follow each archive and open it for destination or error details."
+                let inventory = self.can_edit().then(|| self.inventory().cloned()).flatten();
+                let extracting = self.batch.as_ref().is_some_and(|st| st.extracting);
+                let total = self.batch.as_ref().map_or(0, |st| st.jobs.len());
+                let state = self.shown_state();
+                let (queued, completed, failed_count, progress) =
+                    self.batch_counts_and_progress(extracting);
+                let failed_total = self.batch.as_ref().map_or(0, Session::failed);
+
+                ui.spacing_mut().item_spacing = Vec2::ZERO;
+
+                // 1. Unified Flush Workspace Toolbar (matches HTML prototype)
+                egui::Frame::new()
+                    .fill(INPUT_BG)
+                    .inner_margin(egui::Margin::symmetric(18, 9))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.spacing_mut().item_spacing = Vec2::new(6.0, 0.0);
+                        ui.horizontal(|ui| {
+                            if let Some(inv) = &inventory {
+                                ui.label(RichText::new(s.inv_title).size(13.5).strong());
+                                ui.add_space(4.0);
+                                ui.label(
+                                    RichText::new(i18n::items_found(
+                                        self.ui_prefs.language,
+                                        inv.entries.len(),
+                                    ))
+                                    .size(12.0)
+                                    .color(MUTED),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        let total_bytes = inv.image_bytes + inv.video_bytes;
+                                        ui.label(
+                                            RichText::new(archive::size(total_bytes))
+                                                .size(12.0)
+                                                .color(MUTED),
+                                        );
+                                        badge(
+                                            ui,
+                                            &format!(
+                                                "{} {} · {} {}",
+                                                inv.images, s.tab_images, inv.videos, s.tab_videos
+                                            ),
+                                            BLUE,
+                                        );
+                                        if inv.archive_sets > 0 {
+                                            badge(
+                                                ui,
+                                                &format!("{} {}", inv.archive_sets, s.all_archives),
+                                                AMBER,
+                                            );
+                                        }
+                                    },
+                                );
                             } else {
-                                "Every file, destination, and result in one place."
-                            })
-                            .color(MUTED)
-                            .size(13.0),
-                        );
+                                let tabs: &[(Filter, &str)] = if extracting {
+                                    if matches!(self.filter, Filter::Images | Filter::Videos) {
+                                        self.filter = Filter::All;
+                                    }
+                                    &[
+                                        (Filter::All, s.tab_all_archives),
+                                        (Filter::Failed, s.tab_failed),
+                                    ]
+                                } else {
+                                    &[
+                                        (Filter::All, s.tab_all),
+                                        (Filter::Images, s.tab_images),
+                                        (Filter::Videos, s.tab_videos),
+                                        (Filter::Failed, s.tab_failed),
+                                    ]
+                                };
+                                for &(filter, name) in tabs {
+                                    let n = self.overview.total(filter);
+                                    let active = self.filter == filter;
+                                    let mut text = egui::text::LayoutJob::default();
+                                    RichText::new(format!("{name}  "))
+                                        .size(12.5)
+                                        .color(if active { TEXT } else { MUTED })
+                                        .append_to(
+                                            &mut text,
+                                            ui.style(),
+                                            egui::FontSelection::Default,
+                                            egui::Align::Center,
+                                        );
+                                    RichText::new(n.to_string())
+                                        .size(11.5)
+                                        .color(if filter == Filter::Failed && n > 0 {
+                                            AMBER
+                                        } else if active {
+                                            BLUE
+                                        } else {
+                                            Color32::from_rgb(94, 114, 142)
+                                        })
+                                        .append_to(
+                                            &mut text,
+                                            ui.style(),
+                                            egui::FontSelection::Default,
+                                            egui::Align::Center,
+                                        );
+                                    let btn = egui::Button::new(text)
+                                        .fill(if active {
+                                            Color32::from_rgb(34, 52, 79)
+                                        } else {
+                                            Color32::TRANSPARENT
+                                        })
+                                        .stroke(if active {
+                                            egui::Stroke::new(
+                                                1.0_f32,
+                                                Color32::from_rgb(56, 84, 125),
+                                            )
+                                        } else {
+                                            egui::Stroke::NONE
+                                        })
+                                        .corner_radius(6)
+                                        .min_size(Vec2::new(0.0, 26.0));
+                                    if ui
+                                        .add(btn)
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                        .clicked()
+                                    {
+                                        self.filter = filter;
+                                    }
+                                }
+
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if total == 0 {
+                                            ui.label(
+                                                RichText::new(s.queue_empty)
+                                                    .size(12.0)
+                                                    .color(Color32::from_rgb(94, 114, 142)),
+                                            );
+                                        } else {
+                                            if self.nav.current().is_none() {
+                                                ui.add_sized(
+                                                    [148.0, 26.0],
+                                                    egui::TextEdit::singleline(
+                                                        &mut self.folder_search,
+                                                    )
+                                                    .hint_text(s.filter_folders_hint)
+                                                    .vertical_align(egui::Align::Center),
+                                                );
+                                            }
+                                            if failed_total > 0 {
+                                                badge(
+                                                    ui,
+                                                    &i18n::failed_pill(
+                                                        self.ui_prefs.language,
+                                                        failed_total,
+                                                    ),
+                                                    AMBER,
+                                                );
+                                            }
+                                            badge(
+                                                ui,
+                                                &i18n::done_pill(
+                                                    self.ui_prefs.language,
+                                                    completed,
+                                                    queued,
+                                                ),
+                                                GREEN,
+                                            );
+                                        }
+                                    },
+                                );
+                            }
+                        });
                     });
-                });
-                ui.add_space(12.0);
-                if let Some(inventory) = inventory {
-                    Self::inventory_summary(ui, inventory);
+
+                ui.add(egui::Separator::default().spacing(0.0));
+
+                if let Some(inv) = &inventory {
+                    egui::Frame::new().inner_margin(16).show(ui, |ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(8.0, 7.0);
+                        self.inventory_summary(ui, inv);
+                    });
                     return;
                 }
-                let total = self.batch.as_ref().map_or(0, |s| s.jobs.len());
-                let failed = self.batch.as_ref().map_or(0, Session::failed);
-                // The summary counts archives while they are extracted and files after that;
-                // a failed archive needs attention either way.
-                let counted = |state: Option<&JobState>| {
-                    self.batch.as_ref().map_or(0, |s| {
-                        s.jobs
-                            .iter()
-                            .filter(|j| (j.kind == Kind::Archive) == extracting)
-                            .filter(|j| {
-                                state.is_none_or(|state| match state {
-                                    JobState::Failed(_) => matches!(j.state, JobState::Failed(_)),
-                                    state => j.state == *state,
-                                })
-                            })
-                            .count()
-                    })
-                };
-                let queued = counted(None);
-                let completed = counted(Some(&JobState::Completed));
-                // With nothing scanned the counters are all zero and the tab counts say the
-                // same thing, so the summary row only appears once there is a queue.
-                if total > 0 {
-                    ui.columns(3, |cols| {
-                        let label = if extracting {
-                            "ARCHIVES TO EXTRACT"
-                        } else {
-                            "FILES IN QUEUE"
-                        };
-                        metric(&mut cols[0], label, queued, BLUE);
-                        metric(&mut cols[1], "COMPLETED", completed, GREEN);
-                        metric(
-                            &mut cols[2],
-                            "NEEDS ATTENTION",
-                            failed,
-                            if failed > 0 { AMBER } else { MUTED },
-                        );
-                    });
-                    ui.add_space(12.0);
 
-                    let staged = counted(Some(&JobState::Staged));
-                    let done = completed + staged + counted(Some(&JobState::Failed(String::new())));
-                    let running = self.running_job();
-                    let live = running.and_then(|job| self.live_progress(job));
-                    // Count the encoded or copied share of the files in flight, so long
-                    // encodes and copies move the bar.
-                    let partial: f32 = self
-                        .running_jobs()
-                        .iter()
-                        .filter_map(|job| self.file_progress(job))
-                        .sum();
-                    let progress = (done as f32 + partial) / queued.max(1) as f32;
-                    ui.add(
-                        egui::ProgressBar::new(progress)
-                            .fill(BLUE)
-                            .desired_height(6.0),
-                    );
-                    let folders = self.batch.as_ref().map_or(0, |s| s.folders.len());
-                    // Between two files the last one stays named, so the line never blinks.
-                    let current = self.current_job();
+                // 2. Slim Live Progress Strip (only when a queue is loaded)
+                if total > 0 {
                     let mut show_current = None;
-                    ui.horizontal(|ui| {
-                        let mut text = if extracting {
-                            format!("{done} of {queued} archives extracted or failed")
-                        } else {
-                            format!("{done} of {queued} processed · {staged} awaiting finalization")
-                        };
-                        if folders > 0 {
-                            text.push_str(&format!(" · {folders} empty folder(s) to create"));
-                        }
-                        let skipped = self.batch.as_ref().map_or(&[][..], |s| &s.skipped[..]);
-                        ui.label(RichText::new(text).size(12.0).color(MUTED));
-                        if let Some(note) = skipped_note(skipped) {
-                            let paths: Vec<_> =
-                                skipped.iter().take(20).map(|p| display_path(p)).collect();
-                            ui.label(RichText::new(format!("· {note}")).size(12.0).color(MUTED))
-                                .on_hover_text(format!(
+                    let mut view_errors = false;
+                    egui::Frame::new()
+                        .fill(Color32::from_rgb(19, 27, 40))
+                        .inner_margin(egui::Margin::symmetric(18, 9))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.spacing_mut().item_spacing = Vec2::new(8.0, 5.0);
+                            let bar_color =
+                                if state == Some(BatchState::Finished) && failed_count == 0 {
+                                    GREEN
+                                } else {
+                                    BLUE
+                                };
+                            ui.add(
+                                egui::ProgressBar::new(progress)
+                                    .fill(bar_color)
+                                    .desired_height(5.0),
+                            );
+                            let done =
+                                completed + self.batch_counts_staged(extracting) + failed_count;
+                            let running = self.running_job();
+                            let live = running.and_then(|job| self.live_progress(job));
+                            let folders = self.batch.as_ref().map_or(0, |st| st.folders.len());
+                            let skipped_info = self.batch.as_ref().and_then(|st| {
+                                let note = skipped_note(&st.skipped)?;
+                                let paths: Vec<_> = st
+                                    .skipped
+                                    .iter()
+                                    .take(20)
+                                    .map(|p| display_path(p))
+                                    .collect();
+                                let hover = format!(
                                     "Not copied:\n{}{}",
                                     paths.join("\n"),
-                                    if skipped.len() > paths.len() {
+                                    if st.skipped.len() > paths.len() {
                                         "\n…"
                                     } else {
                                         ""
                                     }
-                                ));
-                        }
-                        if let Some((job, current)) = current {
-                            let doing = match current.step {
-                                Step::Convert if current.kind == Kind::Copy => "Now copying",
-                                Step::Convert if current.kind == Kind::Archive => "Now extracting",
-                                Step::Convert => "Now converting",
-                                Step::Metadata => "Restoring recording date",
-                            };
-                            let in_flight = self.running_jobs();
-                            let mut text = if in_flight.len() > 1 {
-                                // Several images or copies: how many, the limit, the latest.
-                                let verb = if current.kind == Kind::Copy {
-                                    "Copying"
-                                } else {
-                                    "Converting"
-                                };
-                                let mode = match self.limit {
-                                    Some((limit, true)) => format!(" · auto (limit {limit})"),
-                                    Some((limit, false)) => format!(" · limit {limit}"),
-                                    None => String::new(),
-                                };
-                                format!(
-                                    "{verb} {} files{mode} · {}",
-                                    in_flight.len(),
-                                    filename(&job.input)
-                                )
-                            } else {
-                                format!("{doing}: {}", filename(&job.input))
-                            };
-                            if let Some(p) = live {
-                                text.push_str(&format!(" · {}", progress_text(&p)));
-                            }
-                            let hover = if in_flight.len() > 1 {
-                                in_flight
-                                    .iter()
-                                    .map(|j| filename(&j.input))
-                                    .collect::<Vec<_>>()
-                                    .join("\n")
-                            } else {
-                                display_path(&job.input)
-                            };
-                            // Leave room for Show current right after the text.
-                            let width = (ui.available_width() - 120.0).max(60.0);
-                            ui.allocate_ui_with_layout(
-                                Vec2::new(width, 18.0),
-                                egui::Layout::left_to_right(egui::Align::Center),
-                                |ui| {
-                                    spinner(ui, self.spinning());
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(text).size(12.0).color(BLUE),
+                                );
+                                Some((note, hover))
+                            });
+                            let spinning = self.spinning();
+                            let current = self.current_job();
+
+                            ui.horizontal(|ui| {
+                                if let Some((job, current)) = current {
+                                    let doing = match current.step {
+                                        Step::Convert if current.kind == Kind::Copy => "Copying",
+                                        Step::Convert if current.kind == Kind::Archive => {
+                                            "Extracting"
+                                        }
+                                        Step::Convert => "Converting",
+                                        Step::Metadata => "Restoring date",
+                                    };
+                                    let in_flight = self.running_jobs();
+                                    let mut text = if in_flight.len() > 1 {
+                                        let mode = match self.limit {
+                                            Some((limit, true)) => format!(" · auto ({limit})"),
+                                            Some((limit, false)) => format!(" · {limit}×"),
+                                            None => String::new(),
+                                        };
+                                        format!(
+                                            "{doing} {} files{mode} · {}",
+                                            in_flight.len(),
+                                            filename(&job.input)
                                         )
-                                        .truncate(),
-                                    )
-                                    .on_hover_text(hover);
-                                },
-                            );
-                            let show = egui::Button::new(
-                                RichText::new("Show current").size(12.0).color(BLUE),
-                            )
-                            .small();
-                            if tip(ui.add(show), SHOW_CURRENT_TIP).clicked() {
-                                show_current = Some(job.id);
-                            }
-                        }
-                    });
+                                    } else {
+                                        format!("{doing}: {}", filename(&job.input))
+                                    };
+                                    if let Some(p) = live {
+                                        text.push_str(&format!(" · {}", progress_text(&p)));
+                                    }
+                                    let hover = if in_flight.len() > 1 {
+                                        in_flight
+                                            .iter()
+                                            .map(|j| filename(&j.input))
+                                            .collect::<Vec<_>>()
+                                            .join("\n")
+                                    } else {
+                                        display_path(&job.input)
+                                    };
+
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            let show = egui::Button::new(
+                                                RichText::new(s.show_current)
+                                                    .size(11.5)
+                                                    .color(BLUE),
+                                            )
+                                            .small();
+                                            if tip(ui.add(show), s.show_current_tip).clicked() {
+                                                show_current = Some(job.id);
+                                            }
+                                            if failed_total > 0
+                                                && state == Some(BatchState::Finished)
+                                            {
+                                                let err_btn = egui::Button::new(
+                                                    RichText::new(s.view_errors)
+                                                        .size(11.5)
+                                                        .color(AMBER),
+                                                )
+                                                .small();
+                                                if ui.add(err_btn).clicked() {
+                                                    view_errors = true;
+                                                }
+                                            }
+                                            ui.with_layout(
+                                                egui::Layout::left_to_right(egui::Align::Center),
+                                                |ui| {
+                                                    spinner(ui, spinning);
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(text)
+                                                                .size(12.0)
+                                                                .color(BLUE),
+                                                        )
+                                                        .truncate(),
+                                                    )
+                                                    .on_hover_text(hover);
+                                                },
+                                            );
+                                        },
+                                    );
+                                } else {
+                                    let mut summary = format!("{done}/{queued}");
+                                    if folders > 0 {
+                                        summary.push_str(&format!(" · {folders} empty folder(s)"));
+                                    }
+                                    ui.label(RichText::new(summary).size(12.0).color(MUTED));
+                                    if let Some((note, hover)) = &skipped_info {
+                                        ui.label(
+                                            RichText::new(format!("· {note}"))
+                                                .size(12.0)
+                                                .color(MUTED),
+                                        )
+                                        .on_hover_text(hover);
+                                    }
+                                    if failed_total > 0 && state == Some(BatchState::Finished) {
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                let err_btn = egui::Button::new(
+                                                    RichText::new(s.view_errors)
+                                                        .size(11.5)
+                                                        .color(AMBER),
+                                                )
+                                                .small();
+                                                if ui.add(err_btn).clicked() {
+                                                    view_errors = true;
+                                                }
+                                            },
+                                        );
+                                    }
+                                }
+                            });
+                        });
                     if let Some(id) = show_current {
                         self.show_current(id);
                     }
-                    ui.add_space(8.0);
-                }
-                // Global counts, whichever group is open.
-                let tabs: &[(Filter, &str)] = if extracting {
-                    if matches!(self.filter, Filter::Images | Filter::Videos) {
-                        self.filter = Filter::All;
+                    if view_errors {
+                        self.filter = Filter::Failed;
+                        self.nav.back();
                     }
-                    &[(Filter::All, "All archives"), (Filter::Failed, "Failed")]
-                } else {
-                    &[
-                        (Filter::All, "All files"),
-                        (Filter::Images, "Images"),
-                        (Filter::Videos, "Videos"),
-                        (Filter::Failed, "Failed"),
-                    ]
-                };
-                card().show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    // Fill the rest of the panel instead of leaving a dead band below the card.
-                    ui.set_min_height(ui.available_height());
-                    ui.horizontal(|ui| {
-                        for &(filter, name) in tabs {
-                            let n = self.overview.total(filter);
-                            let mut text = egui::text::LayoutJob::default();
-                            RichText::new(format!("{name}  ")).append_to(
-                                &mut text,
-                                ui.style(),
-                                egui::FontSelection::Default,
-                                egui::Align::Center,
-                            );
-                            RichText::new(n.to_string())
-                                .size(12.0)
-                                .color(if filter == Filter::Failed && n > 0 {
-                                    AMBER
-                                } else {
-                                    MUTED
-                                })
-                                .append_to(
-                                    &mut text,
-                                    ui.style(),
-                                    egui::FontSelection::Default,
-                                    egui::Align::Center,
-                                );
-                            ui.selectable_value(&mut self.filter, filter, text);
-                        }
-                    });
-                    ui.add_space(4.0);
-                    ui.separator();
-                    ui.add_space(4.0);
+                    ui.add(egui::Separator::default().spacing(0.0));
+                }
+
+                // 3. Body: Empty state or Queue list
+                egui::Frame::new().inner_margin(16).show(ui, |ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(8.0, 7.0);
                     if total == 0 {
                         self.empty_state(ui);
                     } else {
@@ -2197,51 +2716,84 @@ impl App {
                 });
             });
     }
-    fn inventory_summary(ui: &mut egui::Ui, inventory: &input::Inventory) {
-        ui.columns(4, |cols| {
-            metric(
-                &mut cols[0],
-                "ARCHIVE SETS",
-                inventory.archive_sets,
-                if inventory.archive_sets > 0 {
-                    AMBER
-                } else {
-                    MUTED
-                },
-            );
-            metric(
-                &mut cols[1],
-                "TOP-LEVEL FOLDERS",
-                inventory.top_level_folders,
-                BLUE,
-            );
-            metric(&mut cols[2], "IMAGES", inventory.images, BLUE);
-            metric(&mut cols[3], "VIDEOS", inventory.videos, BLUE);
-        });
-        ui.add_space(8.0);
-        ui.label(
-            RichText::new(format!(
-                "Images {} · Videos {}",
-                archive::size(inventory.image_bytes),
-                archive::size(inventory.video_bytes),
-            ))
-            .color(MUTED),
-        );
+
+    fn batch_counts_staged(&self, extracting: bool) -> usize {
+        self.batch.as_ref().map_or(0, |st| {
+            st.jobs
+                .iter()
+                .filter(|j| (j.kind == Kind::Archive) == extracting)
+                .filter(|j| j.state == JobState::Staged)
+                .count()
+        })
+    }
+
+    fn inventory_summary(&mut self, ui: &mut egui::Ui, inventory: &input::Inventory) {
+        let s = i18n::tr(self.ui_prefs.language);
         if inventory.archive_sets > 0 {
-            ui.label(
-                RichText::new("Media inside archives will be counted after extraction.")
-                    .color(AMBER),
-            );
+            egui::Frame::new()
+                .fill(AMBER.gamma_multiply(0.10))
+                .stroke(egui::Stroke::new(1.0_f32, AMBER.gamma_multiply(0.38)))
+                .corner_radius(7)
+                .inner_margin(egui::Margin::symmetric(12, 9))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.vertical(|ui| {
+                            ui.label(
+                                RichText::new(i18n::archives_need_extract_banner(
+                                    self.ui_prefs.language,
+                                    inventory.archive_sets,
+                                ))
+                                .size(12.5)
+                                .strong()
+                                .color(AMBER),
+                            );
+                            ui.label(
+                                RichText::new(s.inv_media_inside_archives)
+                                    .size(11.5)
+                                    .color(MUTED),
+                            );
+                        });
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .add_enabled(
+                                    !self.archived_originals.trim().is_empty(),
+                                    egui::Button::new(
+                                        RichText::new(s.inv_archives_banner_action)
+                                            .size(12.0)
+                                            .strong()
+                                            .color(Color32::from_rgb(23, 18, 8)),
+                                    )
+                                    .fill(AMBER)
+                                    .min_size(Vec2::new(0.0, 28.0)),
+                                )
+                                .clicked()
+                            {
+                                self.extract_archives();
+                            }
+                        });
+                    });
+                });
+            ui.add_space(8.0);
         }
-        ui.separator();
-        let row_height = ui.text_style_height(&egui::TextStyle::Body);
+
+        let row_height = ui.text_style_height(&egui::TextStyle::Body) + 6.0;
         egui::ScrollArea::vertical()
             .id_salt("input_inventory")
+            .scroll_source(MOUSE_SCROLL)
             .show_rows(ui, row_height, inventory.entries.len(), |ui, rows| {
-                for path in &inventory.entries[rows] {
+                for idx in rows {
+                    let path = &inventory.entries[idx];
                     let text = display_path(path);
-                    ui.add(egui::Label::new(&text).truncate())
-                        .on_hover_text(&text);
+                    egui::Frame::new()
+                        .fill(if idx % 2 == 0 { PANEL } else { CARD })
+                        .corner_radius(5)
+                        .inner_margin(egui::Margin::symmetric(10, 4))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.add(egui::Label::new(&text).truncate())
+                                .on_hover_text(&text);
+                        });
                 }
             });
     }
@@ -2282,6 +2834,7 @@ impl App {
     }
 
     fn empty_state(&mut self, ui: &mut egui::Ui) {
+        let s = i18n::tr(self.ui_prefs.language);
         let ready = self.folders_ready();
         let missing_source =
             !self.input.trim().is_empty() && !Path::new(self.input.trim()).is_dir();
@@ -2290,76 +2843,74 @@ impl App {
             Vec2::new(ui.available_width(), height),
             egui::Layout::top_down(egui::Align::Center),
             |ui| {
-                ui.add_space((height * 0.22).clamp(15.0, 80.0));
-                let (rect, _) = ui.allocate_exact_size(Vec2::splat(62.0), egui::Sense::hover());
-                ui.painter()
-                    .rect_filled(rect, 14, Color32::from_rgb(31, 49, 74));
-                for (x, y) in [(0., 0.), (1., 0.), (0., 1.), (1., 1.)] {
-                    let tile = egui::Rect::from_min_size(
-                        rect.min + Vec2::new(15. + x * 18., 15. + y * 18.),
-                        Vec2::splat(13.),
-                    );
-                    ui.painter().rect_filled(
-                        tile,
-                        3,
-                        if x == 1. && y == 1. { GREEN } else { BLUE },
-                    );
+                ui.add_space((height * 0.24).clamp(18.0, 90.0));
+
+                // Compact visual pipeline summary: [ input ] -> [ JPG 85% · Preset ] -> [ output ]
+                let in_name = filename(Path::new(self.input.trim()));
+                let out_name = filename(Path::new(self.output.trim()));
+                if self.preset_name.0 != self.preset {
+                    self.preset_name = (self.preset.clone(), preset_name(Path::new(&self.preset)));
                 }
-                ui.add_space(14.0);
-                let (title, hint) = if ready {
-                    (
-                        "Folders are set",
-                        "Scan Input to list folders, archives and media.",
-                    )
-                } else if missing_source {
-                    (
-                        "Source folder not found",
-                        "Pick an existing source folder on the left.",
-                    )
+                let preset_lbl = self
+                    .preset_name
+                    .1
+                    .clone()
+                    .unwrap_or_else(|| filename(Path::new(&self.preset)));
+                let mode_lbl = if self.convert {
+                    format!("JPG {}% · {preset_lbl}", self.quality)
                 } else {
-                    (
-                        "Your next batch starts here",
-                        "Choose a source and destination on the left.",
-                    )
+                    s.sidebar_copy_only.to_owned()
                 };
-                ui.label(RichText::new(title).size(22.0).strong());
-                ui.label(RichText::new(hint).color(if missing_source { AMBER } else { MUTED }));
-                ui.label(
-                    RichText::new("Scan first. Review the queue. Convert when you're ready.")
-                        .color(MUTED)
-                        .size(13.0),
-                );
+
+                let in_txt = if in_name.is_empty() {
+                    "…\\input".to_owned()
+                } else {
+                    format!("…\\{in_name}")
+                };
+                let out_txt = if out_name.is_empty() {
+                    "…\\output".to_owned()
+                } else {
+                    format!("…\\{out_name}")
+                };
+                // Measure total width of the 3 pipeline chips + arrows so the row is dead-center.
+                let approx_w = (in_txt.len() + mode_lbl.len() + out_txt.len()) as f32 * 6.8 + 115.0;
+                ui.horizontal(|ui| {
+                    ui.add_space(((ui.available_width() - approx_w) / 2.0).max(0.0));
+                    pipeline_chip(ui, &in_txt, BLUE);
+                    ui.label(RichText::new("→").color(MUTED));
+                    pipeline_chip(ui, &mode_lbl, MUTED);
+                    ui.label(RichText::new("→").color(MUTED));
+                    pipeline_chip(ui, &out_txt, GREEN);
+                });
+
+                ui.add_space(16.0);
+                let (title, hint) = if ready {
+                    (s.idle_title, s.idle_desc)
+                } else if missing_source {
+                    (s.missing_source_title, s.missing_source_desc)
+                } else {
+                    (s.folders_unset_title, s.folders_unset_desc)
+                };
+                ui.label(RichText::new(title).size(19.0).strong());
+                ui.add_space(2.0);
+                ui.label(RichText::new(hint).size(13.0).color(if missing_source {
+                    AMBER
+                } else {
+                    MUTED
+                }));
                 if ready {
                     ui.add_space(16.0);
                     let enabled = self.can_edit() && !self.pending;
-                    if ui.add_enabled(enabled, primary("Scan input")).clicked() {
+                    if ui
+                        .add_enabled(
+                            enabled,
+                            primary(s.scan_input).min_size(Vec2::new(150.0, 38.0)),
+                        )
+                        .clicked()
+                    {
                         self.scan_input();
                     }
                 }
-                ui.add_space(20.0);
-                ui.horizontal_wrapped(|ui| {
-                    ui.add_space((ui.available_width() - 440.0).max(0.0) / 2.0);
-                    let current = if ready { 1 } else { 0 };
-                    for (index, (number, label)) in [
-                        ("01", "Choose folders"),
-                        ("02", "Review files"),
-                        ("03", "Start batch"),
-                    ]
-                    .into_iter()
-                    .enumerate()
-                    {
-                        if index < current {
-                            badge(ui, "✔", GREEN);
-                            ui.label(RichText::new(label).size(12.0).color(GREEN));
-                        } else if index == current {
-                            badge(ui, number, BLUE);
-                            ui.label(RichText::new(label).size(12.0).strong());
-                        } else {
-                            badge(ui, number, MUTED);
-                            ui.label(RichText::new(label).size(12.0).color(MUTED));
-                        }
-                    }
-                });
             },
         );
     }
@@ -2384,6 +2935,7 @@ impl App {
     }
     /// The overview of the groups, or the files of the open group.
     fn queue(&mut self, ui: &mut egui::Ui) {
+        let s = i18n::tr(self.ui_prefs.language);
         let live = &self.progress;
         let spinning = self.spinning();
         let Some(batch) = &self.batch else {
@@ -2393,53 +2945,50 @@ impl App {
         let activity = &self.activity;
         let filter = self.filter;
         let heading = if batch.extracting {
-            "Archives"
+            s.all_archives
         } else {
-            "All folders"
+            s.all_folders
         };
         let Some(open) = self.nav.current().and_then(|key| overview.find(key)) else {
-            let shown = overview.groups.iter().filter(|g| g.visible(filter)).count();
+            let query = self.folder_search.trim().to_lowercase();
+            let shown_count = overview
+                .groups
+                .iter()
+                .filter(|g| {
+                    g.visible(filter)
+                        && (query.is_empty() || g.name.to_lowercase().contains(&query))
+                })
+                .count();
             ui.horizontal(|ui| {
-                ui.label(RichText::new(heading).strong());
                 ui.label(
-                    RichText::new(if batch.extracting {
-                        format!(
-                            "{shown} {}",
-                            if shown == 1 { "archive" } else { "archives" }
-                        )
-                    } else {
-                        format!(
-                            "{shown} {} · open one to see its files",
-                            if shown == 1 { "group" } else { "groups" }
-                        )
-                    })
+                    RichText::new(i18n::groups_hint(
+                        self.ui_prefs.language,
+                        shown_count,
+                        batch.extracting,
+                    ))
                     .size(12.0)
                     .color(MUTED),
                 );
             });
-            let list_height = (ui.available_height() - 60.0).max(120.0);
+            ui.add_space(4.0);
+            let list_height = (ui.available_height() - 28.0).max(120.0);
             let shown = Shown {
                 batch,
                 overview,
                 activity,
                 filter,
+                query: &query,
                 live,
                 spinning,
+                empty_text: if batch.extracting {
+                    s.no_archives_in_view
+                } else {
+                    s.no_folders_in_view
+                },
             };
             if let Some(key) = group_list(ui, &shown, list_height) {
                 self.nav.open(key);
             }
-            ui.add_space(8.0);
-            ui.separator();
-            ui.label(
-                RichText::new(if batch.extracting {
-                    "Open an archive and select it to see its details."
-                } else {
-                    "Open a folder to see its files. Select a file there for its full destination or error details."
-                })
-                .size(12.0)
-                .color(MUTED),
-            );
             return;
         };
         let group = &overview.groups[open];
@@ -2467,7 +3016,7 @@ impl App {
                 egui::Layout::left_to_right(egui::Align::Center),
                 |ui| {
                     ui.add(
-                        egui::Label::new(RichText::new(&group.name).size(16.0).strong()).truncate(),
+                        egui::Label::new(RichText::new(&group.name).size(15.0).strong()).truncate(),
                     );
                 },
             );
@@ -2503,6 +3052,9 @@ impl App {
             ui.add(
                 egui::Label::new(RichText::new(&group.preview).size(12.0).color(MUTED)).truncate(),
             );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(RichText::new(s.click_file_hint).size(11.5).color(MUTED));
+            });
         });
         if back {
             self.nav.back();
@@ -2510,12 +3062,18 @@ impl App {
         }
         if shown.is_empty() {
             ui.add_space(30.0);
-            ui.label(RichText::new("No files in this view.").color(MUTED));
+            ui.label(RichText::new(s.no_files_in_view).color(MUTED));
             ui.add_space(30.0);
             return;
         }
-        let list_height = (ui.available_height() - 125.0).max(120.0);
-        let row_height = 64.0;
+        let has_selected = batch
+            .jobs
+            .iter()
+            .position(|j| Some(j.id) == self.selected)
+            .is_some_and(|i| overview.of_job.get(i) == Some(&open));
+        let reserved = if has_selected { 118.0 } else { 28.0 };
+        let list_height = (ui.available_height() - reserved).max(120.0);
+        let row_height = 58.0;
         let mut area = egui::ScrollArea::vertical()
             .id_salt(("job_list", &group.key))
             .scroll_source(MOUSE_SCROLL)
@@ -2523,7 +3081,6 @@ impl App {
         if let Some(id) = self.scroll_to.take()
             && let Some(row) = shown.iter().position(|j| j.id == id)
         {
-            // Centre the row; rows outside the view are not laid out, so scroll by offset.
             let stride = row_height + ui.spacing().item_spacing.y;
             area = area.vertical_scroll_offset(
                 (row as f32 * stride - (list_height - row_height) / 2.0).max(0.0),
@@ -2544,17 +3101,15 @@ impl App {
                         CARD
                     })
                     .corner_radius(6)
-                    .inner_margin(10)
+                    .inner_margin(8)
                     .show(ui, |ui| {
                         ui.set_width((ui.available_width() - 2.0).max(0.0));
                         ui.horizontal(|ui| {
                             let (kind, color) = kind_badge(job.kind);
                             badge(ui, kind, color);
-                            // A fixed column with room for the spinner, so the statuses line
-                            // up and never move as a file starts or ends.
                             let name_width = (ui.available_width() - 160.0).max(120.0);
                             ui.allocate_ui_with_layout(
-                                Vec2::new(name_width, 40.0),
+                                Vec2::new(name_width, 38.0),
                                 egui::Layout::top_down(egui::Align::Min),
                                 |ui| {
                                     ui.set_min_width(name_width);
@@ -2576,7 +3131,6 @@ impl App {
                                     .on_hover_text(display_path(&job.output));
                                 },
                             );
-                            // Every file in flight turns, and the last one between two files.
                             let running = job.state == JobState::Running;
                             spinner(ui, spinning && (running || current == Some(job.id)));
                             let (label, color) = job_label(job);
@@ -2598,11 +3152,15 @@ impl App {
                     .response
                     .interact(egui::Sense::click());
                 if response.clicked() {
-                    self.selected = Some(job.id);
+                    self.selected = if self.selected == Some(job.id) {
+                        None
+                    } else {
+                        Some(job.id)
+                    };
                 }
             }
         });
-        ui.add_space(8.0);
+        ui.add_space(6.0);
         ui.separator();
         // Details only for a file of the open group; another group's selection waits.
         let selected = batch
@@ -2612,12 +3170,28 @@ impl App {
             .filter(|&i| overview.of_job.get(i) == Some(&open))
             .map(|i| &batch.jobs[i]);
         if let Some(job) = selected {
-            ui.label(
-                RichText::new("FILE DETAILS")
-                    .size(11.0)
-                    .color(MUTED)
-                    .strong(),
-            );
+            let need_pw =
+                job.kind == Kind::Archive && job.failure == Some(ArchiveFailure::PasswordRequired);
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(s.file_details_heading)
+                        .size(11.0)
+                        .color(MUTED)
+                        .strong(),
+                );
+                if need_pw {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let btn = egui::Button::new(
+                            RichText::new(s.add_password_quick).size(11.5).color(AMBER),
+                        )
+                        .small();
+                        if ui.add(btn).clicked() {
+                            self.settings_modal
+                                .open_tab(settings_modal::SettingsTab::Archives);
+                        }
+                    });
+                }
+            });
             let origin = job
                 .archive
                 .and_then(|id| batch.jobs.iter().find(|a| a.id == id));
@@ -2626,7 +3200,6 @@ impl App {
                     format!("Archive  {}", display_path(&job.input)),
                     format!("Into       {}", display_path(&job.output)),
                 ),
-                // Name the archive and the path inside it, not the workspace folder.
                 (_, Some(archive)) => (
                     format!(
                         "From  {} › {}",
@@ -2664,12 +3237,11 @@ impl App {
             if job.kind == Kind::Archive && job.state == JobState::Completed {
                 let text = if job.attempts > 1 {
                     format!(
-                        "Extracted with a vault password (attempt {}) into the temporary workspace. Its files are listed in the queue.",
+                        "Extracted with a vault password (attempt {}) into the temporary workspace.",
                         job.attempts
                     )
                 } else {
-                    "Extracted into the temporary workspace. Its files are listed in the queue."
-                        .to_owned()
+                    "Extracted into the temporary workspace.".to_owned()
                 };
                 ui.label(RichText::new(text).size(12.0).color(MUTED));
             }
@@ -2689,17 +3261,13 @@ impl App {
                 egui::ScrollArea::vertical()
                     .id_salt("job_error")
                     .scroll_source(MOUSE_SCROLL)
-                    .max_height(75.0)
+                    .max_height(65.0)
                     .show(ui, |ui| {
                         ui.label(RichText::new(error).color(RED).size(12.0));
                     });
             }
         } else {
-            ui.label(
-                RichText::new("Select a file to inspect its full destination or error details.")
-                    .size(12.0)
-                    .color(MUTED),
-            );
+            ui.label(RichText::new(s.select_file_hint).size(12.0).color(MUTED));
         }
     }
 }
@@ -2708,6 +3276,7 @@ impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         self.receive(ctx);
         self.poll_tools();
+        self.sync_window_title(ctx);
         if ctx.input(|i| i.viewport().close_requested()) && !self.closing {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             if self.confirm_close() {
@@ -2726,7 +3295,8 @@ impl eframe::App for App {
             || self.vault_add.is_some()
             || self.vault_remove.is_some()
             || self.tools.open
-            || self.tools.prompt.is_some();
+            || self.tools.prompt.is_some()
+            || self.settings_modal.open;
         let back = ctx.input(|i| {
             i.pointer.button_pressed(egui::PointerButton::Extra1)
                 || (i.key_pressed(egui::Key::Escape) && i.modifiers.is_none())
@@ -2744,21 +3314,13 @@ impl eframe::App for App {
         self.vault_prompts(ctx);
         self.tools_prompt(ctx);
         self.tools_window(ctx);
+        self.settings_modal_window(ctx);
         self.track_settings(ctx);
     }
     /// Closing normally flushes the settings before the engine stops (`update`); this covers
     /// any other way out.
     fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
         self.remembered.flush();
-    }
-}
-
-/// Keep `open` equal to whether the section is open now (a click on its header toggles it).
-fn follow_open<R>(ui: &egui::Ui, header: &egui::CollapsingResponse<R>, open: &mut bool) {
-    if let Some(state) =
-        egui::collapsing_header::CollapsingState::load(ui.ctx(), header.header_response.id)
-    {
-        *open = state.is_open();
     }
 }
 
@@ -2870,14 +3432,240 @@ fn card() -> egui::Frame {
         .stroke(egui::Stroke::new(1.0_f32, LINE))
         .inner_margin(14)
 }
-/// A card that always spans the full column width, regardless of how wide its content is.
-fn full_card<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
-    card()
+/// Compact sidebar card spanning full available width.
+fn compact_card<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    egui::Frame::new()
+        .fill(CARD)
+        .corner_radius(8)
+        .stroke(egui::Stroke::new(1.0_f32, LINE))
+        .inner_margin(12)
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             add(ui)
         })
         .inner
+}
+/// Sleek painted horizontal slider (thin 4px track + blue fill + circular thumb).
+fn sleek_slider(
+    ui: &mut egui::Ui,
+    value: &mut u8,
+    range: std::ops::RangeInclusive<u8>,
+) -> egui::Response {
+    let min = f32::from(*range.start());
+    let max = f32::from(*range.end()).max(min + 1.0);
+    let width = (ui.available_width() - 6.0).max(60.0);
+    let (rect, mut response) =
+        ui.allocate_exact_size(Vec2::new(width, 20.0), egui::Sense::click_and_drag());
+
+    let pad = 7.0;
+    let track_left = rect.left() + pad;
+    let track_right = (rect.right() - pad).max(track_left + 1.0);
+    let track_w = track_right - track_left;
+
+    if (response.dragged() || response.clicked())
+        && let Some(pos) = response.interact_pointer_pos()
+    {
+        let t = ((pos.x - track_left) / track_w).clamp(0.0, 1.0);
+        let new_val = (min + t * (max - min)).round() as u8;
+        if new_val != *value {
+            *value = new_val;
+            response.mark_changed();
+        }
+    }
+
+    let t = ((f32::from(*value) - min) / (max - min)).clamp(0.0, 1.0);
+    let cy = rect.center().y;
+    let track_rect = egui::Rect::from_min_max(
+        egui::pos2(track_left, cy - 2.0),
+        egui::pos2(track_right, cy + 2.0),
+    );
+    let knob_x = track_left + t * track_w;
+    let fill_rect = egui::Rect::from_min_max(
+        egui::pos2(track_left, cy - 2.0),
+        egui::pos2(knob_x, cy + 2.0),
+    );
+
+    let painter = ui.painter();
+    painter.rect_filled(track_rect, 2.0, LINE);
+    painter.rect_filled(fill_rect, 2.0, BLUE);
+    let radius = if response.hovered() || response.dragged() {
+        7.5
+    } else {
+        6.5
+    };
+    painter.circle(
+        egui::pos2(knob_x, cy),
+        radius,
+        BLUE,
+        egui::Stroke::new(2.0_f32, BG),
+    );
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+fn dot_label(
+    style: &egui::Style,
+    prefix: &str,
+    prefix_color: Color32,
+    text: &str,
+    text_color: Color32,
+) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::default();
+    RichText::new(prefix)
+        .size(11.0)
+        .color(prefix_color)
+        .append_to(
+            &mut job,
+            style,
+            egui::FontSelection::Default,
+            egui::Align::Center,
+        );
+    RichText::new(text).size(12.0).color(text_color).append_to(
+        &mut job,
+        style,
+        egui::FontSelection::Default,
+        egui::Align::Center,
+    );
+    job
+}
+/// Compact folder path row with tail badge, icon Browse button, and icon Open button.
+fn compact_folder_field(
+    ui: &mut egui::Ui,
+    label: &str,
+    value: &mut String,
+    accent: Color32,
+    browse_tip: &str,
+    open_tip: &str,
+    missing_tip: &str,
+) -> Option<String> {
+    let mut error = None;
+    let tail = Path::new(value.trim())
+        .file_name()
+        .map(|name| format!("\\{}", name.to_string_lossy()))
+        .unwrap_or_default();
+    ui.allocate_ui_with_layout(
+        Vec2::new(ui.available_width(), 16.0),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            ui.label(RichText::new(label).size(12.0).color(MUTED));
+            if !tail.is_empty() {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.add(
+                        egui::Label::new(RichText::new(tail).size(11.0).color(accent)).truncate(),
+                    );
+                });
+            }
+        },
+    );
+    ui.allocate_ui_with_layout(
+        Vec2::new(ui.available_width(), 28.0),
+        egui::Layout::right_to_left(egui::Align::Center),
+        |ui| {
+            let folder = Path::new(value.trim());
+            let exists = folder.is_dir();
+            let open = ui
+                .add_enabled(
+                    exists,
+                    egui::Button::new(RichText::new("↗").size(13.0))
+                        .min_size(Vec2::new(28.0, 28.0)),
+                )
+                .on_hover_text(open_tip)
+                .on_disabled_hover_text(missing_tip);
+            if open.clicked()
+                && let Err(e) = open_folder(folder)
+            {
+                error = Some(format!("Cannot open {}: {e}", display_path(folder)));
+            }
+            let browse = tip(
+                ui.add(
+                    egui::Button::new(RichText::new("🗁").size(13.0))
+                        .min_size(Vec2::new(28.0, 28.0)),
+                ),
+                browse_tip,
+            );
+            let width = ui.available_width();
+            let response = ui.add_sized(
+                [width, 28.0],
+                egui::TextEdit::singleline(value)
+                    .desired_width(width)
+                    .vertical_align(egui::Align::Center)
+                    .font(egui::FontId::proportional(12.5)),
+            );
+            if !response.has_focus() && !value.is_empty() {
+                response.on_hover_text(value.as_str());
+            }
+            if browse.clicked() {
+                let mut dialog = rfd::FileDialog::new().set_title(label);
+                if let Some(directory) = Path::new(value.trim()).ancestors().find(|p| p.is_dir()) {
+                    dialog = dialog.set_directory(directory);
+                }
+                if let Some(path) = dialog.pick_folder() {
+                    *value = display_path(&path);
+                }
+            }
+        },
+    );
+    error
+}
+/// Compact checkbox row with optional muted right-aligned hint and hover tooltip.
+fn option_row(ui: &mut egui::Ui, value: &mut bool, label: &str, hint: Option<&str>, tooltip: &str) {
+    ui.horizontal(|ui| {
+        tip(check(ui, value, label), tooltip);
+        if let Some(hint) = hint {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(RichText::new(hint).size(11.0).color(MUTED));
+            });
+        }
+    });
+}
+/// Painted pill toggle switch.
+fn toggle_switch(ui: &mut egui::Ui, on: &mut bool) -> egui::Response {
+    let desired = Vec2::new(34.0, 18.0);
+    let (rect, mut response) = ui.allocate_exact_size(desired, egui::Sense::click());
+    if response.clicked() {
+        *on = !*on;
+        response.mark_changed();
+    }
+    let anim = ui.ctx().animate_bool(response.id, *on);
+    let bg = Color32::from_rgb(43, 56, 75).lerp_to_gamma(BLUE, anim);
+    ui.painter().rect_filled(rect, 9.0, bg);
+    let knob_x = egui::lerp(rect.left() + 9.0..=rect.right() - 9.0, anim);
+    ui.painter()
+        .circle_filled(egui::pos2(knob_x, rect.center().y), 6.5, TEXT);
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+fn pipeline_chip(ui: &mut egui::Ui, text: &str, accent: Color32) {
+    egui::Frame::new()
+        .fill(PANEL)
+        .stroke(egui::Stroke::new(1.0_f32, LINE))
+        .corner_radius(7)
+        .inner_margin(egui::Margin::symmetric(10, 6))
+        .show(ui, |ui| {
+            ui.label(RichText::new(text).size(12.5).color(accent));
+        });
+}
+/// Scan bundled HandBrake JSON presets for dropdown selection.
+fn discover_presets(dir: &Path) -> Vec<(String, PathBuf)> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut presets: Vec<(String, PathBuf)> = entries
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| {
+            p.is_file()
+                && p.extension()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+                && !p
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|n| n.starts_with("archive_passwords"))
+        })
+        .map(|p| {
+            let name = preset_name(&p).unwrap_or_else(|| filename(&p));
+            (name, p)
+        })
+        .collect();
+    presets.sort_by_key(|preset| preset.0.to_lowercase());
+    presets
 }
 /// Checkbox with a visible outline on the dark card background and an accent fill when checked.
 fn check(ui: &mut egui::Ui, value: &mut bool, label: &str) -> egui::Response {
@@ -2904,19 +3692,6 @@ fn check(ui: &mut egui::Ui, value: &mut bool, label: &str) -> egui::Response {
     })
     .inner
 }
-/// Muted description aligned with a checkbox label, directly under that checkbox.
-fn check_hint(ui: &mut egui::Ui, text: &str) {
-    let indent = ui.spacing().icon_width + ui.spacing().icon_spacing;
-    ui.allocate_ui_with_layout(
-        Vec2::new(ui.available_width(), 16.0),
-        egui::Layout::left_to_right(egui::Align::Center),
-        |ui| {
-            ui.add_space(indent);
-            ui.label(RichText::new(text).size(12.0).color(MUTED));
-        },
-    );
-    ui.add_space(4.0);
-}
 /// The `PresetName` of the first preset in a HandBrake preset export.
 fn preset_name(path: &Path) -> Option<String> {
     let json: serde_json::Value = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
@@ -2928,11 +3703,6 @@ fn preset_name(path: &Path) -> Option<String> {
 }
 fn eyebrow(ui: &mut egui::Ui, text: &str) {
     ui.label(RichText::new(text).size(11.0).strong().color(MUTED));
-}
-fn section(ui: &mut egui::Ui, title: &str, hint: &str) {
-    ui.label(RichText::new(title).size(16.0).strong());
-    ui.label(RichText::new(hint).size(12.0).color(MUTED));
-    ui.add_space(3.0);
 }
 fn badge(ui: &mut egui::Ui, label: &str, color: Color32) -> egui::Response {
     egui::Frame::new()
@@ -2973,7 +3743,6 @@ fn duration_text(seconds: u64) -> String {
 }
 const FORCE_STOP_TIP: &str =
     "Stop now. The current file is discarded and restarts from the beginning when you resume.";
-const SHOW_CURRENT_TIP: &str = "Open the folder of the file running now and select it.";
 const EDIT_SETUP_TIP: &str =
     "Change folders or settings. Files converted so far in this queue are discarded.";
 const RETRY_FAILED_TIP: &str = "Queue the failed files again. Resume to convert them.";
@@ -3034,6 +3803,7 @@ fn parallel_setting(ui: &mut egui::Ui, parallel: &mut Parallel) -> bool {
 
 /// The Parallel images section title: the setting, and while a batch runs the limit in
 /// effect now, e.g. `Parallel images · Auto · now 8`.
+#[cfg(test)]
 fn parallel_title(parallel: Parallel, running: Option<usize>) -> String {
     let setting = match parallel {
         Parallel::Auto => "Auto".to_owned(),
@@ -3248,22 +4018,6 @@ fn primary(label: &str) -> egui::Button<'_> {
     .fill(BLUE)
     .corner_radius(7)
     .min_size(Vec2::new(155.0, 42.0))
-}
-fn metric(ui: &mut egui::Ui, label: &str, value: usize, color: Color32) {
-    card()
-        .inner_margin(egui::Margin::symmetric(14, 8))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(value.to_string())
-                        .size(22.0)
-                        .strong()
-                        .color(color),
-                );
-                eyebrow(ui, label);
-            });
-        });
 }
 enum PathPicker {
     Folder,
@@ -3548,9 +4302,11 @@ struct Shown<'a> {
     overview: &'a Overview,
     activity: &'a Activity,
     filter: Filter,
+    query: &'a str,
     live: &'a HashMap<uuid::Uuid, VideoProgress>,
     /// The active row's spinner turns.
     spinning: bool,
+    empty_text: &'a str,
 }
 /// Room for a spinner, also where none turns, so the chips beside it never move.
 const SPINNER: f32 = 14.0;
@@ -3583,20 +4339,20 @@ fn group_list(ui: &mut egui::Ui, shown: &Shown, height: f32) -> Option<groups::K
         overview,
         activity,
         filter,
+        query,
         live,
         spinning,
+        empty_text,
     } = *shown;
     let rows: Vec<usize> = (0..overview.groups.len())
-        .filter(|&i| overview.groups[i].visible(filter))
+        .filter(|&i| {
+            let g = &overview.groups[i];
+            g.visible(filter) && (query.is_empty() || g.name.to_lowercase().contains(query))
+        })
         .collect();
     if rows.is_empty() {
         ui.add_space(30.0);
-        let text = if batch.extracting {
-            "No archives in this view."
-        } else {
-            "No folders in this view."
-        };
-        ui.label(RichText::new(text).color(MUTED));
+        ui.label(RichText::new(empty_text).color(MUTED));
         ui.add_space(30.0);
         return None;
     }
@@ -4188,5 +4944,39 @@ mod tests {
         );
         assert_eq!(force_stop_outcome(&several, &[third], None), Prompt::Open);
         assert_eq!(force_stop_outcome(&several, &[], Some(true)), Prompt::Gone);
+    }
+
+    #[test]
+    fn dynamic_window_titles_format_progress_eta_and_languages() {
+        use batch_mover::settings::Language;
+        assert_eq!(
+            i18n::running_title(69, Some("4m 12s")),
+            "69% · ETA 4m 12s — Batch Mover"
+        );
+        assert_eq!(i18n::running_title(15, None), "15% — Batch Mover");
+        assert_eq!(
+            i18n::paused_title(Language::En, 42),
+            "Paused (42%) — Batch Mover"
+        );
+        assert_eq!(
+            i18n::paused_title(Language::Id, 42),
+            "Dijeda (42%) — Batch Mover"
+        );
+        assert_eq!(
+            i18n::finished_title(Language::En, 140, 2),
+            "Done (140 ok, 2 failed) — Batch Mover"
+        );
+        assert_eq!(
+            i18n::finished_title(Language::Id, 140, 0),
+            "Selesai (140 file) — Batch Mover"
+        );
+        assert_eq!(
+            i18n::archives_found_title(Language::En, 2),
+            "Batch Mover — 2 archives found"
+        );
+        assert_eq!(
+            i18n::archives_found_title(Language::Id, 2),
+            "Batch Mover — 2 arsip ditemukan"
+        );
     }
 }
