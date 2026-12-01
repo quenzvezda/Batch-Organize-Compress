@@ -525,11 +525,9 @@ mod tests {
             let kinds: Vec<_> = fields(&path).into_iter().map(|f| f.0).collect();
             assert_eq!(kinds, ["mvhd", "tkhd", "mdhd", "tkhd", "mdhd"]);
             for (kind, v, creation, modification) in fields(&path) {
-                assert_eq!(
-                    (v, creation, modification),
-                    (version, RAW_LATER, RAW_LATER),
-                    "{kind}"
-                );
+                assert_eq!(v, version, "{kind}");
+                assert_eq!(creation, RAW_LATER, "{kind}");
+                assert_eq!(modification, RAW_LATER, "{kind}");
             }
             assert_eq!(
                 iso::Moov::load(&path, iso::Mode::Encode).unwrap().offset,

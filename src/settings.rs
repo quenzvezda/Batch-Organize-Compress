@@ -697,14 +697,14 @@ impl Remembered {
             return None;
         }
         self.due = None;
-        self.write("change")
+        self.persist("change")
     }
     /// Write any pending change now (application close).
     pub fn flush(&mut self) -> Option<Saved> {
         self.due = None;
-        self.write("close")
+        self.persist("close")
     }
-    fn write(&mut self, reason: &'static str) -> Option<Saved> {
+    fn persist(&mut self, reason: &'static str) -> Option<Saved> {
         if !self.writable || self.current == self.saved {
             return None;
         }

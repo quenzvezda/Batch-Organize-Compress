@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.2.2](https://github.com/quenzvezda/Batch-Organize-Compress/releases/tag/v0.2.2) — 2026-12-01
+
+- Refreshed the desktop UI with a compact sidebar, quick runtime strip, flush workspace toolbar, dynamic window title progress/ETA, JetBrains-style two-pane Settings dialog, and live English/Indonesian localization.
+- Updated Apache-2.0 license copyright and installer metadata; cleaned up static-analysis false positives in `settings` and `metadata` tests.
+
 ## [0.2.1](https://github.com/quenzvezda/Batch-Organize-Compress/releases/tag/v0.2.1) — 2026-12-01
 
 - Batch Mover is a native Windows desktop application with image and video conversion, batch organization and renaming, and a recoverable queue.
