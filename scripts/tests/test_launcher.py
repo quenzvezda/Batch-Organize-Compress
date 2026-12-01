@@ -9,7 +9,7 @@ import unittest
 @unittest.skipUnless(os.name == "nt", "Windows batch launcher")
 class LauncherTests(unittest.TestCase):
     def test_finds_cargo_without_cargo_in_inherited_path(self):
-        root = Path(__file__).resolve().parents[1]
+        root = Path(__file__).resolve().parents[2]
         environment = os.environ.copy()
         environment["PATH"] = str(Path(environment["SYSTEMROOT"]) / "System32")
         with tempfile.TemporaryDirectory() as folder:

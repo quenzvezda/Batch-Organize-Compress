@@ -1,96 +1,50 @@
-# Batch Rename and Converter
+# Batch Mover
 
-## Rust migration branch
+<img src="assets/logo/icon/png/batch-mover-256.png" alt="" width="72" align="right">
 
-Open `Batch Mover.exe` directly to launch the native Rust GUI and job engine.
-Rebuild after source changes with `start-rust.bat --build`; normal launches do not compile.
-See [Rust engine setup, behavior and current scope](docs/rust-engine.md).
-`scripts\build-installer.ps1` builds the per-user Windows installer
-`target\installer\BatchMover-Setup-<version>.exe` (Inno Setup 6, bundles 7-Zip); see
-[Installer](docs/installer.md).
-The Python GUI below remains the legacy application while migration continues.
+Batch Mover is a native Windows desktop app for organizing, renaming, and converting files in batches. Scan a folder, handle its archives, then run the batch from a single queue.
 
-An application for batch organizing, renaming, and converting image and video files.
+[![Windows CI](https://github.com/quenzvezda/Batch-Organize-Compress/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/quenzvezda/Batch-Organize-Compress/actions/workflows/ci.yml)
+[![Latest release](https://img.shields.io/github/v/release/quenzvezda/Batch-Organize-Compress)](https://github.com/quenzvezda/Batch-Organize-Compress/releases/latest)
 
-## ✨ Features
+## Features
 
-- **File organization** — Group files into a cleaner folder structure
-- **File renaming** — Batch rename files following a specific pattern
-- **File conversion** — Convert images & videos with adjustable quality and resolution
-- **Archive extraction** – Scan Input to list files and archive sets. Use Extract archives to add the extracted folders to Input and move the original volumes to Archived originals. Start the batch manually or enable Start batch after extraction. Encrypted archives can use the password vault.
-- **Audio notification** — Play a sound when processing is complete (optional)
-- **Auto shutdown** — Automatically shut down the computer after processing (optional)
+- **Organize and rename** — Flatten nested folders within each top-level folder and number files in natural sort order.
+- **Convert or copy** — Resize images to JPEG, encode videos to MP4 with a HandBrake preset, or copy files in their original formats.
+- **Extract archives** — Handle ZIP, 7z, RAR, TAR, compressed TAR, and multi-volume sets. Use the local password vault for encrypted archives.
+- **Resume interrupted work** — Pause after active jobs finish, stop and requeue active work, restore a saved queue, or retry failures.
+- **Review progress** — Browse jobs by folder, see video encoding progress, and optionally play a sound or schedule a shutdown when finished.
 
-## 📋 Requirements
+## Install on Windows
 
-- Python 3.12 or higher
+Use the Windows x64 installer or portable ZIP when attached to a [GitHub release](https://github.com/quenzvezda/Batch-Organize-Compress/releases). If the release lists source archives only, use the [build instructions](#build-from-source).
 
-## 🚀 Setup
+The installer runs per user and bundles 7-Zip. To use the portable package, extract it and open `Batch Mover.exe`. On first launch, **Set up tools** checks 7-Zip for archives and can download HandBrakeCLI for video conversion. Image conversion and file copying run inside Batch Mover.
 
-Run the unified setup script **once** — it installs everything:
+## Run a batch
 
-```batch
-install.bat
-```
+1. Choose an **Input** folder and select **Scan input** to see its folders, media, and archive sets.
+2. If archives are detected, choose **Archived originals** and select **Extract archives**. Successfully extracted folders stay in Input, and the corresponding original archive volumes move to Archived originals. Resolve failures with **Retry failed** before starting the batch.
+3. Choose an **Output** folder, set **Convert**, **Re-organize**, and **Rename** as needed, then select **Start batch**. Enable **Start batch after extraction** if you want the app to start as soon as extraction succeeds.
 
-This script will:
-1. ✅ Install Python packages (`py7zr`, `rarfile`, `pillow`, etc.)
-2. ✅ Copy UnRAR binary (used directly for `.rar` archive extraction)
-3. ✅ Download & install HandBrakeCLI (for video encoding)
-4. ✅ Download & install FFmpeg (for video processing)
-5. ✅ Create the password vault runtime file automatically from `config/archive_passwords.example.json`
+Use a local output volume that supports hard links, such as NTFS. Settings, saved queues, the default password vault, and logs are stored in `%LOCALAPPDATA%\BatchMover`.
 
-**Idempotent:** If you run it multiple times, it will skip already-installed dependencies — safe to re-run.
+## Build from source
 
-**No admin rights required.** After running, you may need to **restart your terminal** or the application for PATH changes to take effect.
-
-## 📖 How to Use
-
-1. Launch the application by running `start.bat`
-   If startup fails, a copyable error dialog opens and the details are also saved under `logs/`.
-2. Select the **Input** (source) and **Output** (destination) folders
-3. Set the desired **Quality** and **Resolution** for conversion
-4. Check the operations you want to perform: **Re-organize**, **Rename**, **Convert**
-5. Click **Start Processing**
-
-### Additional Options
-
-| Option | Description |
-|---|---|
-| Play Sound When Finish | Play a notification sound after completion |
-| Shutdown When Finish | Automatically shut down the PC after completion (configurable delay) |
-
-## 🔧 Troubleshooting
-
-### Verify Setup
-
-If you encounter issues, run the diagnostic verification tool:
+Install stable [Rust](https://www.rust-lang.org/tools/install) (1.88 or newer) with the Windows MSVC toolchain and the MSVC build tools with a Windows SDK. Then run these commands in PowerShell.
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass .\verify-setup.ps1
+git clone https://github.com/quenzvezda/Batch-Organize-Compress.git
+cd Batch-Organize-Compress
+cargo run --locked
 ```
 
-This script checks:
-- Python installation
-- UnRAR binary validity
-- PATH environment variables
-- Python subprocess detection of tools
-- rarfile and optional tools (ffmpeg, HandBrakeCLI)
+Use `cargo build --release --locked` for `target\release\batch-mover.exe`, or `start-rust.bat --build` to create `Batch Mover.exe` in the checkout. See the [installer guide](docs/installer.md) to package the installer and portable ZIP.
 
-### Common Issues
+## Documentation
 
-| Issue | Solution |
-|---|---|
-| Dependencies not found after `install.bat` | Restart your terminal or the application |
-| `unrar not found - RAR disabled` in app | Run `verify-setup.ps1` to diagnose PATH issues; the app also checks `bin\UnRAR.exe` |
-| Startup error dialog appears | Copy the traceback from the dialog and check `logs/startup_error.log` |
-| `archive_passwords.json` missing | Start the app once; it auto-creates the runtime vault from `config/archive_passwords.example.json` |
-| Python module import error | Run `install.bat` again |
-| `HandBrakeCLI` not found | Restart terminal and run `install.bat` again; check internet connection |
-| `ffmpeg` / `ffprobe` not found | Same as HandBrakeCLI |
-| App closes instantly when starting | Run `verify-setup.ps1` to diagnose environment issues |
-| Video conversion fails | Check that the preset JSON file in `config/` is valid |
-
-## 🤝 Contributing
-
-Contributions are always welcome! See [CONTRIBUTING.md](CONTRIBUTING.md) for technical details about the project.
+- [Architecture and recovery](docs/rust-engine.md)
+- [Installer and packaging](docs/installer.md)
+- [Diagnostics and troubleshooting](docs/debugging.md)
+- [Contributing](CONTRIBUTING.md)
+- [Changelog](CHANGELOG.md)

@@ -797,7 +797,9 @@ fn real_handbrake_pipeline_reports_encode_progress() {
 }
 
 #[test]
-fn parent_child_plans_match_the_actual_legacy_organize_and_rename() {
+fn parent_child_plans_match_expected_paths() {
+    let fixtures: ExpectedTrees =
+        serde_json::from_str(include_str!("fixtures/parent-child.json")).unwrap();
     for reorganize in [false, true] {
         for rename in [false, true] {
             let root = tempfile::tempdir().unwrap();
@@ -815,35 +817,9 @@ fn parent_child_plans_match_the_actual_legacy_organize_and_rename() {
                 fs::create_dir_all(path.parent().unwrap()).unwrap();
                 fs::write(path, relative).unwrap();
             }
-            let reference = root.path().join("reference");
             let preset = root.path().join("preset.json");
             fs::write(&preset, b"{}").unwrap();
-            let script = r#"
-import sys,shutil
-from pathlib import Path
-sys.path.insert(0,sys.argv[1])
-from move import reorganize_files
-from rename import rename_files
-source,target=Path(sys.argv[2]),Path(sys.argv[3])
-shutil.copytree(source,target)
-for path in list(target.rglob('*.png')): path.rename(path.with_suffix('.jpg'))
-if sys.argv[4]=='true': reorganize_files(str(target))
-if sys.argv[5]=='true': rename_files(str(target))
-"#;
-            let result = Process::new("python")
-                .args(["-c", script])
-                .arg(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"))
-                .arg(&input)
-                .arg(&reference)
-                .arg(reorganize.to_string())
-                .arg(rename.to_string())
-                .output()
-                .unwrap();
-            assert!(
-                result.status.success(),
-                "{}",
-                String::from_utf8_lossy(&result.stderr)
-            );
+            let label = format!("convert=true reorganize={reorganize} rename={rename}");
             let s = planner::plan(Config {
                 input,
                 output: root.path().join("output"),
@@ -863,24 +839,7 @@ if sys.argv[5]=='true': rename_files(str(target))
                 parallel: Parallel::default(),
             })
             .unwrap();
-            for job in &s.jobs {
-                let relative = job.output.strip_prefix(&s.config.output).unwrap();
-                assert_eq!(
-                    fs::read(reference.join(relative)).unwrap_or_else(|e| panic!(
-                        "{reorganize}/{rename}: {}: {e}",
-                        relative.display()
-                    )),
-                    fs::read(&job.input).unwrap()
-                );
-            }
-            assert_eq!(
-                walkdir::WalkDir::new(&reference)
-                    .into_iter()
-                    .filter_map(Result::ok)
-                    .filter(|e| e.file_type().is_file())
-                    .count(),
-                s.jobs.len()
-            );
+            assert_eq!(planned_tree(&s), fixtures[&label], "{label}");
         }
     }
 }
@@ -951,55 +910,11 @@ fn matrix_input(root: &std::path::Path, files: &[&str], empty: &[&str]) -> std::
     input
 }
 
-/// Run the legacy pipeline on a copy of `input`: copy or (stubbed) convert into `reference`,
-/// then the actual `reorganize_files` and `rename_files`. The conversion stub is the legacy
-/// collection and naming (`collect_files`, `prepare_output_path`) with the bytes copied.
-/// Legacy copied system files; Rust leaves them out on purpose, so the legacy side first
-/// gets a copy of the input without them (`copytree` keeps the modified times).
-fn legacy(
-    input: &std::path::Path,
-    reference: &std::path::Path,
-    convert: bool,
-    reorganize: bool,
-    rename: bool,
-) -> std::process::Output {
-    let script = r#"
-import sys,shutil
-sys.path.insert(0,sys.argv[1])
-from move import reorganize_files
-from rename import rename_files
-from file_utils import collect_files, prepare_output_path
-from convert import IMAGE_EXTENSIONS
-from convert_video import VIDEO_EXTENSIONS
-source,target=sys.argv[2],sys.argv[3]
-convert,reorganize,rename=(a=='true' for a in sys.argv[4:7])
-system=sys.argv[7].split('|')
-stripped=target+'-input'
-shutil.copytree(source,stripped,ignore=lambda d,names:[n for n in names if n.lower() in system])
-source=stripped
-if convert:
-    for extensions,ext in ((IMAGE_EXTENSIONS,'.jpg'),(VIDEO_EXTENSIONS,'.mp4')):
-        for path in collect_files(source,extensions):
-            shutil.copy2(path,prepare_output_path(path,source,target,ext))
-else:
-    shutil.copytree(source,target)
-if reorganize: reorganize_files(target)
-if rename: rename_files(target)
-"#;
-    Process::new("python")
-        .args(["-c", script])
-        .arg(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"))
-        .arg(input)
-        .arg(reference)
-        .args([convert, reorganize, rename].map(|v| v.to_string()))
-        .arg(SYSTEM_FILES.join("|"))
-        .env("PYTHONIOENCODING", "utf-8")
-        .output()
-        .expect("Python with natsort, Pillow and rich is required for the legacy comparison")
-}
+type FileTree = BTreeMap<String, Option<String>>;
+type ExpectedTrees = BTreeMap<String, FileTree>;
 
 /// Every folder and file below `root` by relative path with `/`; files map to their text.
-fn tree(root: &std::path::Path) -> BTreeMap<String, Option<String>> {
+fn tree(root: &Path) -> FileTree {
     walkdir::WalkDir::new(root)
         .min_depth(1)
         .into_iter()
@@ -1013,6 +928,23 @@ fn tree(root: &std::path::Path) -> BTreeMap<String, Option<String>> {
             (relative.to_string_lossy().replace('\\', "/"), content)
         })
         .collect()
+}
+
+fn planned_tree(session: &Session) -> FileTree {
+    let mut tree = FileTree::new();
+    for job in session.jobs.iter().filter(|job| job.kind != Kind::Archive) {
+        let path = job.output.strip_prefix(&session.config.output).unwrap();
+        for folder in path
+            .ancestors()
+            .skip(1)
+            .filter(|p| !p.as_os_str().is_empty())
+        {
+            tree.insert(folder.to_string_lossy().replace('\\', "/"), None);
+        }
+        let content = fs::read_to_string(&job.input).unwrap();
+        tree.insert(path.to_string_lossy().replace('\\', "/"), Some(content));
+    }
+    tree
 }
 
 fn matrix_config(
@@ -1059,26 +991,19 @@ fn wait_for(engine: &Engine, done: impl Fn(&Session) -> bool) -> Session {
     }
 }
 
-/// All eight Convert × Re-organize × Rename combinations against the legacy modules.
-/// Convert On compares the plan with stubbed legacy conversion. Convert Off runs the whole
-/// copy batch through the engine and compares the complete output tree, empty folders and
-/// modified times included, first with a failed copy and again after Retry failed.
+/// Checks the plan and copy results for every combination of batch options.
+/// The copy matrix also checks recovery, empty folders and modification times.
 #[test]
-fn convert_reorganize_rename_matrix_matches_the_legacy_modules() {
+fn convert_reorganize_rename_matrix_matches_expected_output() {
+    let fixtures: ExpectedTrees =
+        serde_json::from_str(include_str!("fixtures/organize.json")).unwrap();
     for convert in [true, false] {
         for reorganize in [false, true] {
             for rename in [false, true] {
                 let label = format!("convert={convert} reorganize={reorganize} rename={rename}");
                 let root = tempfile::tempdir().unwrap();
                 let input = matrix_input(root.path(), MATRIX, MATRIX_EMPTY);
-                let reference = root.path().join("reference");
-                let result = legacy(&input, &reference, convert, reorganize, rename);
-                assert!(
-                    result.status.success(),
-                    "{label}: {}",
-                    String::from_utf8_lossy(&result.stderr)
-                );
-                let expected = tree(&reference);
+                let expected = &fixtures[&label];
                 let preset = root.path().join("preset.json");
                 fs::write(&preset, br#"{"PresetList":[{"PresetName":"Fixture"}]}"#).unwrap();
                 let output = root.path().join("output");
@@ -1088,23 +1013,9 @@ fn convert_reorganize_rename_matrix_matches_the_legacy_modules() {
                 if convert {
                     let planned = planner::plan(config).unwrap();
                     assert!(planned.skipped.is_empty(), "{label}");
-                    // Planned outputs and the folders they need, with the source bytes.
-                    let mut planned_tree = BTreeMap::new();
-                    for job in &planned.jobs {
-                        let relative = job.output.strip_prefix(&planned.config.output).unwrap();
-                        for folder in relative.ancestors().skip(1) {
-                            if !folder.as_os_str().is_empty() {
-                                let folder = folder.to_string_lossy().replace('\\', "/");
-                                planned_tree.insert(folder, None);
-                            }
-                        }
-                        let content = String::from_utf8(fs::read(&job.input).unwrap()).unwrap();
-                        planned_tree
-                            .insert(relative.to_string_lossy().replace('\\', "/"), Some(content));
-                    }
                     assert!(planned.folders.is_empty(), "{label}");
                     assert!(planned.jobs.iter().all(|j| j.kind != Kind::Copy), "{label}");
-                    assert_eq!(planned_tree, expected, "{label}");
+                    assert_eq!(&planned_tree(&planned), expected, "{label}");
                     continue;
                 }
                 // Scan through the engine, which logs the skipped system files.
@@ -1172,13 +1083,15 @@ fn convert_reorganize_rename_matrix_matches_the_legacy_modules() {
                 assert_eq!(logged.len(), 1, "{label}");
                 assert_eq!(logged[0]["data"]["count"], system.len(), "{label}");
                 assert_eq!(logged[0]["batch_id"], s.id.to_string(), "{label}");
-                assert_eq!(tree(&output), expected, "{label}");
-                for (path, content) in &expected {
-                    if content.is_some() {
-                        let time = |root: &std::path::Path| {
-                            fs::metadata(root.join(path)).unwrap().modified().unwrap()
-                        };
-                        assert_eq!(time(&output), time(&reference), "{label}: {path}");
+                assert_eq!(&tree(&output), expected, "{label}");
+                for (path, content) in expected {
+                    if let Some(source) = content {
+                        let time = |file: PathBuf| fs::metadata(file).unwrap().modified().unwrap();
+                        assert_eq!(
+                            time(output.join(path)),
+                            time(s.config.input.join(source)),
+                            "{label}: {path}"
+                        );
                     }
                 }
                 assert!(!batch_mover::workspace::root(&s.config.output, s.id, s.version).exists());
@@ -1187,52 +1100,38 @@ fn convert_reorganize_rename_matrix_matches_the_legacy_modules() {
     }
 }
 
-/// Collisions the legacy pipeline resolved by losing a file or by crashing midway. Rust
-/// refuses the scan before anything is created.
+/// A conflicting plan must fail before it writes any output or staging data.
 #[test]
 fn matrix_name_collisions_are_rejected_before_any_work() {
-    for (files, convert, reorganize, rename, error, legacy_outcome) in [
-        // Conversion maps both to `same.jpg`; legacy kept the last one written.
+    for (files, convert, reorganize, rename, error) in [
+        // Conversion maps both sources to the same JPEG name.
         (
             &["Album/same.png", "Album/same.jpg"][..],
             true,
             false,
             false,
             "collision",
-            "lost",
         ),
-        // Re-organize maps both to `Album/a_b_1.txt`; legacy `shutil.move` overwrote one.
+        // Both nested paths flatten to Album/a_b_1.txt.
         (
             &["Album/a_b/x.txt", "Album/a/b/y.txt"][..],
             false,
             true,
             false,
             "collision",
-            "lost",
         ),
-        // Rename turns `notes` into `Album 1`, the folder holding `x.txt`; legacy crashed.
+        // The renamed file takes the name of a folder in the output.
         (
             &["Album/notes", "Album/Album 1/x.txt"][..],
             false,
             false,
             true,
             "both a file and a folder",
-            "crash",
         ),
     ] {
         let label = format!("{files:?}");
         let root = tempfile::tempdir().unwrap();
         let input = matrix_input(root.path(), files, &[]);
-        let reference = root.path().join("reference");
-        let result = legacy(&input, &reference, convert, reorganize, rename);
-        match legacy_outcome {
-            "lost" => {
-                assert!(result.status.success(), "{label}");
-                let kept = tree(&reference).values().filter(|c| c.is_some()).count();
-                assert_eq!(kept, files.len() - 1, "{label}");
-            }
-            _ => assert!(!result.status.success(), "{label}"),
-        }
         let output = root.path().join("output");
         fs::create_dir(&output).unwrap();
         let config = matrix_config(
@@ -1250,8 +1149,7 @@ fn matrix_name_collisions_are_rejected_before_any_work() {
     }
 }
 
-/// Extracts zip and tar archives with Python's `zipfile`/`tarfile`, as legacy did, so the
-/// legacy comparison runs without 7-Zip. The real-tool variant uses `SevenZip`.
+/// Uses Python’s standard library to unpack the fixture without an installed 7-Zip.
 struct PythonArchiver;
 impl Archiver for PythonArchiver {
     fn check(&mut self, _: &Path, _: &[archive::Format]) -> anyhow::Result<()> {
@@ -1283,20 +1181,7 @@ impl Archiver for PythonArchiver {
     }
 }
 
-/// Files inside the archives of the extraction comparison, each holding its own path.
-const PHOTOS_ZIP: &[&str] = &[
-    "p 10.png",
-    "p 2.png",
-    "readme.txt",
-    "inner.zip", // A nested archive: an ordinary file, in legacy too.
-    "Trip/day 1.png",
-    "Trip/day 2.mp4",
-    "Trip/Night/late.png",
-    "女巫/子.png",
-];
-const MOON_TAR_GZ: &[&str] = &["x.png", "sub/y.txt"];
-/// Source files beside the archives. `Nested/deep.zip` is an archive in a subfolder: legacy
-/// `copytree(ignore=…)` dropped it, Rust copies it as an ordinary file.
+/// Source files beside the archives. In copy mode the nested archive is also copied.
 const BESIDE: &[&str] = &[
     "root.png",
     "root notes.txt",
@@ -1306,95 +1191,33 @@ const BESIDE: &[&str] = &[
     "Nested/deep.zip",
 ];
 
-/// Write `photos.zip` and `月.tar.gz` (built with Python's zipfile/tarfile) and the files
-/// beside them.
+/// Copy the archive fixtures and create the loose files for a test run.
 fn extraction_input(root: &Path) -> PathBuf {
     let input = matrix_input(root, BESIDE, &[]);
-    let script = r#"
-import sys,zipfile,tarfile,io
-root=sys.argv[1]
-with zipfile.ZipFile(root+'/photos.zip','w') as z:
-    for name in sys.argv[2].split('|'): z.writestr(name,name)
-with tarfile.open(root+'/月.tar.gz','w:gz') as t:
-    for name in sys.argv[3].split('|'):
-        data=name.encode(); info=tarfile.TarInfo(name); info.size=len(data); t.addfile(info,io.BytesIO(data))
-"#;
-    let status = Process::new("python")
-        .args(["-X", "utf8", "-c", script])
-        .arg(&input)
-        .arg(PHOTOS_ZIP.join("|"))
-        .arg(MOON_TAR_GZ.join("|"))
-        .status()
-        .unwrap();
-    assert!(status.success());
+    fs::write(
+        input.join("photos.zip"),
+        include_bytes!("fixtures/photos.zip"),
+    )
+    .unwrap();
+    fs::write(
+        input.join("月.tar.gz"),
+        include_bytes!("fixtures/moon.tar.gz"),
+    )
+    .unwrap();
     input
 }
 
-/// The legacy pipeline with Auto-Extract: the real `auto_extract_archives` into a staging
-/// folder, then copy or (stubbed) convert both trees into `reference` as `main.py` did, then
-/// the real `reorganize_files` and `rename_files`.
-fn legacy_extract(
-    input: &Path,
-    reference: &Path,
-    convert: bool,
-    reorganize: bool,
-    rename: bool,
-) -> std::process::Output {
-    let script = r#"
-import sys,shutil,os
-sys.path.insert(0,sys.argv[1])
-from move import reorganize_files
-from rename import rename_files
-from file_utils import collect_files, prepare_output_path
-from convert import IMAGE_EXTENSIONS
-from convert_video import VIDEO_EXTENSIONS
-from extract import auto_extract_archives, ARCHIVE_EXTENSIONS
-source,target=sys.argv[2],sys.argv[3]
-convert,reorganize,rename=(a=='true' for a in sys.argv[4:7])
-staging=target+'-staging'
-result=auto_extract_archives(source,staging,[])
-assert not result.failed, result.failed
-if convert:
-    for base in (source,staging):
-        for extensions,ext in ((IMAGE_EXTENSIONS,'.jpg'),(VIDEO_EXTENSIONS,'.mp4')):
-            for path in collect_files(base,extensions):
-                shutil.copy2(path,prepare_output_path(path,base,target,ext))
-else:
-    shutil.copytree(source,target,dirs_exist_ok=True,ignore=shutil.ignore_patterns(*[f'*{e}' for e in ARCHIVE_EXTENSIONS]))
-    shutil.copytree(staging,target,dirs_exist_ok=True)
-if reorganize: reorganize_files(target)
-if rename: rename_files(target)
-"#;
-    Process::new("python")
-        .args(["-X", "utf8", "-c", script])
-        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("src"))
-        .arg(input)
-        .arg(reference)
-        .args([convert, reorganize, rename].map(|v| v.to_string()))
-        .env("PYTHONIOENCODING", "utf-8")
-        .output()
-        .expect("Python with natsort and rich is required for the legacy comparison")
-}
-
-/// Auto-extract on, for every Convert × Re-organize × Rename combination, against the legacy
-/// modules. Convert On compares the plan made after extraction; Convert Off runs the batch
-/// and compares the whole output tree. The one intentional difference: the archive in a
-/// subfolder (`Nested/deep.zip`) is copied by Rust and dropped by legacy.
+/// Compare the archive plan and copy results with the recorded output trees.
 fn extraction_matrix(archiver: fn() -> Box<dyn Archiver>, sevenzip: PathBuf) {
+    let fixtures: ExpectedTrees =
+        serde_json::from_str(include_str!("fixtures/extract.json")).unwrap();
     for convert in [true, false] {
         for reorganize in [false, true] {
             for rename in [false, true] {
                 let label = format!("convert={convert} reorganize={reorganize} rename={rename}");
                 let root = tempfile::tempdir().unwrap();
                 let input = extraction_input(root.path());
-                let reference = root.path().join("reference");
-                let result = legacy_extract(&input, &reference, convert, reorganize, rename);
-                assert!(
-                    result.status.success(),
-                    "{label}: {}",
-                    String::from_utf8_lossy(&result.stderr)
-                );
-                let expected = tree(&reference);
+                let expected = &fixtures[&label];
                 let preset = root.path().join("preset.json");
                 fs::write(&preset, br#"{"PresetList":[{"PresetName":"Fixture"}]}"#).unwrap();
                 let output = root.path().join("output");
@@ -1420,20 +1243,7 @@ fn extraction_matrix(archiver: fn() -> Box<dyn Archiver>, sevenzip: PathBuf) {
                 );
                 let nested = |path: &String| path.ends_with(".zip") && path.starts_with("Nested");
                 if convert {
-                    let mut planned_tree = BTreeMap::new();
-                    for job in planned.jobs.iter().filter(|j| j.kind != Kind::Archive) {
-                        let relative = job.output.strip_prefix(&planned.config.output).unwrap();
-                        for folder in relative.ancestors().skip(1) {
-                            if !folder.as_os_str().is_empty() {
-                                let folder = folder.to_string_lossy().replace('\\', "/");
-                                planned_tree.insert(folder, None);
-                            }
-                        }
-                        let content = String::from_utf8(fs::read(&job.input).unwrap()).unwrap();
-                        planned_tree
-                            .insert(relative.to_string_lossy().replace('\\', "/"), Some(content));
-                    }
-                    assert_eq!(planned_tree, expected, "{label}");
+                    assert_eq!(&planned_tree(&planned), expected, "{label}");
                     continue;
                 }
                 engine.commands.send(Command::Resume).unwrap();
@@ -1445,7 +1255,7 @@ fn extraction_matrix(archiver: fn() -> Box<dyn Archiver>, sevenzip: PathBuf) {
                 assert_eq!(copied.len(), 1, "{label}: {copied:?}");
                 assert_eq!(actual[&copied[0]].as_deref(), Some("Nested/deep.zip"));
                 actual.remove(&copied[0]);
-                assert_eq!(actual, expected, "{label}");
+                assert_eq!(&actual, expected, "{label}");
                 assert!(!batch_mover::workspace::root(&s.config.output, s.id, s.version).exists());
             }
         }
@@ -1453,14 +1263,14 @@ fn extraction_matrix(archiver: fn() -> Box<dyn Archiver>, sevenzip: PathBuf) {
 }
 
 #[test]
-fn auto_extract_matrix_matches_the_legacy_modules() {
+fn auto_extract_matrix_matches_expected_output() {
     extraction_matrix(|| Box::new(PythonArchiver), "unused-7z.exe".into());
 }
 
 /// The same comparison with the real 7-Zip. `cargo test --test pipeline -- --ignored real_7zip`.
 #[test]
 #[ignore]
-fn real_7zip_auto_extract_matrix_matches_the_legacy_modules() {
+fn real_7zip_auto_extract_matrix_matches_expected_output() {
     extraction_matrix(|| Box::new(archive::SevenZip), seven_zip());
 }
 

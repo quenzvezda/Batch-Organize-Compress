@@ -9,7 +9,7 @@
 > app's file to share it. Its behavior, the verified 7-Zip results and the divergences from
 > this page are in
 > [porting-milestones.md](porting-milestones.md#6-auto-extract-archives-and-password-vault--done)
-> and [rust-engine.md](rust-engine.md#auto-extract-archives).
+> and [rust-engine.md](../rust-engine.md#archive-extraction).
 
 ## Overview
 

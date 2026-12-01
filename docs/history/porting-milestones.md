@@ -4,7 +4,7 @@ The legacy Python app (`src/`) still has features the Rust engine (`src-rust/`) 
 This file orders the remaining port work. Behavior rules that already exist live in
 [legacy-parity.md](legacy-parity.md) and still apply. In particular: plan before work,
 and never overwrite or auto-delete existing output. Python is no longer used at runtime:
-images are converted in Rust (see [image-conversion.md](image-conversion.md)); Python
+images are converted in Rust (see [image-conversion.md](../image-conversion.md)); Python
 remains a development dependency for the tests that compare against the legacy modules.
 
 Order is by value per effort. Milestone 6 landed in two rounds: extraction first, then
@@ -51,7 +51,7 @@ UI improvement after milestone 6:
 
 - **Queue grouped by first-level parent** — done. The queue opens on one row per folder,
   archive and "Root files", with a drill-down per group, the tabs as filters and **Show
-  current**; see [rust-engine.md](rust-engine.md#conversion-queue). Later: per-group
+  current**; see [rust-engine.md](../rust-engine.md#conversion-queue). Later: per-group
   actions (retry failed in this folder, open its output folder).
 
 Next: toward an installable app (agreed order):
@@ -73,13 +73,13 @@ Next: toward an installable app (agreed order):
    monitor is ignored. Also fixed: opening the **Parallel images** dropdown (or any click
    in the setup column) could scroll the column away, through egui's drag-to-scroll; the
    setup column and queue lists now scroll by wheel and scroll bar only. See
-   [rust-engine.md](rust-engine.md#remembered-settings).
+   [rust-engine.md](../rust-engine.md#remembered-settings).
 2. **Installer-ready default paths** — done (`67415b2`). The app writes nothing
    beside its executable: settings, the checkpoint with its lock and `pending-shutdown.json`,
    logs, the default vault and the fallback preset are in `%LOCALAPPDATA%\BatchMover`;
    batches write only to the destination, its `.batch-mover-temp` workspace and the system
    temp folder. Every write path and where it goes: the table in
-   [rust-engine.md](rust-engine.md#data-locations).
+   [rust-engine.md](../rust-engine.md#data-locations).
    - *Vault:* the default is `%LOCALAPPDATA%\BatchMover\archive_passwords.json`, created from
      the embedded `config\archive_passwords.example.json` (no template file beside it). At
      startup, when `settings.json` names no vault, the new default is missing and the former
@@ -141,28 +141,28 @@ Next: toward an installable app (agreed order):
    optimization pass); on the 32 benchmark samples the total size is +0.16 % against
    Pillow (16-bit grey PNG excluded), with identical dimensions and EXIF. Python is no
    longer needed at runtime. Research, results and the deliberate differences:
-   [image-conversion.md](image-conversion.md). Stage 2 — done: checkpoints
+   [image-conversion.md](../image-conversion.md). Stage 2 — done: checkpoints
    are buffered compact JSON written at most once a second during progress (state changes
    at once), and images and copies convert in parallel under an adaptive limit that yields
    to other programs and free memory; videos and archives still run alone. A batch of 300
    3000×2000 JPEGs went from 156 s to 4.3 s. See
-   [rust-engine.md](rust-engine.md#parallel-image-and-copy-jobs) and
-   [image-conversion.md](image-conversion.md#parallel-conversion). Follow-up — done:
+   [rust-engine.md](../rust-engine.md#parallel-image-and-copy-jobs) and
+   [image-conversion.md](../image-conversion.md#parallel-conversion). Follow-up — done:
    Pause and Force stop answer within milliseconds during a parallel run on
    a busy hard disk (they waited up to 36 s behind the workers' wake-ups), the Pausing
    status names the file it waits for, and Parallel images stays editable while a queue
-   runs. See [rust-engine.md](rust-engine.md#engine-loop-and-command-latency).
+   runs. See [rust-engine.md](../rust-engine.md#engine-loop-and-command-latency).
    Follow-up — done: JPEGs that zune-jpeg mis-decodes or refuses (e.g. separate scans) convert
-   through jpeg-decoder; see [image-conversion.md](image-conversion.md#jpeg-decoders-and-layouts).
+   through jpeg-decoder; see [image-conversion.md](../image-conversion.md#jpeg-decoders-and-layouts).
 4. **First-run setup** — done (`e49c3ca`). Only HandBrakeCLI is still needed from outside
    the app: Python is gone since item 3, and ffmpeg/ffprobe since the recording date is
-   restored in the app (milestone 3 follow-up, [video-metadata.md](video-metadata.md)).
+   restored in the app (milestone 3 follow-up, [video-metadata.md](../video-metadata.md)).
    *(decision)* 7-Zip (`bin\7z.exe`, `bin\7z.dll`) is bundled in the installer. HandBrakeCLI
    (GPL) is downloaded at setup from the official release, a pinned version whose SHA-256 is
    checked before anything is extracted or run, into
    `%LOCALAPPDATA%\BatchMover\tools\HandBrakeCLI\<version>\` (no admin rights, no conflict
    with a system install). A path the user chooses goes into `settings.json` as an override,
-   as before. Details: [rust-engine.md](rust-engine.md#conversion-tools-and-first-run-setup).
+   as before. Details: [rust-engine.md](../rust-engine.md#conversion-tools-and-first-run-setup).
    - *Status model* (`src-rust/tools.rs`): per tool Found (path, version from a real
      `--version` / `7z i`, source: chosen, app-managed, bundled, system, PATH), Missing or
      Broken. Discovery order: user override > app-managed pinned HandBrakeCLI > other
@@ -233,7 +233,7 @@ Next: toward an installable app (agreed order):
 5. **Installer package** — done (`73ffbf3`). Inno Setup 6 script `installer\BatchMover.iss`,
    built by `scripts\build-installer.ps1` into `target\installer\BatchMover-Setup-<version>.exe`
    (plus `BatchMover-<version>-portable.zip` from the same stage folder). Details, release steps
-   and signing: [installer.md](installer.md).
+   and signing: [installer.md](../installer.md).
    - *Install:* per user without admin rights (`PrivilegesRequired=lowest`) into
      `%LOCALAPPDATA%\Programs\Batch Mover`; Start menu shortcut, desktop shortcut as an unchecked
      task, **Launch Batch Mover** on the finished page; x64 (`x64compatible`), Windows 10+. Fixed
@@ -308,7 +308,7 @@ the image converter keeps EXIF.
 remuxed the encode with ffmpeg into a second staging file. The app now reads the date and
 writes it into the encode itself, in place; ffprobe and ffmpeg are no longer needed. The
 containers, ffprobe's rules, the patch design and the measured differences from the remux
-are in [video-metadata.md](video-metadata.md).
+are in [video-metadata.md](../video-metadata.md).
 
 ### Settings
 
@@ -382,12 +382,12 @@ shown. The legacy app had no such option.
   publishes without the date.
 - Legacy remuxed with ffmpeg, which rewrote the container (encoder tag, brands, chapter
   track). Rust changes only the time fields; see
-  [video-metadata.md](video-metadata.md#differences-from-the-former-ffmpeg-remux).
+  [video-metadata.md](../video-metadata.md#differences-from-the-former-ffmpeg-remux).
 
 ### Tests
 
 Unit tests in `metadata.rs` use fixtures built byte by byte (no tool needed); the list is in
-[video-metadata.md](video-metadata.md#verification). Engine tests use a fake
+[video-metadata.md](../video-metadata.md#verification). Engine tests use a fake
 `metadata::Media` (the reader/restore seam): the source read before encoding (format and
 stream level, logged with its level), untagged and unknown sources published without a
 restore, an unreadable source failing before encoding, the restore in staging before publish
@@ -404,7 +404,7 @@ last), without a date (no restore), and with a web-optimized copy of the bundled
 (`moov` first and still first). `date_reader_matches_ffprobe` compares the reader with
 ffprobe on a folder of your videos. Run them with
 `cargo test --test pipeline -- --ignored real_handbrake` and see
-[video-metadata.md](video-metadata.md#verification) for the parity check.
+[video-metadata.md](../video-metadata.md#verification) for the parity check.
 
 Known limitations (documented, not fixed):
 

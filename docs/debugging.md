@@ -1,27 +1,26 @@
-# User-operated debugging
+# Diagnostics and troubleshooting
 
-The user operates the native GUI. Diagnostic inspection is read-only and filtered;
-do not replay a real conversion or delete a workspace just to obtain logs.
+Use the app's diagnostic logs to inspect a run. Reproduce issues with
+disposable inputs and share only the relevant events.
 
 ## Temporary-file behavior
 
-A fresh Scan creates a batch UUID. Resume keeps that same UUID. A new application
-launch has a separate log instance UUID, so events from a restored batch can be
-correlated across launches using `batch_id`.
+Extraction and batch processing have separate batch UUIDs. Resume keeps the
+queue's UUID. Each app launch also has a log instance UUID, so a restored
+queue's events can be correlated across launches using `batch_id`.
 
-With output `E:\Batch Rename - Mover\output`, a new batch writes first to:
+With output `C:\Media\Output`, a new batch stages its files under:
 
 ```text
-E:\Batch Rename - Mover\.batch-mover-temp\<batch UUID>\converted\<job UUID>.jpg
+C:\Media\.batch-mover-temp\<batch UUID>\converted\<job UUID>.jpg
 ```
 
 A copy job (Convert off) stages as `<job UUID>.copy` in the same folder.
 
-With Auto-extract, each archive of the source root is extracted into
-`extracted\<archive job UUID>\` in the same owned workspace before the queue is planned,
-and its files are converted or copied from there. All conversion attempts finish before Finalizing publishes successful
-jobs to their final destinations. Publication is per file, not an atomic whole-batch
-rename. A one-image batch can pass through staging and finalization too quickly to
+Standalone extraction stages each archive in a workspace beside Input. A successful
+job publishes the extracted folder beside its archive and moves the original
+volumes to Archived originals. For a conversion or copy batch, all attempts finish
+before Finalizing publishes each staged file. A one-image batch can pass through staging and finalization too quickly to
 notice in Explorer. A paused batch preserves staging. Successful finalization cleans
 the workspace; failed batches retain it for retry. Schema-1 restored queues retain
 their historical paths. Never infer which executable/session ran from folder timing
@@ -189,9 +188,9 @@ recording date. When it left system files out (`desktop.ini`, `Thumbs.db`,
 ID, `count`, the first 50 `paths` relative to the source, `truncated` and the matched
 `names`. Filter with `-Event 'folder_*' -Json` or `-Event 'system_files_*' -Json`.
 
-Auto-extract: a scan that finds archives in the source root logs `archive_tool_checked`
-(`path`, `formats`, `error`; at ERROR the scan asks what to do, see the tool events below) and, once the batch exists, one
-`archive_discovered` per archive (`archive`, `folder`, `extraction` folder, `format`,
+**Extract archives** checks 7-Zip and logs `archive_tool_checked` (`path`, `formats`,
+`error`). After the extraction session exists, `archive_discovered` is logged per
+archive (`archive`, `folder`, `extraction`, `format`,
 `bytes`, `volumes` counting the first) plus `archive_volume_consumed` for each further
 volume. A folder name that would merge with a source entry or another archive logs
 `archive_collision_rejected` (`archive`, `folder`, `with`, `with_archive`) before the
@@ -203,19 +202,16 @@ exact `args` and `upstream_args`), then `archive_extraction_finished` (`files`, 
 `ToolMissing`, `Stopped` or `Other`; `error`, the message shown in the queue; `exit_code`,
 null when the listing or a check failed before extraction or the stall timeout stopped
 7-Zip; the last 2000 characters of 7-Zip's output as `stderr_tail`; `partial_removed`).
-`archive_space_check_failed` (WARN) has `needed`, `available` and `workspace`. When every
-archive is done, `archives_planned` has `files`, `extracted`, `failed` and `folders`; a plan
-error at that point is an `engine_error` saying the extracted files were discarded. Retry
-failed that extracts again before any file was attempted logs `archive_retry_replan`
-(`archives`); later it logs `archive_retry_append` (`archives`), and each archive extracted
-then logs `archive_files_appended` (`files`, `folders`, `jobs` now in the queue, `state`)
-once its files joined the queue. Force stop and closing
-use the converter events: `converter_stop_requested`, `converter_reaped`, and
-`partial_removed_requeued` whose `partial` is the archive's folder. Extraction progress
-reaches the GUI only. Filter with `-Event 'archive*' -Json`.
+`archive_space_check_failed` (WARN) has `needed`, `available` and `workspace`.
+Force stop and closing use the converter events `converter_stop_requested`,
+`converter_reaped`, and `partial_removed_requeued`. Extraction progress is shown
+in the GUI. Filter with `-Event 'archive*' -Json`.
+
+Older combined queues can also emit `archives_planned`, `archive_retry_replan`,
+`archive_retry_append`, and `archive_files_appended`.
 
 Password attempts: an archive is tried without a password, then with each vault password.
-Records give only "attempt k of N", never a password: `archive_extraction_started` and
+Records give only "attempt k of N": `archive_extraction_started` and
 `archive_extraction_finished` have `attempt` and `attempts` (N, the no-password attempt
 included); each attempt that fails as Password required logs `archive_attempt_failed`
 (`attempt`, `attempts`, `class`, `stage` `listing` or `extraction`, `exit_code`).
@@ -224,7 +220,7 @@ included); each attempt that fails as Password required logs `archive_attempt_fa
 names the problem but never quotes the file). The GUI logs `archive_vault_changed`
 (`action` `added` or `removed`, `passwords` count, `vault`) when the Archive passwords
 section changes the file. To check a vault without opening it, compare `vault_passwords`
-with the count in the section title. A scan that finds archives able to take a password
+with the count in the section title. An extraction that finds archives able to take a password
 reads the vault once; when the file exists but cannot be read it logs
 `archive_vault_unreadable` (WARN; `vault` path, `error` naming the problem without the
 contents, `archives` counting those archives) and shows a notice, and the scan goes on. A
@@ -271,13 +267,12 @@ connection failed and is resumed, `tool_download_finished` (`bytes`, `seconds`),
 that does not report the pinned version, and a failed move into place). Filter with
 `-Event 'tool*' -Json`.
 
-At scan: `handbrake_tool_checked` (`path`, `videos`, `version`, `error`; ERROR when it
-failed) when the plan has videos, `archive_tool_checked` as above for archives. A failed
-check logs `tools_required` (WARN: `request_id`, `needs` with `tool`, `files`, `path`,
-`error`) and the scan waits for `tools_answered` (`answer` `retry`, `continue` or
-`cancel`). After Continue, `tool_skipped_at_scan` (WARN: `tool`, `path`, `error`, `failed`
-counting the jobs planned as "not set up"). Videos extracted from archives without a working
-HandBrakeCLI log `handbrake_missing_videos_failed` (WARN: `path`, `failed`, `error`).
+**Start batch** logs `handbrake_tool_checked` (`path`, `videos`, `version`, `error`)
+when the plan needs HandBrakeCLI. A failed check logs `tools_required` (WARN:
+`request_id`, `needs` with `tool`, `files`, `path`, `error`) and waits for
+`tools_answered` (`answer` `retry`, `continue` or `cancel`). After Continue,
+`tool_skipped_at_scan` reports the affected tool and failed job count. **Extract archives**
+logs `archive_tool_checked` as described above.
 
 Fonts: each launch writes one `fonts_loaded` record with the Windows font `folder`, the
 fallback faces `loaded` (name, file, face index, bytes) and `read_ms`. It is WARN when a

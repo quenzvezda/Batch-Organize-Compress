@@ -202,7 +202,7 @@ def main():
             rgba = raster.render(geom.final(), S, cols, ss=8 if S <= 48 else 3)
             with open(d("preview", f"mark-{key}-{S}.png"), "wb") as fh:
                 fh.write(png.encode(S, S, rgba))
-    # The mark the app's header shows on its dark panel (src-rust/ui.rs, `header_mark`).
+    # The mark the app's header shows on its dark panel (src/ui.rs, `header_mark`).
     os.makedirs(d("mark", "png"), exist_ok=True)
     rgba = raster.render(geom.final(), APP_MARK, {"n": LIGHT, "a": AMBER}, ss=3)
     with open(d("mark", "png", f"batch-mover-mark-dark-{APP_MARK}.png"), "wb") as fh:

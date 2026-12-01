@@ -1,17 +1,21 @@
-# Python
+# Build outputs and local tools
 /target/
 /Batch Mover.exe
-__pycache__/
-*.pyc
-*.pyo
+/bin/
 
-# Directories
-/input
-/output
-/temp
-/logs
-/sessions
-config/archive_passwords.json
+# Optional development tools
+__pycache__/
+*.py[cod]
+/.pytest_cache/
+
+# Local media, application data, and workspaces
+/input/
+/output/
+/archived-originals/
+/temp/
+/logs/
+/sessions/
+/config/archive_passwords.json
 improment-notes.txt
 verify-setup.ps1
 docs/superpowers/

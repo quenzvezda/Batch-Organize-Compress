@@ -1,73 +1,29 @@
-# Rust desktop application: first working slice
+# Architecture and recovery
 
-The native GUI uses egui/eframe. A dedicated Rust engine thread owns the session,
-job states and converter process handles. The GUI sends commands and receives
-snapshots; it never mutates an active session. No rust-anything dependency is used.
+The desktop interface uses egui/eframe. A dedicated Rust engine thread owns the
+session, job states and converter processes. The GUI sends commands and displays
+snapshots from the engine.
 
-Structured local diagnostics and the user-operated investigation workflow are
-documented in [debugging.md](debugging.md). Use Open logs in the GUI and
-`scripts/query-logs.ps1` for a bounded, filtered timeline rather than dumping logs.
+See the [README](../README.md) for installation, first launch and the batch
+workflow. [Development checks](#checks) and [installer packaging](installer.md)
+cover source builds. Use **Open logs** in the GUI and the
+[diagnostics guide](debugging.md) to inspect an unexpected result.
 
-## Run the compiled application
+## Batch entry points
 
-Open `Batch Mover.exe` beside the README. Normal launches require no Cargo, Rust
-compiler, terminal or batch file, and no Python: images are converted inside the app
-(see [image-conversion.md](image-conversion.md)), and no ffmpeg or ffprobe: the recording
-date of videos is restored in the app too (see [video-metadata.md](video-metadata.md)).
-HandBrakeCLI is still an external conversion dependency for videos, and 7-Zip (`7z.exe`) extracts
-archives when Auto-extract is on; images need neither. First-run setup checks both and can
-download the pinned HandBrakeCLI release; a scan that needs a missing tool asks what to do. See
-[Conversion tools and first-run setup](#conversion-tools-and-first-run-setup). Executable
-discovery checks fixed install locations, the inherited PATH and the Windows user/machine PATH
-registry entries without changing the environment.
+**Scan input** inventories the Input tree. It can run before Output is selected.
+**Extract archives** is a separate, resumable session that extracts files into
+Input and moves successfully handled volumes to Archived originals. **Start batch**
+validates the conversion or copy plan and starts the queue.
 
-To rebuild the executable after source changes, use `start-rust.bat --build`
-(requires the Rust MSVC toolchain and linker). This copies the release binary to
-`Batch Mover.exe`. `start-rust.bat` also opens that copy when present. For development:
+Input and Output must be separate, absolute, accessible, non-overlapping
+directories. Before starting a batch the app asks before creating a missing Output
+or using a non-empty Output. It checks the reviewed paths again before preparation.
+Conflicting output paths fail the plan, and publication preserves existing files.
 
-```powershell
-cargo run --bin batch-mover
-```
-
-**App icon.** `build.rs` embeds `assets/logo/icon/batch-mover.ico` (16–48 px pixel-fitted
-frames plus 256 px) and the product name in the executable, through the `winresource` build
-dependency; resource compilation uses the Windows SDK's `rc.exe` that the MSVC toolchain
-installs. Explorer, shortcuts and pinned taskbar entries read this resource. The running window
-sets its title-bar and taskbar icon from the 256 px frame (`ui::icon`), which eframe scales to
-the system icon sizes. The header shows the mark for dark backgrounds from
-`assets/logo/mark/png/batch-mover-mark-dark-96.png` (`ui::header_mark`). The logo's construction, colours and sources are in
-[assets/logo/design-note.md](../assets/logo/design-note.md); `assets/logo/src/build.py`
-regenerates every asset.
-
-The batch launcher refreshes PATH for its child process and resolves Cargo from
-`CARGO_HOME`, PATH, or the standard user `.cargo/bin` installation. This handles
-Explorer inheriting an older PATH than a newly opened PowerShell. Run
-`start-rust.bat --check` to verify Cargo discovery without building or opening the GUI.
-
-Select separate source/destination folders in the setup sidebar, adjust settings,
-then Scan folders. Review the queue and press Start. Queue filters select
-images, videos or failed jobs; selecting a row shows paths and error details.
-Executable paths can be changed under Advanced. Video jobs use the first named preset in the chosen
-HandBrake JSON. Images become JPEG and videos become MP4. With **Convert** off, every
-source file is copied unchanged instead (see Convert Off below).
-
-Before scanning, input must be an existing accessible folder and both paths must
-be absolute, valid, non-overlapping folders. A missing output displays an English
-Yes/No confirmation before creation. A non-empty output also asks Yes/No and states
-that existing files will not be overwritten or deleted. No cancels without creating
-directories or starting conversion. Yes is scoped to the reviewed paths, which are
-checked again before preparing the queue. All planned file/folder conflicts are
-rejected before conversion; non-conflicting files in an existing output are kept.
-Missing/unavailable drives, invalid Windows names, input/output file paths, blocked
-subfolder ancestors and linked output subfolders escaping the destination are rejected.
-
-The app only reads beside its executable (bundled presets, an optional bundled 7-Zip);
-everything it writes goes to the application data folder, the output folder or the system
-temp folder, so it also runs from a read-only install folder. See
-[Data locations](#data-locations). Cargo development builds detect their checkout at
-runtime. HandBrakeCLI is downloaded by first-run setup unless one is installed; the installer
-(roadmap item 5, [installer.md](installer.md)) bundles 7-Zip. The sidebar starts
-with the choices of the last session, see [Remembered settings](#remembered-settings).
+Images become JPEG and videos become MP4. The video encoder uses the first named
+preset in the selected HandBrake JSON. With Convert off, the app copies files in
+their original formats. See [Convert Off](#convert-off-copy-only).
 
 ## Data locations
 
@@ -88,13 +44,13 @@ either variable the app does not start, rather than writing beside itself.
 | Bundled video presets `config\*.json` | app folder; **Video preset** Browse starts there | checkout `config` | read only |
 | Fallback preset `default-video-preset.json` (embedded copy, only when `config\NVENC 1080p30 35Q.json` is missing) | data folder | data folder | written once |
 | Vault template | embedded (`config\archive_passwords.example.json` at build time) | same | — |
-| Completion sound | embedded (`src\Complete.wav` at build time) | same | — |
+| Completion sound | embedded (`assets/audio/complete.wav` at build time) | same | — |
 | Bundled `bin\7z.exe` with `bin\7z.dll` (the installer ships them; before Program Files and PATH) | app folder | checkout `bin` | read/run |
 | HandBrakeCLI downloaded by setup: `tools\HandBrakeCLI\<version>\HandBrakeCLI.exe` and its `doc\` (GPL `COPYING`, `LICENSE`, …) | data folder | data folder | written once per version, then read/run |
 | Partial download `tools\downloads\<asset>.part`, install staging `tools\HandBrakeCLI\.staging-<id>` | data folder | data folder | write, removed after the install (a `.part` stays after a cancelled or failed download, to resume) |
 | Default source and destination (no remembered folder) | empty: the user chooses | `input` and `output` in the checkout | — |
 | Output files and empty folders | the destination folder | same | write |
-| Staging and extraction workspace `.batch-mover-temp\<batch>` | beside the destination (its parent folder) | same | write, removed after success |
+| Batch workspace `.batch-mover-temp\<batch>` | beside Output for processing, beside Input for standalone extraction | same | write, removed after success |
 | 7-Zip check archive | a temporary folder in the system temp folder | same | write, removed |
 
 Writes are atomic where a file is replaced (settings, checkpoint, vault: a flushed
@@ -108,8 +64,7 @@ in the action bar once (the copy exists afterwards):
   data folder has no `archive_passwords.json` yet, and the former default
   `config\archive_passwords.json` beside the app exists, its bytes are copied to the data
   folder (`vault::migrate`; a temporary file that never replaces an existing vault). A
-  vault chosen in the settings (for example the Python app's) is left alone: nothing is
-  copied and it stays in use. `null` keeps meaning "the default", which is now the data
+   vault chosen in the settings stays in use. `null` selects the default in the data folder.
   folder. When the copy fails, the notice says so, the former file stays the default for
   that launch (its passwords are still tried) and the copy is tried again at the next start.
   A queue restored from a checkpoint that recorded the former default uses the copy instead
@@ -124,7 +79,7 @@ in the action bar once (the copy exists afterwards):
 ## Remembered settings
 
 `settings.json` in the application data folder holds the sidebar choices as defaults for
-the next scan (`src-rust/settings.rs`). The folder is the one `runtime::discover` uses for
+the next scan (`src/settings.rs`). The folder is the one `runtime::discover` uses for
 every file it writes: `%LOCALAPPDATA%\BatchMover` (else `XDG_DATA_HOME`; see
 [Data locations](#data-locations)). The file lands there for an installed copy, for
 `Batch Mover.exe` in the checkout and for `cargo run` alike. A development build and an
@@ -135,8 +90,9 @@ and one default vault; the checkpoint lock keeps two copies from owning the queu
 
 | Key | Remembered |
 | --- | --- |
-| `setup.input`, `setup.output` | Last source and destination folders, without a `\\?\` prefix; `null` is the default: `input`/`output` in a development checkout, an empty field (the user chooses) for an installed copy. |
-| `setup.convert`, `auto_extract`, `quality`, `resolution`, `reorganize`, `rename`, `keep_modified_time` | As in the sidebar. |
+| `setup.input`, `setup.output` | Last Input and Output paths. The defaults are `input` and `output` in a development checkout and empty fields in an installed copy. |
+| `setup.archived_originals`, `setup.start_after_extract` | Archived originals override and whether to start the batch after extraction. Without an override the archive folder is a sibling of Input. |
+| `setup.convert`, `quality`, `resolution`, `reorganize`, `rename`, `keep_modified_time` | Values shown in the sidebar. Earlier settings may also have `auto_extract`, which applied to the prior workflow. |
 | `setup.sound` | `enabled` and `repeats` of the completion sound. |
 | `setup.shutdown_delay_minutes` | Only the delay. The **Shut down when finished** checkbox is never stored and always starts off, so a later batch cannot power the PC off by surprise. |
 | `setup.parallel` | `"Auto"` or `{"Fixed": n}`. |
@@ -167,8 +123,8 @@ images or the shutdown delay while a restored queue runs remembers that one valu
 queue's folders. After **Edit setup** the sidebar keeps the queue's settings: the user is
 about to adjust and rescan that queue, and silently swapping folders and options back would
 make the next scan differ from what the sidebar showed. Each value becomes remembered when
-the user changes it, and **Scan folders** remembers every sidebar value, because the scan
-uses them all. Window size, position and open sections are remembered whenever they change,
+the user changes it. **Extract archives** and **Start batch** save the current sidebar
+settings. Window size, position and open sections are remembered whenever they change,
 with or without a queue.
 
 **Saving.** The first change after a save is written one second later together with every
@@ -195,10 +151,9 @@ until Windows rescales the window.
 
 ## Conversion tools and first-run setup
 
-Images need no tool. HandBrakeCLI converts videos; 7-Zip extracts archives when
-Auto-extract is on. `src-rust/tools.rs` decides where each is looked for and in which state it
-is; `src-rust/download.rs` installs the pinned HandBrakeCLI; the windows are in
-`src-rust/ui/setup.rs`.
+HandBrakeCLI encodes video; 7-Zip extracts archives. `src/tools.rs` handles discovery
+and status, `src/download.rs` installs the pinned HandBrakeCLI, and
+`src/ui/setup.rs` presents first-run setup.
 
 **Discovery order** (`tools::candidates`; the first file that exists wins, nothing is run to
 pick it, and the result seeds the sidebar fields at startup):
@@ -264,44 +219,19 @@ the Advanced field (an override only when it differs from discovery) and send
 25,721,458 bytes, SHA-256 `80bfe8d5f5d11cc3ef76b834add3ed4e82dee6523ffeb435c283f88b1a21f09d`;
 an ARM64 build of the app pins `HandBrakeCLI-1.11.2-win-aarch64.zip` (19,316,730 bytes,
 `708ac040bf1ca41d46dbe5f355b588863d60366a67072a974e6829c314ac060d`). How to bump it:
-[porting-milestones.md](porting-milestones.md), roadmap item 4.
+see [Releasing](installer.md#releasing).
 
-**At scan** (`engine::tool_needs`, after the path review and planning, before any folder is
-created): HandBrakeCLI is checked when the plan has videos to convert (Convert on; with
-Auto-extract, the videos in the source), 7-Zip when it has root archives to extract (as
-before: it must run, list the formats and extract a test archive). A HandBrakeCLI file that
-passed once is not run again while its size and modified time stay the same. When a check
-fails, the engine sends `Event::ToolsRequired` with what needs which tool and why, and keeps
-the scan pending. The dialog says e.g. "2 videos need HandBrakeCLI", shows the error and
-offers:
+**When the app checks tools.** The Input scan reads the directory tree. **Extract
+archives** checks 7-Zip, the required archive formats, and extraction of a small
+fixture. If 7-Zip is missing or broken, use **Set up tools** to locate a working
+copy and retry. **Start batch** checks HandBrakeCLI when Convert is enabled and the
+plan includes videos. The tool dialog can download or locate HandBrakeCLI, continue
+with the videos marked Failed, or cancel. A successful HandBrakeCLI check is cached
+until the executable's size or modified time changes.
 
-- **Download v1.11.2** (HandBrakeCLI) or **Locate…**: the scan goes on with the new path
-  (`ToolAnswer::Retry`); the engine checks it again and asks again if it still fails.
-- **Continue without videos** / **without archives**: the batch is planned and the jobs
-  that need the tool are Failed with "HandBrakeCLI is not set up …" or "7-Zip is not set up
-  …" (`engine::HANDBRAKE_NOT_SET_UP`, `SEVENZIP_NOT_SET_UP`; an archive also gets the failure
-  class `ToolMissing`, shown as "7-Zip missing"). Everything else runs normally.
-- **Cancel** (also Escape): nothing is planned or created, as when a path confirmation is
-  declined.
-
-*(decision)* Archives without 7-Zip become **Failed** archive items, not ordinary files. With
-Auto-extract on, a root archive is never copied as a file: its folder name is reserved and its
-files are planned from its extraction, and an archive that 7-Zip cannot start already fails
-with `ToolMissing`. Copying it instead would publish the archive into the output, take the
-name its extracted folder would get, and Retry could not extract it later. Turning Auto-extract
-off remains the way to copy archives as files.
-
-**Retry after setup.** Retry failed queues the "not set up" jobs again, also before Start
-(the queue stays Ready). Setting up a tool while a queue exists updates the queue's tool paths
-(`Command::SetTools`, checkpointed, logged as `tools_changed`); Retry failed also sends the
-sidebar's tool paths first when they differ from the queue's. Opening setup looks for the
-tools again (file existence only, in the folders found at startup): a field that holds the
-default or a bare program name takes what is found now, so a queue restored with the
-`HandBrakeCLI` it was scanned with uses a copy downloaded since. Before Start, failed archives
-are extracted again and the queue is planned anew, as for any failed archive. A video that
-still starts without HandBrakeCLI (a restored queue, a deleted tool) fails with the same
-message. Videos that appear only when an archive is extracted are checked then: without
-HandBrakeCLI they are marked failed the same way with a notice (`handbrake_missing_videos_failed`).
+**Retry after setup.** The app updates tool paths in the active queue when they
+change. After installing a tool or choosing a different executable, use **Retry
+failed** to rerun the affected jobs.
 
 **Sidebar scrolling.** The setup column and the queue lists scroll with the wheel and the
 scroll bar only (`MOUSE_SCROLL` in `ui.rs`). egui's drag-to-scroll, meant for touch
@@ -318,9 +248,9 @@ dropdown.
   collisions, and preserves first-level parent albums when Re-organize is enabled.
   Child folders are flattened inside each album. Rename numbers direct album files
   from 1 per parent; root files and nested files without Re-organize keep their names.
-  Sources are preserved. Natural order follows natsort's default key, as the legacy
-  modules sort. All eight Convert/Re-organize/Rename combinations are compared against
-  the actual legacy Python Re-organize/Rename functions using disposable fixtures.
+  Natural ordering follows the former application's default sort. Integration tests
+  check all eight combinations of Convert, Re-organize and Rename against recorded
+  output trees. Processing reads the source files and publishes results to Output.
 - Images are converted in the app by `image_convert::convert` on worker threads, like
   copies: decode, Pillow-compatible RGB conversion and `thumbnail` resize, JPEG with the
   source's EXIF, written only to the supplied staging file and flushed. Several images or
@@ -349,10 +279,9 @@ dropdown.
   once (see [Checkpoints](#checkpoints)). Interrupted jobs restart from their beginning.
   Completed jobs remain completed.
 - New sessions (schema 2) stage conversions and copies in a sibling workspace:
-  `<output parent>/.batch-mover-temp/<session UUID>/converted`. Auto-extract unpacks each
-  archive into its own `extracted/<job UUID>` folder in the same workspace (see Auto-extract
-  archives below). A session/output ownership marker is checked
-  before recursive cleanup. Other batches and source folders are never removed.
+  `<output parent>/.batch-mover-temp/<session UUID>/converted`. Standalone extraction
+  stages jobs beside Input before publishing to their source folder and archiving
+  their volumes. Cleanup checks the workspace ownership marker first.
 - Converted files have a Staged state. Output publication begins only after all
   pending conversions have been attempted, in the explicit Finalizing phase.
   Publication is recoverable per file, not one atomic transaction for the whole batch.
@@ -388,13 +317,11 @@ No font is bundled.
 ## Conversion queue
 
 The queue opens on an overview with one row per first-level parent of the plan: each
-first-level source folder, each archive, and **Root files** for the files directly in the
-source folder (only when there are any). An archive's extraction and the files extracted
-from it are one row, named after the archive's folder with an ARC badge: it shows
-**Extracting 42%** while 7-Zip runs, then its files' progress, or its failure (e.g.
-**Password required**). Rows follow the natural order of their names, as the plan does,
-with Root files last, and keep their place while the batch runs; an archive extracted
-again after Start (Retry failed) keeps its row and gains its files. Each row has its badge
+first-level source folder and **Root files** for files directly in Input. A standalone
+extraction queue shows one row per archive, with an ARC badge, its extraction progress
+or an error such as **Password required**. During processing, the extracted folders are
+grouped like the other input folders. Rows use the plan's natural order, with Root files
+last, and keep their place while the batch runs. Each row has its badge
 (DIR, ARC, ROOT), the name, where its files go, a small progress bar, `done/total`
 (converted or published files), a status chip (Pending, Extracting N%, Extracted,
 Converting, Copying, Paused, Converted/Copied while finalization still has to publish
@@ -448,13 +375,14 @@ tooltip, also while it is disabled.
 
 | State | Buttons (left to right) |
 | --- | --- |
-| No queue | Restore queue (when a checkpoint exists), **Scan folders** |
-| Ready | ✏ Edit setup, **▶ Start** |
+| No queue | Restore queue (if available), **Scan input** |
+| Input inventory | **Extract archives** when archives are present, or **Start batch** when Output is set |
+| Ready | Edit setup and the action for the current queue, including **Retry failed** after a failed extraction |
 | Running | ⏹ Force stop, **⏸ Pause** |
 | Finalizing | **⏸ Pause** |
 | Pausing | ⏹ Force stop, disabled **⏸ Pausing…** |
 | Paused | 🗁 (Open output folder), ↻ Retry failed (when jobs failed), ✏ Edit setup, **▶ Resume** |
-| Finished | Restore queue, 🗁, ↻ Retry failed (when jobs failed), **Scan folders** |
+| Finished | Open Output, Retry failed when applicable, **Scan input** |
 
 **Pause** finishes the files in progress, then pauses; nothing is lost. No file starts once the engine has applied it. For a video this
 can take minutes, so while pausing the status line says what it waits for and what Force
@@ -509,7 +437,7 @@ stops no running job, dispatch just starts no new one until fewer run; during a 
 limit is sent and logged (`parallel_limit_changed`, reason `setting`): a fixed number as it
 is, Auto from the latest load sample. Without a queue the setting goes with the next scan.
 
-**Adaptive limit** (`src-rust/parallel.rs`, pure logic with an injectable sampler). Every
+**Adaptive limit** (`src/parallel.rs`, pure logic with an injectable sampler). Every
 second the engine samples system CPU (`GetSystemTimes`), this process's CPU
 (`GetProcessTimes`) and free physical memory (`GlobalMemoryStatusEx`). The load of *other*
 programs is `system − own`, in processors: `other`. With `cores` logical processors and
@@ -646,7 +574,7 @@ images now writes about 10 checkpoints (51 ms in all, 0.9 % of 5.5 s) instead of
 ## Completion sound
 
 The setup sidebar includes Play sound when batch finishes, a repeat count (1–10),
-and Test sound. The old `Complete.wav` is embedded in the executable. Windows audio
+and Test sound. The completion sound is embedded in the executable. Windows audio
 plays on a separate worker thread; conversion and GUI handling do not wait for it.
 Sound settings are captured when scanning the batch and restored with its checkpoint.
 
@@ -675,7 +603,7 @@ applies to the upcoming finish. A banner shows the countdown and **Cancel shutdo
 checkpoint, so the countdown returns after an app restart. Windows force-closes other
 apps when the delay ends. The behavior, the restart rules and the divergence from
 legacy are described in
-[porting-milestones.md](porting-milestones.md#4-shut-down-when-the-batch-finishes--done).
+[porting-milestones.md](history/porting-milestones.md#4-shut-down-when-the-batch-finishes--done).
 
 ## Video recording date and modified time
 
@@ -697,13 +625,12 @@ rules, the patch and its differences from the former ffmpeg remux:
 published image or video the source's modified time. It is set on the staged file just
 before the hard-link publication; a failure is a warning, not a job failure. Details,
 retry semantics and the divergence from legacy are in
-[porting-milestones.md](porting-milestones.md#3-restore-video-creation_time-metadata--done).
+[porting-milestones.md](history/porting-milestones.md#3-restore-video-creation_time-metadata--done).
 
 ## Convert Off (copy-only)
 
-With **Convert** off (Conversion card, on by default, locked with the setup while a
-queue exists), the scan plans every file below the source, media or not, as a copy that
-keeps its name and extension. System files (`desktop.ini`, `Thumbs.db`, `ehthumbs.db`,
+With **Convert** off, Start batch plans a copy of each input file, including
+non-media files. Each copy keeps its extension. System files (`desktop.ini`, `Thumbs.db`, `ehthumbs.db`,
 `.DS_Store`) are skipped and the queue says how many. Re-organize and Rename apply as with conversion, and
 non-media files share their counters, as in the legacy app. Empty folders are created
 too; with Re-organize only empty first-level folders remain. No HandBrake is needed or
@@ -714,91 +641,57 @@ Finalizing. Pause waits for the current copy; Force stop ends it within one 1 Mi
 buffer and removes the partial file. The queue shows a COPY badge and copy progress;
 the Images and Videos tabs list copies by extension, other files under All files only.
 Behavior, the empty-folder rules and the divergences from legacy are in
-[porting-milestones.md](porting-milestones.md#5-convert-off-copy-only--done).
+[porting-milestones.md](history/porting-milestones.md#5-convert-off-copy-only--done).
 
-## Auto-extract archives
+## Archive extraction
 
-**Auto-extract archives** (Archives card; on for a fresh setup, off for restored sessions
-that predate it) extracts the archives directly in the source folder before the queue is
-planned: zip, 7z, rar, tar, tar.gz, tar.bz2 and tar.xz, and multi-volume sets
-(`x.part1.rar`, `x.7z.001`, …) as one archive. Archives in subfolders, and all archives with
-the option off, are ordinary files. 7-Zip does every format; its path is under **Advanced**,
-and a scan that finds archives first checks that 7-Zip runs, reads the needed formats and
-extracts a tiny test archive. When that fails the scan asks what to do (Locate…, Continue
-without archives, Cancel; see [first-run setup](#conversion-tools-and-first-run-setup)).
+**Scan input** counts media and discovers archive sets in Input and its
+subdirectories. **Extract archives** handles ZIP, 7z, RAR, TAR, and gzip-, bzip2-,
+or xz-compressed TAR with 7-Zip. Multi-volume sets appear as one job. The app
+rechecks Input at extraction time.
 
-The scan plans only the archives and starts extracting at once, one archive at a time, into
-`<workspace>/extracted/<job UUID>`: the source and the output are not touched. The queue
-shows each archive with an ARC badge and Extracting 42% / Extracted / Password required /
-Corrupt or unsupported. Pause waits for the current archive, Force stop ends 7-Zip and
-removes its partial folder, and a restored queue extracts unfinished archives again. When
-all are done, the files of the source plus each extracted folder are planned, each archive's
-folder acting as a first-level parent named after the archive (`photos.zip` → `photos/`) for
-Re-organize and Rename. The queue then waits in Ready for Start as usual.
+Each job extracts to an owned workspace beside Input. It publishes the extracted
+folder beside the original archive and moves its original volumes into the
+separate **Archived originals** directory, preserving their paths relative to
+Input. Existing conflicting folders or archived volumes are preserved. The
+checkpoint and per-archive receipt allow an interrupted move to be resumed.
 
-A failed archive (no password opens it, damaged, does not fit, contains links, 7-Zip
-missing) is a failed item with its reason and never blocks the other archives or files.
+Failed jobs are shown in the queue. Resolve their errors and select **Retry
+failed**. The app scans Input again after extraction and enables **Start batch**
+when all archive sets have been handled. **Start batch after extraction** starts
+processing when extraction succeeds and Output is configured, subject to the
+usual output confirmations and tool checks.
 
-**Password vault.** Each archive is tried without a password first (an explicit empty `-p`,
-so 7-Zip never waits at a prompt), then with each password of the vault in list order, as
-legacy did; only Password required moves on to the next one, and the first success ends
-the attempts. The password goes to 7-Zip's stdin, never on its command line, so it is not
-in the process list or the logs. When none works the archive fails as "Password required —
-none of N vault passwords worked". The vault is the legacy `{"passwords": [...]}` file,
-by default `archive_passwords.json` in the data folder (copied once from the former
-default `config\archive_passwords.json` beside the app, see
-[Data locations](#data-locations)); **Archive password vault (JSON)** under **Advanced** can
-point at the Python app's file to share it during the migration.
-The **🔑 Archive passwords** section of the Archives card lists the entries masked, adds
-(masked input with a show toggle) and removes (with confirmation), also while a queue
-exists. Adding a password retries nothing by itself; a password that worked is tried first
-for the same archive while the app runs, and is never stored. A vault file that exists but
-cannot be read (not JSON, wrong shape) is reported by a notice at the scan, which goes on;
-archives that need a password then fail until it is fixed.
+**Archive passwords.** The app tries each encrypted archive without a password
+first and then tries the vault entries in order. Passwords go to 7-Zip through
+stdin. The vault is a local JSON file with a `passwords` array, stored by default
+under [the application data folder](#data-locations). Use **Archive passwords**
+to add or remove entries, then retry failed archives. An unreadable vault is
+reported without disclosing its contents.
 
-**Retry failed** extracts failed archives again, also after Start and after the batch
-finished: before any file was attempted it plans the whole queue anew; later the archive's
-files alone are planned and appended to the queue in the folder reserved for it at the
-scan, so no other file's name or number changes, and they are converted or copied and
-published on Resume. An archive folder named like an entry of the source root or like
-another archive's folder refuses the scan instead of merging. Arguments, verified 7-Zip
-messages, the state model, the password transport, the retry rules, safety checks and
-divergences from legacy are in
-[porting-milestones.md](porting-milestones.md#6-auto-extract-archives-and-password-vault--done).
-
-## Current scope and remaining migration
-
-Working slice: image/video conversion, Convert Off (copy-only), Auto-extract archives
-with the password vault, preview, natural ordering, legacy parent/child Re-organize and
-per-parent Rename, queue status grouped by first-level parent, graceful pause/resume, Force stop, retry failed jobs and
-restore checkpoint.
-
-Native HandBrake `p`/`r` control via Windows console/ConPTY remains a separate
-integration milestone; the GUI deliberately offers only finish-current-file pause.
-See `handbrake-native-pause-research.md`. Complete legacy-flow parity is not implemented
-yet.
+See the [workspace lifecycle](temporary-workspace.md) for recovery details.
+Older saved queues can still use the combined extraction and batch flow. See
+the [migration notes](history/porting-milestones.md#6-auto-extract-archives-and-password-vault--done)
+for its behavior.
 
 ## Checks
 
 ```powershell
 cargo fmt --all -- --check
-cargo clippy --all-targets -- -D warnings
-cargo test --all-targets
-python tests-rust/test_launcher.py
-python tests-rust/test_log_query.py
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked --all-targets -- --test-threads=2
+python -m unittest discover -s scripts/tests
 ```
 
-The tests that compare plans and output trees with the legacy Python modules, and the
-process-lifecycle fixtures (which stand in for external tools with small Python
-processes), require `python` on PATH with natsort, Pillow and rich; the app itself does
-not. Image conversion is tested in Rust (`src-rust/image_convert.rs`). An opt-in parity
-check against Pillow is described in
-[image-conversion.md](image-conversion.md#re-checking-parity-with-pillow).
-All conversion fixtures use temporary folders; no real input/output collection is
-used. HandBrake runtime tests are separate from these checks. They need HandBrakeCLI (on
-PATH, or the file named in `BATCH_MOVER_HANDBRAKE`) and ffmpeg (which generates the test clip)
-on PATH, cover encode progress, `creation_time` restoration and the import of every preset in
-`config\`, and use ffprobe as an extra witness when it is installed:
+The default tests use temporary folders and synthetic inputs. Some subprocess
+fixtures and the launcher and log query smoke tests use Python's standard
+library. The planner and pipeline tests compare against recorded
+[output trees](../tests/fixtures/README.md). The [image conversion guide](image-conversion.md)
+also describes an optional comparison with Pillow.
+
+The opt-in HandBrake tests use FFmpeg to generate a clip and HandBrakeCLI to
+check encoding progress, video dates, and preset import. When available,
+ffprobe provides an independent metadata comparison.
 
 ```powershell
 $env:BATCH_MOVER_HANDBRAKE = 'D:\HB\1.11.2\HandBrakeCLI.exe'   # optional
@@ -814,11 +707,8 @@ downloads the pinned asset from GitHub, verifies, extracts and runs it:
 cargo test --lib -- --ignored real_handbrake_download
 ```
 
-Archive tests with the real 7-Zip (and, when `C:\Program Files\WinRAR\Rar.exe` exists, RAR
-fixtures it creates) are opt-in too, including the vault passwords, Retry failed after the
-batch finished and a scan of every written file for the fixture passwords; the default
-suite uses a fake 7-Zip and Python's `zipfile`/`tarfile` for the comparison with the
-legacy modules. Tests use temporary vault files only:
+The opt-in archive tests use a real 7-Zip. If `C:\Program Files\WinRAR\Rar.exe`
+is available, the tests also generate RAR fixtures.
 
 ```powershell
 cargo test --test pipeline -- --ignored real_7zip

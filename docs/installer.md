@@ -1,11 +1,9 @@
 # Installer
 
-`scripts\build-installer.ps1` turns the Rust app into a per-user Windows installer,
-`target\installer\BatchMover-Setup-<version>.exe`, built with Inno Setup 6 from
-`installer\BatchMover.iss`, plus a portable zip of the same files. No administrator rights are
-needed to install, and nothing besides the app, 7-Zip and the presets is installed: no Python,
-ffmpeg or ffprobe (see [porting-milestones.md](porting-milestones.md), "toward an installable
-app", items 2–5).
+`scripts\build-installer.ps1` packages Batch Mover for Windows x64 using
+`installer\BatchMover.iss` and Inno Setup 6. It builds a per-user installer and
+a portable ZIP containing the app, presets, and 7-Zip. Installation requires
+no administrator rights.
 
 ## Build
 
@@ -59,16 +57,14 @@ and the definition of what is built stay separate.
 | `THIRD-PARTY-NOTICES.txt` | `installer\THIRD-PARTY-NOTICES.txt`: 7-Zip (licenses, source location, the unRAR restriction quoted) and HandBrakeCLI (GPL, downloaded at first run, not bundled) |
 | `unins000.exe`, `unins000.dat` | written by Inno Setup |
 
-Not shipped: HandBrakeCLI (first-run setup downloads the pinned release into
-`%LOCALAPPDATA%\BatchMover\tools\`), the vault template and `Complete.wav` (embedded in the exe),
-any `archive_passwords.json` (never ship a filled vault), `bin\UnRAR.exe` and `install.bat` (both
-belong to the legacy Python app), and the README (it still describes the Python app). The
-repository has no license file for Batch Mover itself, so the wizard has no license page. When a
-`LICENSE`, `LICENSE.txt`, `LICENSE.md` or `COPYING` appears in the repository root, the script
-ships it as `LICENSE.txt` and the wizard shows it.
+The first-run setup downloads HandBrakeCLI into `%LOCALAPPDATA%\BatchMover\tools`
+when requested. The completion sound and empty vault template are embedded.
+The build excludes all external vault files. If the repository root has a
+project license file, the script ships it as `LICENSE.txt` and the wizard shows
+it.
 
-The app writes nothing into its install folder (roadmap item 2): settings, checkpoint, logs, the
-default vault and downloaded tools live in `%LOCALAPPDATA%\BatchMover`. See
+Settings, checkpoints, logs, the default vault, and downloaded tools are stored
+in `%LOCALAPPDATA%\BatchMover`. See
 [rust-engine.md](rust-engine.md#data-locations).
 
 ## Installer settings
@@ -166,16 +162,21 @@ installer's `AppVersion`, the file names and the uninstall entry all take it fro
 
 **Bump the bundled 7-Zip.** Install the new 7-Zip x64 (or unpack it somewhere and pass
 `-SevenZipDir`), rebuild, and check that `THIRD-PARTY-NOTICES.txt` still matches the license list at
-the top of the new `License.txt`. First-run setup runs `7z i` on it, and a scan with archives also
-extracts a test archive, so a release whose command line changed shows up as Broken or fails there.
+the top of the new `License.txt`. Use **Extract archives** with a disposable fixture to verify
+the bundled tool.
 
 **Bump the pinned HandBrakeCLI.** HandBrakeCLI is not in the installer; the pin lives in
-`src-rust/tools.rs` (`HANDBRAKE_X64`, `HANDBRAKE_ARM64`). Take the newest stable release from
+`src/tools.rs` (`HANDBRAKE_X64`, `HANDBRAKE_ARM64`). Take the newest stable release from
 `gh api repos/HandBrake/HandBrake/releases/latest`, copy each asset's SHA-256 from
 <https://handbrake.fr/checksums.php> and compare it with GitHub's asset digest, set `version`,
 `file`, `url`, `sha256` and `size`, then run the real-HandBrakeCLI tests. The full procedure is in
-[porting-milestones.md](porting-milestones.md), "toward an installable app", item 4, "Bumping the
-pin". Then rebuild the installer, because the pin is compiled into the exe.
+[migration notes](history/porting-milestones.md). Rebuild the installer
+to compile the updated pin into the executable.
+
+Tag the verified source as `v<version>`. Before attaching binaries to a public
+GitHub release, complete the dependency notices described under
+[Open points](#open-points). Publish SHA-256 checksums alongside any attached
+installer and portable ZIP.
 
 ## SmartScreen and code signing
 

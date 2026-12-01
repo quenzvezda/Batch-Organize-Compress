@@ -1,6 +1,6 @@
 # Image conversion in Rust
 
-Images are converted inside the app by `src-rust/image_convert.rs`. It replaced the
+Images are converted inside the app by `src/image_convert.rs`. It replaced the
 Pillow worker (`workers/pillow_worker.py`, removed), so the Rust app no longer needs
 Python at runtime. This page records the research behind the choice, how the converter
 matches Pillow and where it deliberately differs.

@@ -3,10 +3,10 @@
 HandBrakeCLI 1.8.1 has no metadata passthrough: every encode carries the encode time as
 `creation_time`, at format level and on each stream. The app therefore reads the date from
 the untouched source before encoding and writes it into the staged MP4 afterwards. Both
-steps run inside the app (`src-rust/metadata.rs` with `metadata/iso.rs`, `mkv.rs`,
+steps run inside the app (`src/metadata.rs` with `metadata/iso.rs`, `mkv.rs`,
 `avi.rs` and `time.rs`); no external tool is involved. Until this change ffprobe read the
 source and an ffmpeg remux wrote a second staging file (milestone 3 in
-[porting-milestones.md](porting-milestones.md#3-restore-video-creation_time-metadata--done)).
+[porting-milestones.md](history/porting-milestones.md#3-restore-video-creation_time-metadata--done)).
 The engine flow, retry and logging are described there and in
 [debugging.md](debugging.md).
 
@@ -110,7 +110,7 @@ identical to the remux, decoding clean, Explorer *Media created* identical. What
 
 ## Verification
 
-- Unit tests in `src-rust/metadata.rs` build every fixture byte by byte, so they need no
+- Unit tests in `src/metadata.rs` build every fixture byte by byte, so they need no
   tool: MP4 version 0 and 1, raw value rules, mdta override and refusal, an audio track
   before the video track, 64-bit `mdat`, `moov` first and last, a cut-off file, trailing
   bytes, two `moov`, an oversized child (refused in an encode, cut in a source), 2040+ and
@@ -118,7 +118,7 @@ identical to the remux, decoding clean, Explorer *Media created* identical. What
   `creation_time` tags (global, on the video track, after the clusters through the
   SeekHead), AVI `IDIT` in both forms and Nikon dates, MPEG-TS and unknown files.
   `metadata/time.rs` and `metadata/avi.rs` test the time rules and `IDIT` parsing.
-- `date_reader_matches_ffprobe` (opt-in, in `tests-rust/pipeline.rs`) compares the reader
+- `date_reader_matches_ffprobe` (opt-in, in `tests/pipeline.rs`) compares the reader
   with ffprobe, called exactly as the engine used to, on every video below a folder: format
   value, stream value and the chosen value with its level must be equal, or both must refuse
   the file. Read-only. On the research folder (37 generated fixtures, real HandBrake

@@ -1,0 +1,54 @@
+{
+  "convert=true reorganize=false rename=false": {
+    "Album 10": null,
+    "Album 10/子": null,
+    "Album 10/子/another.jpg": "Album 10/子/another.png",
+    "Album 2": null,
+    "Album 2/Chapter 10": null,
+    "Album 2/Chapter 10/nested": null,
+    "Album 2/Chapter 10/nested/one.jpg": "Album 2/Chapter 10/nested/one.png",
+    "Album 2/Chapter 2": null,
+    "Album 2/Chapter 2/pic 10.jpg": "Album 2/Chapter 2/pic 10.png",
+    "Album 2/Chapter 2/pic 2.jpg": "Album 2/Chapter 2/pic 2.png",
+    "Album 2/clip 2.mp4": "Album 2/clip 2.mp4",
+    "Album 2/direct.jpg": "Album 2/direct.png",
+    "root.jpg": "root.png"
+  },
+  "convert=true reorganize=false rename=true": {
+    "Album 10": null,
+    "Album 10/子": null,
+    "Album 10/子/another.jpg": "Album 10/子/another.png",
+    "Album 2": null,
+    "Album 2/Album 2 1.mp4": "Album 2/clip 2.mp4",
+    "Album 2/Album 2 2.jpg": "Album 2/direct.png",
+    "Album 2/Chapter 10": null,
+    "Album 2/Chapter 10/nested": null,
+    "Album 2/Chapter 10/nested/one.jpg": "Album 2/Chapter 10/nested/one.png",
+    "Album 2/Chapter 2": null,
+    "Album 2/Chapter 2/pic 10.jpg": "Album 2/Chapter 2/pic 10.png",
+    "Album 2/Chapter 2/pic 2.jpg": "Album 2/Chapter 2/pic 2.png",
+    "root.jpg": "root.png"
+  },
+  "convert=true reorganize=true rename=false": {
+    "Album 10": null,
+    "Album 10/子_1.jpg": "Album 10/子/another.png",
+    "Album 2": null,
+    "Album 2/._1.mp4": "Album 2/clip 2.mp4",
+    "Album 2/._2.jpg": "Album 2/direct.png",
+    "Album 2/Chapter 10_nested_1.jpg": "Album 2/Chapter 10/nested/one.png",
+    "Album 2/Chapter 2_1.jpg": "Album 2/Chapter 2/pic 2.png",
+    "Album 2/Chapter 2_2.jpg": "Album 2/Chapter 2/pic 10.png",
+    "root.jpg": "root.png"
+  },
+  "convert=true reorganize=true rename=true": {
+    "Album 10": null,
+    "Album 10/Album 10 1.jpg": "Album 10/子/another.png",
+    "Album 2": null,
+    "Album 2/Album 2 1.mp4": "Album 2/clip 2.mp4",
+    "Album 2/Album 2 2.jpg": "Album 2/direct.png",
+    "Album 2/Album 2 3.jpg": "Album 2/Chapter 2/pic 2.png",
+    "Album 2/Album 2 4.jpg": "Album 2/Chapter 2/pic 10.png",
+    "Album 2/Album 2 5.jpg": "Album 2/Chapter 10/nested/one.png",
+    "root.jpg": "root.png"
+  }
+}

@@ -1,0 +1,29 @@
+name: Bug report
+description: Report a problem with Batch Mover on Windows.
+body:
+  - type: input
+    id: versions
+    attributes:
+      label: Batch Mover and Windows versions
+      placeholder: Batch Mover 0.2.1, Windows 11 x64
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Include the selected options and the input file types involved.
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: Expected and actual results
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant log events
+      description: Use Open logs in Batch Mover. Remove private paths and filenames before sharing.
+      render: text

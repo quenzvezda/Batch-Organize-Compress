@@ -101,7 +101,7 @@ Filename: "{app}\{#AppExeName}"; Description: "{cm:LaunchProgram,{#AppName}}"; F
 
 [Code]
 // The app keeps settings, the queue checkpoint, logs, the default password vault and the
-// HandBrakeCLI that setup downloaded in %LOCALAPPDATA%\BatchMover (src-rust/runtime.rs). An
+// HandBrakeCLI that setup downloaded in %LOCALAPPDATA%\BatchMover (src/runtime.rs). An
 // upgrade never touches it. Uninstall keeps it unless the user agrees to delete it, or the
 // command line has /DELETEDATA. Output folders and a vault chosen elsewhere are never deleted.
 

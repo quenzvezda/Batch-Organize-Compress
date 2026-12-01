@@ -66,7 +66,7 @@ The current, ordered port plan with sub-milestones is in
 3. Port archive extraction and its password/retry flow. Rust should own staging,
    queue and subprocesses; expose CLI paths for `7z.exe` and `UnRAR.exe` (and assess
    `WinRAR.exe` as an alternative). Python remained a Pillow conversion worker until
-   images moved into Rust (see [image-conversion.md](image-conversion.md)); Python is no
+   images moved into Rust (see [image-conversion.md](../image-conversion.md)); Python is no
    longer needed at runtime.
    Validate those settings through actual extraction jobs, not inactive fields.
    Done (milestone 6). Round 1: 7-Zip alone handles every format including RAR5, so UnRAR

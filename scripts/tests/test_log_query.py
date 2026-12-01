@@ -5,7 +5,7 @@ import subprocess
 import tempfile
 import unittest
 
-SCRIPT = Path(__file__).resolve().parents[1] / "scripts/query-logs.ps1"
+SCRIPT = Path(__file__).resolve().parents[2] / "scripts/query-logs.ps1"
 
 
 @unittest.skipUnless(os.name == "nt", "Windows PowerShell query")

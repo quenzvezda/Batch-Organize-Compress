@@ -12,7 +12,7 @@
 
 1. [Feature 1: Pause/Resume](#feature-1-pauseresume)
    - [Area 1: Image Conversion Pause/Resume](#area-1--image-conversion-pauseresume)
-   - [Area 2: Video Conversion (HandBrakeCLI) Pause/Resume](#area-2--video-conversion-handbrake-pauseresume)
+   - [Area 2: Video Conversion (HandBrakeCLI) Pause/Resume](#area-2--video-conversion-handbrakecli-pauseresume)
    - [Area 3: Resume-After-App-Close (Persistent State)](#area-3--resume-after-app-close-persistent-state)
    - [Risk Assessment](#risk-assessment)
 2. [Feature 2: Auto-Extract Archives](#feature-2-auto-extract-archives)

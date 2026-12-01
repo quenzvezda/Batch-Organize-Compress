@@ -1,54 +1,22 @@
-# Temporary data lifecycle
+# Temporary workspaces and recovery
 
-## Python inspection
+A new queue gets a UUID-named workspace under `.batch-mover-temp`. The workspace has an ownership marker and lives beside the folder where its staged data will be published.
 
-The old Python implementation has separate shared `temp` and `temp_extract`
-folders. `src/main.py` explicitly attempts removal of `temp_extract` in `finally`
-when the batch is not paused, but catches every cleanup exception and ignores it.
-The normal output path removes `temp` after moving results; this removal is not a
-general finally cleanup for conversion errors. `src/convert.py` opens Pillow images
-without an explicit context-manager close. These are code-level cleanup weaknesses,
-not a reproduced diagnosis of the user's historical leftover-folder incident.
-Paused batches intentionally keep extraction sources for resume.
+| Queue | Workspace location | Staged data |
+| --- | --- | --- |
+| Extract archives | Beside Input | One folder per archive under `extracted/`, with receipts for in-progress archive moves |
+| Convert or copy | Beside Output | One file per job under `converted/` |
 
-## Rust changes
+## Archive extraction
 
-Each new session has a UUID workspace beside the output folder, on the same volume:
+The engine verifies staged extraction data before publishing it beside the archive in Input. It records a receipt before publishing the extracted folder or moving original volumes to Archived originals. A restored queue can use the receipt to finish an interrupted move. An archive with a partial extraction and no receipt is extracted again when retried.
 
-```text
-.batch-mover-temp/<session UUID>/
-  owner.json
-  converted/<job UUID>.jpg, .mp4, or .copy for a copy-only batch
-  extracted/<archive job UUID>/      # one folder per archive, Auto-extract only
-```
+## Batch processing
 
-With Auto-extract, every archive of the source root is extracted into its own folder under
-`extracted` before the queue is planned; the files are converted or copied from there like
-source files. Force stop and a crash leave a partial folder that is removed before that
-archive is extracted again; a failed archive's folder is removed at once. Only job folders
-belong in `extracted`: anything else found there after an extraction is removed and fails
-that archive. Edit setup and a plan error after extraction remove the extracted data with
-the workspace.
+Jobs write to staging first. Finalizing publishes each successful file through a same-volume hard link, checkpoints completion, and removes the staging link. On recovery, the engine recognizes a previously published file only if it is the same filesystem object as the staged file. If a different file already uses that path, it is preserved and the staged result is kept for retry.
 
-Conversions do not publish directly to their final destinations. Successful jobs
-are checkpointed as Staged. After the conversion queue is exhausted, Finalizing
-publishes staged files with no-overwrite hard links, checkpoints completion, and
-removes their staging links. Recovery recognizes an output/staging pair only when
-they are the same filesystem object. A conflicting unrelated output is retained,
-and the converted file stays available for retry.
+## Cleanup
 
-Pause and normal close keep staged data. Stop reaps the active subprocess before
-deleting its partial file; completed conversions remain staged. A successful batch
-removes its complete owned workspace. A failed batch retains its workspace while Retry
-failed can still run something (a failed archive of a started batch cannot be extracted
-again, so on its own it keeps nothing);
-closing/editing the queue or planning a new batch discards the old workspace.
-Cleanup failures become visible engine errors. Cleanup does not recursively remove
-the shared parent or another session. Version-1 checkpoints keep their old layout
-and are cleaned conservatively without recursive deletion of an unmarked tree.
+Pause and normal close keep recoverable work. Force stop ends active work and removes partial files that can safely be recreated. Success removes the owned workspace. A failed queue retains the data it needs for retry. When a queue is discarded, cleanup checks the ownership marker before removing its workspace. Version-1 checkpoints retain their original staging paths and use conservative cleanup.
 
-Tests cover staging before finalization, pause/resume persistence, workspace cleanup
-including simulated extraction files, refusal of ownership mismatches, preservation
-of source/other-batch files, real Pillow conversion, and crash recovery around
-publication. Archive extraction, its partial folders, retry and the post-extraction checks
-are covered by the milestone 6 tests in [porting-milestones.md](porting-milestones.md).
+See [Diagnostics and troubleshooting](debugging.md) for the events recorded during staging, finalization, and cleanup.

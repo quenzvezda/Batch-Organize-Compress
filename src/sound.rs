@@ -112,7 +112,7 @@ impl Drop for Player {
 #[cfg(windows)]
 fn play_once() -> Result<()> {
     use windows_sys::Win32::Media::Audio::{PlaySoundA, SND_MEMORY, SND_NODEFAULT, SND_SYNC};
-    static WAVE: &[u8] = include_bytes!("../src/Complete.wav");
+    static WAVE: &[u8] = include_bytes!("../assets/audio/complete.wav");
     // SAFETY: SND_MEMORY reads the embedded WAVE bytes. Static storage remains
     // valid for the entire synchronous call; this function runs on the audio thread.
     let played = unsafe {
