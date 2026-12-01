@@ -7425,13 +7425,11 @@ mod tests {
         workspace::create(&s).unwrap();
         s.state = BatchState::Running;
         let mut staging = Vec::new();
-        for index in 0..3 {
-            s.jobs[index].state = JobState::Running;
-            staging.push(s.jobs[index].staging.clone());
-            a.active.push((
-                index,
-                Conversion::unfinished_image_fixture(&s.jobs[index].staging),
-            ));
+        for (index, job) in s.jobs[..3].iter_mut().enumerate() {
+            job.state = JobState::Running;
+            staging.push(job.staging.clone());
+            a.active
+                .push((index, Conversion::unfinished_image_fixture(&job.staging)));
         }
         a.session = Some(s);
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
