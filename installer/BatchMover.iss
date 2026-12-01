@@ -88,7 +88,7 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 
 [Files]
 ; The stage folder holds exactly what ships (Batch Mover.exe, config\*.json presets,
-; bin\7z.exe, bin\7z.dll, bin\7-Zip-License.txt, THIRD-PARTY-NOTICES.txt). A filled
+; bin\7z.exe, bin\7z.dll, bin\7-Zip-License.txt, LICENSE.txt, THIRD-PARTY-NOTICES.txt). A filled
 ; password vault must never ship; the exclusion repeats the build script's check.
 Source: "{#StageDir}\*"; DestDir: "{app}"; Excludes: "archive_passwords*.json"; Flags: ignoreversion recursesubdirs createallsubdirs
 

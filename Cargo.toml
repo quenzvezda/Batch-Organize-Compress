@@ -5,6 +5,7 @@ edition = "2024"
 rust-version = "1.88"
 description = "Native Windows desktop app for batch organizing, renaming, and converting files."
 repository = "https://github.com/quenzvezda/Batch-Organize-Compress"
+license = "Apache-2.0"
 publish = false
 
 [dependencies]

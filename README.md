@@ -48,3 +48,9 @@ Use `cargo build --release --locked` for `target\release\batch-mover.exe`, or `s
 - [Diagnostics and troubleshooting](docs/debugging.md)
 - [Contributing](CONTRIBUTING.md)
 - [Changelog](CHANGELOG.md)
+
+## License
+
+Copyright © 2026 Rama Almer Felix ([quenzvezda@gmail.com](mailto:quenzvezda@gmail.com)).
+
+Batch Mover is licensed under the [Apache License, Version 2.0](LICENSE). Third-party components retain their own licenses. See the [third-party notices](installer/THIRD-PARTY-NOTICES.txt) for 7-Zip and HandBrakeCLI.

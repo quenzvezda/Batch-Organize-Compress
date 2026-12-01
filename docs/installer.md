@@ -54,14 +54,13 @@ and the definition of what is built stay separate.
 | `config\*.json` | the presets in `config\` (today `NVEC-28`, `NVEC-35`, `NVENC 1080p30 35Q` — the default — and `NVEnc-720p30-35`); `archive_passwords*.json` is excluded |
 | `bin\7z.exe`, `bin\7z.dll` | the 7-Zip x64 folder given by `-SevenZipDir`; found by the app before a system 7-Zip (source "bundled") |
 | `bin\7-Zip-License.txt` | 7-Zip's `License.txt` (GNU LGPL, BSD 3-clause and 2-clause texts, unRAR restriction) |
+| `LICENSE.txt` | Batch Mover's [Apache 2.0 license](../LICENSE), also shown in the setup wizard |
 | `THIRD-PARTY-NOTICES.txt` | `installer\THIRD-PARTY-NOTICES.txt`: 7-Zip (licenses, source location, the unRAR restriction quoted) and HandBrakeCLI (GPL, downloaded at first run, not bundled) |
 | `unins000.exe`, `unins000.dat` | written by Inno Setup |
 
 The first-run setup downloads HandBrakeCLI into `%LOCALAPPDATA%\BatchMover\tools`
 when requested. The completion sound and empty vault template are embedded.
-The build excludes all external vault files. If the repository root has a
-project license file, the script ships it as `LICENSE.txt` and the wizard shows
-it.
+The build excludes all external vault files.
 
 Settings, checkpoints, logs, the default vault, and downloaded tools are stored
 in `%LOCALAPPDATA%\BatchMover`. See

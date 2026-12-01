@@ -143,7 +143,7 @@ try {
     Copy-Item -LiteralPath $sevenZip['License.txt'] -Destination (Join-Path $stage 'bin\7-Zip-License.txt')
     Copy-Item -LiteralPath $notices -Destination (Join-Path $stage 'THIRD-PARTY-NOTICES.txt')
 
-    # The app's own license, once the repository has one: shipped and shown by the wizard.
+    # Ship the app's license and show it in the setup wizard.
     $license = Get-ChildItem -LiteralPath $root -File |
         Where-Object { $_.Name -match '^(LICENSE|LICENCE|COPYING)(\.(txt|md))?$' } | Select-Object -First 1
     if ($license) { Copy-Item -LiteralPath $license.FullName -Destination (Join-Path $stage 'LICENSE.txt') }
