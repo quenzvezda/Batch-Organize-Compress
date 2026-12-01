@@ -282,6 +282,13 @@ pub fn discover(input: &Path) -> Result<Vec<Found>> {
             format,
         });
     }
+    for archive in &mut found {
+        // A valid archive name may have a space before its extension. Windows
+        // folder names cannot end in a space. Keep the original volume names.
+        archive
+            .name
+            .truncate(archive.name.trim_end_matches(' ').len());
+    }
     found.sort_by(|a, b| {
         crate::planner::natural(
             &a.path.file_name().unwrap_or_default().to_string_lossy(),
@@ -313,7 +320,7 @@ impl std::fmt::Display for Collision {
         if self.with_archive {
             write!(
                 f,
-                "Archives {} and {} would both be extracted into a folder named \"{}\". Rename one of them, or turn off Auto-extract. Nothing was extracted.",
+                "Archives {} and {} would both be extracted into a folder named \"{}\". Rename one of the archives before extracting.",
                 file(&self.with),
                 file(&self.archive),
                 self.name
@@ -321,7 +328,7 @@ impl std::fmt::Display for Collision {
         } else {
             write!(
                 f,
-                "Archive {} would be extracted into a folder named \"{}\", but the source folder already contains \"{}\". Rename one of them, or turn off Auto-extract. Nothing was extracted.",
+                "Archive {} would be extracted into a folder named \"{}\", but Input already contains \"{}\". Rename the archive or the existing item before extracting.",
                 file(&self.archive),
                 self.name,
                 file(&self.with)
@@ -355,7 +362,7 @@ pub fn check_names(input: &Path, found: &[Found]) -> Result<()> {
             .to_string_lossy();
         ensure!(
             !archive.name.is_empty(),
-            "Archive {file} has no name left once its extension is removed, so it cannot become a folder. Rename it, or turn off Auto-extract."
+            "Archive {file} needs a name that can also be used for its extracted folder. Rename the archive before extracting."
         );
         crate::paths::check_name(&archive.name, &format!("The folder for archive {file}"))?;
         let key = archive.name.to_lowercase();
@@ -1111,6 +1118,16 @@ mod tests {
         assert_eq!(found[0].missing.as_deref(), Some("set.part01.rar"));
         assert_eq!(found[1].missing.as_deref(), Some("x.7z.001"));
     }
+    #[test]
+    fn normalized_archive_folder_names_are_checked_for_collisions() {
+        let root = tempfile::tempdir().unwrap();
+        touch(root.path(), &["Album .rar", "Album.zip"]);
+        let found = discover(root.path()).unwrap();
+        assert!(found.iter().all(|archive| archive.name == "Album"));
+        let error = check_names(root.path(), &found).unwrap_err();
+        assert!(error.downcast_ref::<Collision>().unwrap().with_archive);
+    }
+
     #[test]
     fn folder_names_must_not_collide_with_root_entries_or_each_other() {
         let collide = |files: &[&str], folders: &[&str]| {

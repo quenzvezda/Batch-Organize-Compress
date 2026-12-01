@@ -4,6 +4,7 @@ pub mod download;
 pub mod engine;
 pub mod groups;
 pub mod image_convert;
+pub mod input;
 pub mod metadata;
 pub mod model;
 pub mod parallel;

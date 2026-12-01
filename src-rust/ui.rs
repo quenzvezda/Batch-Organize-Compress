@@ -1,9 +1,12 @@
 mod setup;
 
 use batch_mover::{
+    archive,
     engine::{Command, Engine, Event},
     groups::{self, Activity, Filter, Group, GroupKind, Navigation, Overview, Status},
+    input,
     model::*,
+    paths::display as display_path,
     power::PendingShutdown,
     runtime::{self, Locations},
     session,
@@ -211,6 +214,9 @@ pub struct App {
     batch: Option<Session>,
     input: String,
     output: String,
+    archived_originals: String,
+    inventory: Option<(String, input::Inventory)>,
+    archive_prompt: bool,
     handbrake: String,
     sevenzip: String,
     /// The archive password vault file. Only its path and password count live in the UI.
@@ -228,7 +234,7 @@ pub struct App {
     /// Off copies every source file unchanged.
     convert: bool,
     /// Extract the archives in the source root before planning.
-    auto_extract: bool,
+    start_after_extract: bool,
     quality: u8,
     width: u32,
     height: u32,
@@ -335,20 +341,25 @@ impl App {
             legacy_vault: vault::legacy_path(&locations.root),
             checkpoint: locations.checkpoint,
             batch: None,
-            input: paths.input.display().to_string(),
-            output: paths.output.display().to_string(),
-            handbrake: paths.handbrake.display().to_string(),
-            sevenzip: paths.sevenzip.display().to_string(),
-            vault: paths.vault.display().to_string(),
+            input: display_path(&paths.input),
+            output: display_path(&paths.output),
+            archived_originals: setup.archived_originals.as_deref().map_or_else(
+                || display_path(&input::default_archived_originals(&paths.input)),
+                display_path,
+            ),
+            inventory: None,
+            archive_prompt: false,
+            handbrake: display_path(&paths.handbrake),
+            sevenzip: display_path(&paths.sevenzip),
+            vault: display_path(&paths.vault),
             vault_view: VaultView::default(),
             vault_add: None,
             vault_remove: None,
             vault_hint: None,
-            preset: paths.preset.display().to_string(),
+            preset: display_path(&paths.preset),
             preset_name: (String::new(), None),
             convert: setup.convert,
-            // On for a fresh setup, as in the legacy app. Restored sessions keep their own.
-            auto_extract: setup.auto_extract,
+            start_after_extract: setup.start_after_extract,
             quality: setup.quality,
             width: setup.resolution[0],
             height: setup.resolution[1],
@@ -407,8 +418,13 @@ impl App {
         settings::Setup {
             input: settings::folder(&self.input),
             output: settings::folder(&self.output),
+            archived_originals: settings::override_of(
+                &self.archived_originals,
+                &input::default_archived_originals(Path::new(self.input.trim())),
+            ),
             convert: self.convert,
-            auto_extract: self.auto_extract,
+            auto_extract: self.remembered.settings().setup.auto_extract,
+            start_after_extract: self.start_after_extract,
             quality: self.quality,
             resolution: [self.width, self.height],
             preset: settings::override_of(&self.preset, &d.preset),
@@ -540,7 +556,7 @@ impl App {
             convert: self.convert,
             quality: self.quality,
             resolution: [self.width, self.height],
-            auto_extract: self.auto_extract,
+            auto_extract: false,
             reorganize: self.flatten,
             rename: self.rename,
             keep_modified_time: self.keep_modified_time,
@@ -556,9 +572,32 @@ impl App {
                 .as_ref()
                 .is_none_or(|s| matches!(s.state, BatchState::Finished | BatchState::Stopped))
     }
-    /// Source exists and a destination is named: the next step is scanning.
+    /// Scan only needs Input. Output is checked when a batch starts.
     fn folders_ready(&self) -> bool {
-        Path::new(self.input.trim()).is_dir() && !self.output.trim().is_empty()
+        Path::new(self.input.trim()).is_dir()
+    }
+    fn inventory(&self) -> Option<&input::Inventory> {
+        self.inventory
+            .as_ref()
+            .and_then(|(source, inventory)| (source == self.input.trim()).then_some(inventory))
+    }
+    fn scan_input(&mut self) {
+        self.inventory = None;
+        self.send(Command::ScanInput(self.config().input));
+    }
+    fn extract_archives(&mut self) {
+        self.remembered.commit(self.setup(), Instant::now());
+        self.send(Command::ExtractArchives {
+            config: self.config(),
+            setup: ArchiveSetup {
+                archived_originals: self.archived_originals.trim().into(),
+                start_after_extract: self.start_after_extract,
+            },
+        });
+    }
+    fn start_batch(&mut self) {
+        self.remembered.commit(self.setup(), Instant::now());
+        self.send(Command::StartBatch(self.config()));
     }
     /// Progress of `job`, only while it is running.
     fn live_progress(&self, job: &Job) -> Option<VideoProgress> {
@@ -714,17 +753,25 @@ impl App {
                     self.notice = Some(("Scan cancelled. No conversion was started.".into(), false))
                 }
                 Event::Notice(message) => self.notice = Some((message, false)),
+                Event::InputScanned { inventory, prompt } => {
+                    self.archive_prompt = prompt && inventory.archive_sets > 0;
+                    self.inventory = Some((self.input.trim().to_owned(), inventory));
+                }
                 Event::Snapshot(batch) => {
                     if self.batch.as_ref().is_none_or(|s| s.id != batch.id) {
-                        self.input = batch.config.input.display().to_string();
-                        self.output = batch.config.output.display().to_string();
-                        self.preset = batch.config.preset.display().to_string();
-                        self.handbrake = batch.config.handbrake.display().to_string();
-                        self.sevenzip = batch.config.sevenzip.display().to_string();
-                        self.vault = batch.config.vault.display().to_string();
+                        self.inventory = None;
+                        self.input = display_path(&batch.config.input);
+                        self.output = display_path(&batch.config.output);
+                        self.preset = display_path(&batch.config.preset);
+                        self.handbrake = display_path(&batch.config.handbrake);
+                        self.sevenzip = display_path(&batch.config.sevenzip);
+                        self.vault = display_path(&batch.config.vault);
+                        if let Some(setup) = &batch.archive_setup {
+                            self.archived_originals = display_path(&setup.archived_originals);
+                            self.start_after_extract = setup.start_after_extract;
+                        }
                         self.vault_hint = None;
                         self.convert = batch.config.convert;
-                        self.auto_extract = batch.config.auto_extract;
                         self.quality = batch.config.quality;
                         [self.width, self.height] = batch.config.resolution;
                         self.flatten = batch.config.reorganize;
@@ -938,25 +985,36 @@ impl App {
                         ui.add_enabled_ui(enabled, |ui| {
                             full_card(ui, |ui| {
                                 section(ui, "Folders", "Choose where your media goes.");
+                                let default_archive =
+                                    input::default_archived_originals(Path::new(self.input.trim()));
+                                let follows_input = settings::override_of(
+                                    &self.archived_originals, &default_archive,
+                                ).is_none();
+                                let source_error = path_field(
+                                    ui, "Source folder", &mut self.input, PathPicker::Folder,
+                                );
+                                if follows_input {
+                                    self.archived_originals = display_path(
+                                        &input::default_archived_originals(Path::new(self.input.trim())),
+                                    );
+                                }
                                 let errors = [
-                                    path_field(
-                                        ui,
-                                        "Source folder",
-                                        &mut self.input,
-                                        PathPicker::Folder,
-                                    ),
+                                    source_error,
                                     path_field(
                                         ui,
                                         "Destination folder",
                                         &mut self.output,
                                         PathPicker::Folder,
                                     ),
+                                    path_field(
+                                        ui, "Archived originals", &mut self.archived_originals, PathPicker::Folder,
+                                    ),
                                 ];
                                 if let Some(error) = errors.into_iter().flatten().next() {
                                     self.notice = Some((error, true));
                                 }
                                 ui.label(
-                                    RichText::new("Original files stay untouched.")
+                                    RichText::new("After extraction, original archives move to Archived originals.")
                                         .size(12.0)
                                         .color(GREEN),
                                 );
@@ -965,22 +1023,16 @@ impl App {
                         ui.add_space(4.0);
                         full_card(ui, |ui| {
                             ui.add_enabled_ui(enabled, |ui| {
-                                section(ui, "Archives", "zip, 7z, rar and tar archives in the source.");
-                                check(ui, &mut self.auto_extract, "Auto-extract archives")
-                                    .on_hover_text(AUTO_EXTRACT_TIP);
+                                section(ui, "Archives", "Extract archives before starting a batch.");
+                                check(ui, &mut self.start_after_extract, "Start batch after extraction")
+                                    .on_hover_text(START_AFTER_EXTRACT_TIP);
                                 check_hint(
                                     ui,
-                                    if self.auto_extract {
-                                        "Each archive becomes a folder named after it."
-                                    } else {
-                                        "Archives are handled like any other file."
-                                    },
+                                    "Extracted folders are added to Input.",
                                 );
                             });
                             // Editable while a queue exists: add a password, then Retry failed.
-                            if self.auto_extract {
-                                self.vault_section(ui);
-                            }
+                            self.vault_section(ui);
                         });
                         ui.add_space(4.0);
                         ui.add_enabled_ui(enabled, |ui| {
@@ -1275,7 +1327,7 @@ impl App {
             });
         follow_open(ui, &header, &mut self.sections.shutdown);
     }
-    /// The password vault under the Auto-extract checkbox. Unlike the rest of the setup it is
+    /// The password vault under Archives. Unlike the rest of the setup it is
     /// editable while a queue exists, because adding a password and then Retry failed is how
     /// an encrypted archive gets extracted. The passwords never reach the UI: it shows a mask
     /// and a position per entry, read from the file each time it changes.
@@ -1550,6 +1602,10 @@ impl App {
                 let failed = self.batch.as_ref().map_or(0, Session::failed);
                 let retryable = self.batch.as_ref().map_or(0, Session::retryable);
                 let extracting = self.batch.as_ref().is_some_and(|s| s.extracting);
+                let extraction_only = self.batch.as_ref().is_some_and(|s| s.archive_setup.is_some());
+                let inventory_archives = self.can_edit()
+                    .then(|| self.inventory().map(|scan| scan.archive_sets))
+                    .flatten();
                 let not_set_up = self.not_set_up();
                 let failed_archives = self.batch.as_ref().map_or(0, |s| {
                     s.archives()
@@ -1574,19 +1630,23 @@ impl App {
                     (None, state) => match state {
                     Some(BatchState::Running) if extracting => (
                         "Extracting archives".into(),
-                        "The queue is planned once every archive is extracted. Pause waits for the current archive; Force stop discards it.".into(),
+                        "Pause waits for the current archive to finish.".into(),
                     ),
                     Some(BatchState::Paused) if extracting => (
                         "Extraction is paused".into(),
                         "Resume to extract the remaining archives, or edit the setup.".into(),
                     ),
-                    Some(BatchState::Ready | BatchState::Finished) if not_set_up > 0 => (
+                    Some(BatchState::Ready | BatchState::Finished) if not_set_up > 0 && inventory_archives.is_none() => (
                         if state == Some(BatchState::Ready) { "Review your queue" } else { "Batch finished" }.into(),
                         "Some files need a tool that is not set up. Set up tools, then Retry failed takes them; Start converts the rest.".into(),
                     ),
                     Some(BatchState::Ready) if failed_archives > 0 => (
                         "Review your queue".into(),
-                        "Some archives could not be extracted. Add missing passwords under Archive passwords, then Retry failed extracts them again; Start converts the rest.".into(),
+                        if extraction_only {
+                            "Resolve the archive errors, then select Retry failed. All archives must be handled before Start batch is available."
+                        } else {
+                            "Some archives could not be extracted. Add missing passwords under Archive passwords, then select Retry failed."
+                        }.into(),
                     ),
                     Some(BatchState::Finalizing) => (
                         "Finalizing output".into(),
@@ -1604,13 +1664,21 @@ impl App {
                         "Review your queue".into(),
                         "Check the destinations, then start your batch.".into(),
                     ),
-                    Some(BatchState::Finished) => (
+                    Some(BatchState::Finished) if inventory_archives.is_none() => (
                         "Batch finished".into(),
                         "Review the results below. Failed jobs can be retried.".into(),
                     ),
+                    _ if inventory_archives.is_some_and(|count| count > 0) => (
+                        "Archives need extraction".into(),
+                        "Extract the archives to Input before starting the batch.".into(),
+                    ),
+                    _ if inventory_archives == Some(0) => (
+                        "Input scanned".into(),
+                        "Start the batch when your Output folder and settings are ready.".into(),
+                    ),
                     _ if self.folders_ready() => (
                         "Ready to scan".into(),
-                        "Scan the source to preview the batch before converting.".into(),
+                        "Scan Input to list folders, archives and media.".into(),
                     ),
                     _ => (
                         "Ready when you are".into(),
@@ -1619,6 +1687,8 @@ impl App {
                     },
                 };
                 let status = match state {
+                    _ if inventory_archives.is_some_and(|count| count > 0) => AMBER,
+                    _ if inventory_archives == Some(0) => BLUE,
                     Some(state) => batch_label(state, extracting).1,
                     None if self.folders_ready() => BLUE,
                     None => MUTED,
@@ -1646,25 +1716,7 @@ impl App {
                         .on_hover_text(&hint);
                     });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let action = Primary::of(state, self.can_edit());
-                        let label = action.label();
-                        let clicked = tip(
-                            ui.add_enabled(action.enabled() && !self.pending, primary(label)),
-                            action.tooltip(),
-                        )
-                        .clicked();
-                        if clicked {
-                            match action {
-                                Primary::Scan => {
-                                    // A scan uses every sidebar value: remember them all.
-                                    self.remembered.commit(self.setup(), Instant::now());
-                                    self.send(Command::Plan(self.config()));
-                                }
-                                Primary::Start | Primary::Resume => self.send(Command::Resume),
-                                Primary::Pause => self.send(Command::Pause),
-                                Primary::Pausing | Primary::Wait => {}
-                            }
-                        }
+                        self.batch_workflow_buttons(ui, state, inventory_archives, extraction_only);
                         if matches!(state, Some(BatchState::Running | BatchState::Pausing))
                             && tip(
                                 ui.add_enabled(
@@ -1746,7 +1798,7 @@ impl App {
                             && let Err(error) = open_folder(&output)
                         {
                             self.notice =
-                                Some((format!("Cannot open {}: {error}", output.display()), true));
+                                Some((format!("Cannot open {}: {error}", display_path(&output)), true));
                         }
                         if self.can_edit()
                             && self.checkpoint.is_file()
@@ -1763,6 +1815,62 @@ impl App {
     }
     /// Force stop discards work, so it asks first, naming the file. The window is in-app,
     /// so conversion and repaints continue while it is open.
+    fn batch_workflow_buttons(
+        &mut self,
+        ui: &mut egui::Ui,
+        state: Option<BatchState>,
+        inventory_archives: Option<usize>,
+        extraction_only: bool,
+    ) {
+        if let Some(archive_count) = inventory_archives {
+            if archive_count > 0 {
+                if ui
+                    .add_enabled(
+                        !self.archived_originals.trim().is_empty(),
+                        primary("Extract archives"),
+                    )
+                    .on_disabled_hover_text("Choose an Archived originals folder.")
+                    .clicked()
+                {
+                    self.extract_archives();
+                }
+                ui.add_enabled(false, egui::Button::new("Start batch"))
+                    .on_disabled_hover_text("Extract all archives in Input first.");
+            } else if ui
+                .add_enabled(!self.output.trim().is_empty(), primary("Start batch"))
+                .on_disabled_hover_text("Choose an Output folder.")
+                .clicked()
+            {
+                self.start_batch();
+            }
+            if ui.button("Scan input").clicked() {
+                self.scan_input();
+            }
+            return;
+        }
+        if extraction_only && state == Some(BatchState::Ready) {
+            ui.add_enabled(false, primary("Start batch"))
+                .on_disabled_hover_text("Retry the failed archives first.");
+            return;
+        }
+        let action = Primary::of(state, self.can_edit());
+        let enabled =
+            action.enabled() && !self.pending && (action != Primary::Scan || self.folders_ready());
+        if tip(
+            ui.add_enabled(enabled, primary(action.label())),
+            action.tooltip(),
+        )
+        .clicked()
+        {
+            match action {
+                Primary::Scan => self.scan_input(),
+                Primary::Start | Primary::Resume => self.send(Command::Resume),
+                Primary::Pause => self.send(Command::Pause),
+                Primary::Pausing | Primary::Wait => {}
+            }
+        }
+    }
+
     fn force_stop_prompt(&mut self, ctx: &egui::Context) {
         let Some(asked) = self.force_stop.clone() else {
             return;
@@ -1849,22 +1957,39 @@ impl App {
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(BG).inner_margin(24))
             .show(ctx, |ui| {
+                let inventory = self.can_edit().then(|| self.inventory()).flatten();
+                let extracting = self.batch.as_ref().is_some_and(|s| s.extracting);
                 ui.horizontal(|ui| {
                     ui.vertical(|ui| {
-                        ui.heading("Conversion queue");
+                        ui.heading(if inventory.is_some() {
+                            "Input inventory"
+                        } else if extracting {
+                            "Archive extraction"
+                        } else {
+                            "Conversion queue"
+                        });
                         ui.label(
-                            RichText::new("Every file, destination, and result in one place.")
-                                .color(MUTED)
-                                .size(13.0),
+                            RichText::new(if inventory.is_some() {
+                                "Files and folders currently in Input."
+                            } else if extracting {
+                                "Follow each archive and open it for destination or error details."
+                            } else {
+                                "Every file, destination, and result in one place."
+                            })
+                            .color(MUTED)
+                            .size(13.0),
                         );
                     });
                 });
                 ui.add_space(12.0);
+                if let Some(inventory) = inventory {
+                    Self::inventory_summary(ui, inventory);
+                    return;
+                }
                 let total = self.batch.as_ref().map_or(0, |s| s.jobs.len());
                 let failed = self.batch.as_ref().map_or(0, Session::failed);
                 // The summary counts archives while they are extracted and files after that;
                 // a failed archive needs attention either way.
-                let extracting = self.batch.as_ref().is_some_and(|s| s.extracting);
                 let counted = |state: Option<&JobState>| {
                     self.batch.as_ref().map_or(0, |s| {
                         s.jobs
@@ -1934,11 +2059,8 @@ impl App {
                         let skipped = self.batch.as_ref().map_or(&[][..], |s| &s.skipped[..]);
                         ui.label(RichText::new(text).size(12.0).color(MUTED));
                         if let Some(note) = skipped_note(skipped) {
-                            let paths: Vec<_> = skipped
-                                .iter()
-                                .take(20)
-                                .map(|p| p.display().to_string())
-                                .collect();
+                            let paths: Vec<_> =
+                                skipped.iter().take(20).map(|p| display_path(p)).collect();
                             ui.label(RichText::new(format!("· {note}")).size(12.0).color(MUTED))
                                 .on_hover_text(format!(
                                     "Not copied:\n{}{}",
@@ -1988,7 +2110,7 @@ impl App {
                                     .collect::<Vec<_>>()
                                     .join("\n")
                             } else {
-                                job.input.display().to_string()
+                                display_path(&job.input)
                             };
                             // Leave room for Show current right after the text.
                             let width = (ui.available_width() - 120.0).max(60.0);
@@ -2021,19 +2143,26 @@ impl App {
                     ui.add_space(8.0);
                 }
                 // Global counts, whichever group is open.
-                let tabs = [
-                    (Filter::All, "All files"),
-                    (Filter::Images, "Images"),
-                    (Filter::Videos, "Videos"),
-                    (Filter::Failed, "Failed"),
-                ]
-                .map(|(filter, name)| (filter, name, self.overview.total(filter)));
+                let tabs: &[(Filter, &str)] = if extracting {
+                    if matches!(self.filter, Filter::Images | Filter::Videos) {
+                        self.filter = Filter::All;
+                    }
+                    &[(Filter::All, "All archives"), (Filter::Failed, "Failed")]
+                } else {
+                    &[
+                        (Filter::All, "All files"),
+                        (Filter::Images, "Images"),
+                        (Filter::Videos, "Videos"),
+                        (Filter::Failed, "Failed"),
+                    ]
+                };
                 card().show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     // Fill the rest of the panel instead of leaving a dead band below the card.
                     ui.set_min_height(ui.available_height());
                     ui.horizontal(|ui| {
-                        for (filter, name, n) in tabs {
+                        for &(filter, name) in tabs {
+                            let n = self.overview.total(filter);
                             let mut text = egui::text::LayoutJob::default();
                             RichText::new(format!("{name}  ")).append_to(
                                 &mut text,
@@ -2068,6 +2197,90 @@ impl App {
                 });
             });
     }
+    fn inventory_summary(ui: &mut egui::Ui, inventory: &input::Inventory) {
+        ui.columns(4, |cols| {
+            metric(
+                &mut cols[0],
+                "ARCHIVE SETS",
+                inventory.archive_sets,
+                if inventory.archive_sets > 0 {
+                    AMBER
+                } else {
+                    MUTED
+                },
+            );
+            metric(
+                &mut cols[1],
+                "TOP-LEVEL FOLDERS",
+                inventory.top_level_folders,
+                BLUE,
+            );
+            metric(&mut cols[2], "IMAGES", inventory.images, BLUE);
+            metric(&mut cols[3], "VIDEOS", inventory.videos, BLUE);
+        });
+        ui.add_space(8.0);
+        ui.label(
+            RichText::new(format!(
+                "Images {} · Videos {}",
+                archive::size(inventory.image_bytes),
+                archive::size(inventory.video_bytes),
+            ))
+            .color(MUTED),
+        );
+        if inventory.archive_sets > 0 {
+            ui.label(
+                RichText::new("Media inside archives will be counted after extraction.")
+                    .color(AMBER),
+            );
+        }
+        ui.separator();
+        let row_height = ui.text_style_height(&egui::TextStyle::Body);
+        egui::ScrollArea::vertical()
+            .id_salt("input_inventory")
+            .show_rows(ui, row_height, inventory.entries.len(), |ui, rows| {
+                for path in &inventory.entries[rows] {
+                    let text = display_path(path);
+                    ui.add(egui::Label::new(&text).truncate())
+                        .on_hover_text(&text);
+                }
+            });
+    }
+
+    fn archive_prompt(&mut self, ctx: &egui::Context) {
+        if !self.archive_prompt {
+            return;
+        }
+        let Some(count) = self.inventory().map(|inventory| inventory.archive_sets) else {
+            self.archive_prompt = false;
+            return;
+        };
+        let mut choice = None;
+        let modal = egui::Modal::new(egui::Id::new("archives_detected"))
+            .frame(card().inner_margin(20))
+            .show(ctx, |ui| {
+                ui.set_width(440.0);
+                ui.label(RichText::new(format!("Archive sets found in Input: {count}")).size(16.0).strong());
+                ui.label("Extract the archives before starting the batch. The extracted folders stay in Input and the original archives move to Archived originals.");
+                check(ui, &mut self.start_after_extract, "Start batch after extraction")
+                    .on_hover_text(START_AFTER_EXTRACT_TIP);
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Later").clicked() {
+                        choice = Some(false);
+                    }
+                    if ui.add_enabled(!self.archived_originals.trim().is_empty(), primary("Extract archives")).clicked() {
+                        choice = Some(true);
+                    }
+                });
+            });
+        if choice.is_some() || modal.should_close() {
+            self.archive_prompt = false;
+        }
+        if choice == Some(true) {
+            self.extract_archives();
+        }
+    }
+
     fn empty_state(&mut self, ui: &mut egui::Ui) {
         let ready = self.folders_ready();
         let missing_source =
@@ -2096,7 +2309,7 @@ impl App {
                 let (title, hint) = if ready {
                     (
                         "Folders are set",
-                        "Scan the source to preview every file before anything converts.",
+                        "Scan Input to list folders, archives and media.",
                     )
                 } else if missing_source {
                     (
@@ -2119,8 +2332,8 @@ impl App {
                 if ready {
                     ui.add_space(16.0);
                     let enabled = self.can_edit() && !self.pending;
-                    if ui.add_enabled(enabled, primary("Scan folders")).clicked() {
-                        self.send(Command::Plan(self.config()));
+                    if ui.add_enabled(enabled, primary("Scan input")).clicked() {
+                        self.scan_input();
                     }
                 }
                 ui.add_space(20.0);
@@ -2179,15 +2392,27 @@ impl App {
         let overview = &self.overview;
         let activity = &self.activity;
         let filter = self.filter;
+        let heading = if batch.extracting {
+            "Archives"
+        } else {
+            "All folders"
+        };
         let Some(open) = self.nav.current().and_then(|key| overview.find(key)) else {
             let shown = overview.groups.iter().filter(|g| g.visible(filter)).count();
             ui.horizontal(|ui| {
-                ui.label(RichText::new("All folders").strong());
+                ui.label(RichText::new(heading).strong());
                 ui.label(
-                    RichText::new(format!(
-                        "{shown} {} · open one to see its files",
-                        if shown == 1 { "group" } else { "groups" }
-                    ))
+                    RichText::new(if batch.extracting {
+                        format!(
+                            "{shown} {}",
+                            if shown == 1 { "archive" } else { "archives" }
+                        )
+                    } else {
+                        format!(
+                            "{shown} {} · open one to see its files",
+                            if shown == 1 { "group" } else { "groups" }
+                        )
+                    })
                     .size(12.0)
                     .color(MUTED),
                 );
@@ -2207,9 +2432,11 @@ impl App {
             ui.add_space(8.0);
             ui.separator();
             ui.label(
-                RichText::new(
-                    "Open a folder to see its files. Select a file there for its full destination or error details.",
-                )
+                RichText::new(if batch.extracting {
+                    "Open an archive and select it to see its details."
+                } else {
+                    "Open a folder to see its files. Select a file there for its full destination or error details."
+                })
                 .size(12.0)
                 .color(MUTED),
             );
@@ -2222,10 +2449,11 @@ impl App {
         let extracting = group.archive.and_then(|i| live_fraction(batch, live, i));
         let mut back = false;
         ui.horizontal(|ui| {
-            let crumb = egui::Button::new(RichText::new("‹ All folders").color(BLUE)).frame(false);
+            let crumb =
+                egui::Button::new(RichText::new(format!("‹ {heading}")).color(BLUE)).frame(false);
             if ui
                 .add(crumb)
-                .on_hover_text("Back to all folders (Esc or the mouse back button)")
+                .on_hover_text("Back to the list (Esc or the mouse back button)")
                 .clicked()
             {
                 back = true;
@@ -2336,7 +2564,7 @@ impl App {
                                         )
                                         .truncate(),
                                     )
-                                    .on_hover_text(job.input.display().to_string());
+                                    .on_hover_text(display_path(&job.input));
                                     ui.add(
                                         egui::Label::new(
                                             RichText::new(destination_line(job))
@@ -2345,7 +2573,7 @@ impl App {
                                         )
                                         .truncate(),
                                     )
-                                    .on_hover_text(job.output.display().to_string());
+                                    .on_hover_text(display_path(&job.output));
                                 },
                             );
                             // Every file in flight turns, and the last one between two files.
@@ -2395,8 +2623,8 @@ impl App {
                 .and_then(|id| batch.jobs.iter().find(|a| a.id == id));
             let (from, to) = match (job.kind, origin) {
                 (Kind::Archive, _) => (
-                    format!("Archive  {}", job.input.display()),
-                    format!("Into       {}", job.output.display()),
+                    format!("Archive  {}", display_path(&job.input)),
+                    format!("Into       {}", display_path(&job.output)),
                 ),
                 // Name the archive and the path inside it, not the workspace folder.
                 (_, Some(archive)) => (
@@ -2408,17 +2636,17 @@ impl App {
                             .unwrap_or(&job.input)
                             .display()
                     ),
-                    format!("To       {}", job.output.display()),
+                    format!("To       {}", display_path(&job.output)),
                 ),
                 _ => (
-                    format!("From  {}", job.input.display()),
-                    format!("To       {}", job.output.display()),
+                    format!("From  {}", display_path(&job.input)),
+                    format!("To       {}", display_path(&job.output)),
                 ),
             };
             ui.add(egui::Label::new(from).truncate())
-                .on_hover_text(job.input.display().to_string());
+                .on_hover_text(display_path(&job.input));
             ui.add(egui::Label::new(to).truncate())
-                .on_hover_text(job.output.display().to_string());
+                .on_hover_text(display_path(&job.output));
             if !job.volumes.is_empty() {
                 let names: Vec<_> = std::iter::once(&job.input)
                     .chain(&job.volumes)
@@ -2494,6 +2722,7 @@ impl eframe::App for App {
         // Esc and the mouse back button leave an open group, unless a dialog or a text
         // field has them (checked before this frame's widgets take the key).
         let dialog = self.force_stop.is_some()
+            || self.archive_prompt
             || self.vault_add.is_some()
             || self.vault_remove.is_some()
             || self.tools.open
@@ -2510,6 +2739,7 @@ impl eframe::App for App {
         self.actions(ctx);
         self.settings(ctx);
         self.workspace(ctx);
+        self.archive_prompt(ctx);
         self.force_stop_prompt(ctx);
         self.vault_prompts(ctx);
         self.tools_prompt(ctx);
@@ -2755,7 +2985,7 @@ const VAULT_NEW_HINT: &str =
     "Not created yet. Adding a password creates it, starting from an empty list.";
 const VAULT_SHARE_HINT: &str =
     r"To share the Python app's vault, choose its config\archive_passwords.json.";
-const AUTO_EXTRACT_TIP: &str = "Before planning, extract each archive directly in the source folder (not in subfolders) into the temporary workspace. Its files go to a folder named after the archive, which counts as a parent album for Re-organize and Rename; the archive itself is not copied. Needs 7-Zip. Encrypted archives are tried without a password, then with each password under Archive passwords.";
+const START_AFTER_EXTRACT_TIP: &str = "After every archive in Input has been extracted and moved, start the batch with the selected conversion settings.";
 
 const PARALLEL_TIP: &str = "How many images (or copies, with Convert off) are converted at the same time. Auto starts as many as the processors allow, takes fewer while other programs are busy or memory runs low, and more again afterwards. Running files are never stopped for this. Videos and archives always run one at a time. 1 converts one file after the other.";
 
@@ -2853,8 +3083,8 @@ impl Primary {
     /// when it changes. What Pausing waits for is in the status line (`pausing_text`).
     fn label(self) -> &'static str {
         match self {
-            Self::Scan => "Scan folders",
-            Self::Start => "▶ Start",
+            Self::Scan => "Scan input",
+            Self::Start => "▶ Start batch",
             Self::Resume => "▶ Resume",
             Self::Pause => "⏸ Pause",
             Self::Pausing => "⏸ Pausing…",
@@ -2863,7 +3093,7 @@ impl Primary {
     }
     fn tooltip(self) -> &'static str {
         match self {
-            Self::Scan => "Preview the batch from the source folder. Nothing is converted yet.",
+            Self::Scan => "List files in Input without extracting or converting.",
             Self::Start => "Start converting the queue.",
             Self::Resume => "Continue with the next pending file.",
             Self::Pause => "Pause after the files in progress finish. Nothing is lost.",
@@ -3048,6 +3278,8 @@ enum PathPicker {
 fn open_folder(path: &Path) -> std::io::Result<()> {
     #[cfg(windows)]
     let program = "explorer.exe";
+    #[cfg(windows)]
+    let path = display_path(path);
     #[cfg(not(windows))]
     let program = "xdg-open";
     std::process::Command::new(program)
@@ -3115,7 +3347,7 @@ fn path_field_named(
                 if open.clicked()
                     && let Err(e) = open_folder(folder)
                 {
-                    error = Some(format!("Cannot open {}: {e}", folder.display()));
+                    error = Some(format!("Cannot open {}: {e}", display_path(folder)));
                 }
             }
             let browse = ui.add(egui::Button::new("Browse").min_size(Vec2::new(64.0, 34.0)));
@@ -3154,7 +3386,7 @@ fn path_field_named(
                     PathPicker::Vault => dialog.add_filter("Password vault", &["json"]).pick_file(),
                 };
                 if let Some(path) = selected {
-                    *value = path.display().to_string();
+                    *value = display_path(&path);
                 }
             }
         },
@@ -3359,7 +3591,12 @@ fn group_list(ui: &mut egui::Ui, shown: &Shown, height: f32) -> Option<groups::K
         .collect();
     if rows.is_empty() {
         ui.add_space(30.0);
-        ui.label(RichText::new("No folders in this view.").color(MUTED));
+        let text = if batch.extracting {
+            "No archives in this view."
+        } else {
+            "No folders in this view."
+        };
+        ui.label(RichText::new(text).color(MUTED));
         ui.add_space(30.0);
         return None;
     }
@@ -3726,25 +3963,26 @@ mod tests {
             folders: Vec::new(),
             skipped: Vec::new(),
             extracting: false,
+            archive_setup: None,
         }
     }
 
     #[test]
     fn primary_button_per_state() {
         let cases = [
-            (None, true, Primary::Scan, "Scan folders", true),
+            (None, true, Primary::Scan, "Scan input", true),
             (
                 Some(BatchState::Finished),
                 true,
                 Primary::Scan,
-                "Scan folders",
+                "Scan input",
                 true,
             ),
             (
                 Some(BatchState::Ready),
                 false,
                 Primary::Start,
-                "▶ Start",
+                "▶ Start batch",
                 true,
             ),
             (

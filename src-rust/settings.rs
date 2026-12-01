@@ -96,8 +96,11 @@ pub struct Setup {
     pub input: Option<PathBuf>,
     /// The last destination folder; `None` is the default, as for `input`.
     pub output: Option<PathBuf>,
+    /// Uses a sibling of Input when no custom archive folder is chosen.
+    pub archived_originals: Option<PathBuf>,
     pub convert: bool,
     pub auto_extract: bool,
+    pub start_after_extract: bool,
     pub quality: u8,
     pub resolution: [u32; 2],
     /// A video preset other than the default one; `None` uses the default.
@@ -120,9 +123,11 @@ impl Default for Setup {
         Self {
             input: None,
             output: None,
+            archived_originals: None,
             convert: true,
             // On for a fresh setup, as in the legacy app.
             auto_extract: true,
+            start_after_extract: false,
             quality: 85,
             resolution: [2000, 2000],
             preset: None,
@@ -581,8 +586,10 @@ impl Remembered {
         }
         take!(input);
         take!(output);
+        take!(archived_originals);
         take!(convert);
         take!(auto_extract);
+        take!(start_after_extract);
         take!(quality);
         take!(resolution);
         take!(preset);
@@ -752,8 +759,10 @@ mod tests {
             setup: Setup {
                 input: Some(root.join("photos in")),
                 output: Some(root.join("photos out")),
+                archived_originals: Some(root.join("processed archives")),
                 convert: false,
                 auto_extract: false,
+                start_after_extract: true,
                 quality: 72,
                 resolution: [3000, 1500],
                 preset: Some(root.join("my preset.json")),

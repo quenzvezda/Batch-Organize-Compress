@@ -22,7 +22,7 @@ fn syntax(path: &Path, label: &str) -> Result<()> {
     ensure!(
         path.is_absolute(),
         "{label} path must be absolute, including a drive or network share: {}",
-        path.display()
+        display(path)
     );
     ensure!(
         !path.components().any(|p| matches!(p, Component::ParentDir)),
@@ -69,7 +69,7 @@ pub fn check_name(name: &str, label: &str) -> Result<()> {
     Ok(())
 }
 
-fn resolve_output(path: &Path) -> Result<(PathBuf, bool)> {
+fn resolve_folder(path: &Path, label: &str) -> Result<(PathBuf, bool)> {
     let mut tail = Vec::new();
     let mut ancestor = path;
     loop {
@@ -77,12 +77,12 @@ fn resolve_output(path: &Path) -> Result<(PathBuf, bool)> {
             Ok(meta) => {
                 ensure!(
                     meta.is_dir(),
-                    "Output path or one of its parent components is a file: {}",
-                    ancestor.display()
+                    "{label} path or one of its parent components is a file: {}",
+                    display(ancestor)
                 );
                 let mut resolved = ancestor
                     .canonicalize()
-                    .context("Cannot resolve output folder")?;
+                    .with_context(|| format!("Cannot resolve {label} folder"))?;
                 for name in tail.iter().rev() {
                     resolved.push(name);
                 }
@@ -91,43 +91,61 @@ fn resolve_output(path: &Path) -> Result<(PathBuf, bool)> {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 ensure!(
                     fs::symlink_metadata(ancestor).is_err(),
-                    "Output path contains a broken link: {}",
-                    ancestor.display()
+                    "{label} path contains a broken link: {}",
+                    display(ancestor)
                 );
                 let name = ancestor.file_name().with_context(|| {
                     format!(
-                        "Output drive or network share does not exist or is unavailable: {}",
-                        path.display()
+                        "{label} drive or network share does not exist or is unavailable: {}",
+                        display(path)
                     )
                 })?;
                 tail.push(name.to_os_string());
                 ancestor = ancestor
                     .parent()
-                    .context("Output drive or network share is unavailable")?;
+                    .with_context(|| format!("{label} drive or network share is unavailable"))?;
             }
             Err(error) => {
                 return Err(error).with_context(|| {
-                    format!("Cannot access output folder: {}", ancestor.display())
+                    format!("Cannot access {label} folder: {}", display(ancestor))
                 });
             }
         }
     }
 }
 
-pub fn inspect(config: &Config) -> Result<Review> {
-    syntax(&config.input, "Input")?;
-    syntax(&config.output, "Output")?;
-    let input = config.input.canonicalize().with_context(|| {
+pub fn input_folder(path: &Path) -> Result<PathBuf> {
+    syntax(path, "Input")?;
+    let input = path.canonicalize().with_context(|| {
         format!(
             "Input folder does not exist or cannot be accessed: {}. Select an existing folder.",
-            config.input.display()
+            display(path)
         )
     })?;
     ensure!(
         input.is_dir(),
         "Input path is a file. Select a folder instead."
     );
-    let (output, missing_output) = resolve_output(&config.output)?;
+    Ok(input)
+}
+
+pub fn inspect_archived_originals(path: &Path, input: &Path, output: &Path) -> Result<PathBuf> {
+    syntax(path, "Archived originals")?;
+    let (archived, _) = resolve_folder(path, "Archived originals")?;
+    ensure!(
+        [input, output]
+            .iter()
+            .filter(|root| !root.as_os_str().is_empty())
+            .all(|root| !archived.starts_with(root) && !root.starts_with(&archived)),
+        "Archived originals must be separate from Input and Output. None of the folders may contain another."
+    );
+    Ok(archived)
+}
+
+pub fn inspect(config: &Config) -> Result<Review> {
+    let input = input_folder(&config.input)?;
+    syntax(&config.output, "Output")?;
+    let (output, missing_output) = resolve_folder(&config.output, "Output")?;
     ensure!(
         !output.starts_with(&input) && !input.starts_with(&output),
         "Input and output must be separate folders. Neither folder may contain the other (including linked folders)."
@@ -145,22 +163,39 @@ pub fn inspect(config: &Config) -> Result<Review> {
     })
 }
 
+/// Extraction can be done before the user has chosen an Output folder.
+pub fn inspect_extraction(config: &Config) -> Result<Review> {
+    if config.output.as_os_str().is_empty() {
+        return Ok(Review {
+            input: input_folder(&config.input)?,
+            output: Default::default(),
+            missing_output: false,
+            nonempty_output: false,
+        });
+    }
+    inspect(config)
+}
+
 impl Review {
     pub fn warning(&self) -> Option<(&'static str, String)> {
+        self.warning_for("continue scanning")
+    }
+
+    pub fn warning_for(&self, action: &str) -> Option<(&'static str, String)> {
         if self.missing_output {
             Some((
                 "Create output folder?",
                 format!(
-                    "The output folder does not exist:\n\n{}\n\nCreate this folder and continue scanning?\n\nChoose No to cancel. No conversion will start.",
-                    self.output.display()
+                    "The output folder does not exist:\n\n{}\n\nCreate this folder and {action}?\n\nChoose No to cancel.",
+                    display(&self.output)
                 ),
             ))
         } else if self.nonempty_output {
             Some((
                 "Output folder is not empty",
                 format!(
-                    "The output folder already contains files or folders:\n\n{}\n\nContinue using this folder? Existing files will not be overwritten or deleted. If any planned destination conflicts with an existing file or folder, the scan will be rejected.\n\nChoose No to cancel.",
-                    self.output.display()
+                    "The output folder already contains files or folders:\n\n{}\n\nContinue using this folder? Existing files will not be overwritten or deleted. Any conflicting destination will stop the batch from starting.\n\nChoose No to cancel.",
+                    display(&self.output)
                 ),
             ))
         } else {
@@ -185,11 +220,25 @@ impl Review {
     }
 }
 
+/// Display an ordinary DOS or UNC path while keeping the canonical PathBuf for I/O.
+pub fn display(path: &Path) -> String {
+    let text = path.to_string_lossy();
+    if let Some(share) = text.strip_prefix(r"\\?\UNC\") {
+        return format!(r"\\{share}");
+    }
+    if let Some(drive) = text.strip_prefix(r"\\?\")
+        && drive.as_bytes().get(1) == Some(&b':')
+    {
+        return drive.to_owned();
+    }
+    text.into_owned()
+}
+
 pub fn check_destination(output: &Path, destination: &Path) -> Result<()> {
     ensure!(
         !destination.try_exists()? && fs::symlink_metadata(destination).is_err(),
         "Output destination already exists (file or folder): {}. Nothing will be overwritten.",
-        destination.display()
+        display(destination)
     );
     check_parents(output, destination)
 }
@@ -203,12 +252,12 @@ pub fn check_folder(output: &Path, folder: &Path) -> Result<()> {
     ensure!(
         folder.is_dir(),
         "An output folder is blocked by an existing file: {}",
-        folder.display()
+        display(folder)
     );
     ensure!(
         folder.canonicalize()?.starts_with(output),
         "An output subfolder link points outside the output folder: {}",
-        folder.display()
+        display(folder)
     );
     Ok(())
 }
@@ -224,17 +273,17 @@ fn check_parents(output: &Path, destination: &Path) -> Result<()> {
             ensure!(
                 path.is_dir(),
                 "An output subfolder is blocked by an existing file: {}",
-                path.display()
+                display(path)
             );
             ensure!(
                 path.canonicalize()?.starts_with(output),
                 "An output subfolder link points outside the output folder: {}",
-                path.display()
+                display(path)
             );
             break;
         }
         if fs::symlink_metadata(path).is_ok() {
-            bail!("An output subfolder is a broken link: {}", path.display());
+            bail!("An output subfolder is a broken link: {}", display(path));
         }
         parent = path.parent();
     }
@@ -244,6 +293,18 @@ fn check_parents(output: &Path, destination: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn display_removes_only_windows_drive_and_unc_prefixes() {
+        let cases = [
+            (r"\\?\E:\Batch Mover\input", r"E:\Batch Mover\input"),
+            (r"\\?\UNC\server\share\input", r"\\server\share\input"),
+            (r"\\?\Volume{abc}\input", r"\\?\Volume{abc}\input"),
+            (r"E:\input", r"E:\input"),
+        ];
+        for (path, expected) in cases {
+            assert_eq!(display(Path::new(path)), expected);
+        }
+    }
     fn config(root: &Path) -> Config {
         Config {
             input: root.join("input"),

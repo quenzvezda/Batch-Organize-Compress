@@ -333,6 +333,14 @@ pub struct Session {
     /// Ready. Absent from older sessions, which never extract.
     #[serde(default)]
     pub extracting: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archive_setup: Option<ArchiveSetup>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ArchiveSetup {
+    pub archived_originals: PathBuf,
+    pub start_after_extract: bool,
 }
 
 impl Session {

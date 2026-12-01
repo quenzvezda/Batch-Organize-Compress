@@ -17,7 +17,7 @@ An application for batch organizing, renaming, and converting image and video fi
 - **File organization** — Group files into a cleaner folder structure
 - **File renaming** — Batch rename files following a specific pattern
 - **File conversion** — Convert images & videos with adjustable quality and resolution
-- **Auto-Extract Archives** – Automatically extracts ZIP, 7z, RAR and tar archives before processing. Supports encrypted archives via a configurable password vault.
+- **Archive extraction** – Scan Input to list files and archive sets. Use Extract archives to add the extracted folders to Input and move the original volumes to Archived originals. Start the batch manually or enable Start batch after extraction. Encrypted archives can use the password vault.
 - **Audio notification** — Play a sound when processing is complete (optional)
 - **Auto shutdown** — Automatically shut down the computer after processing (optional)
 

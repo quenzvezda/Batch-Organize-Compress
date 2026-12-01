@@ -3,7 +3,7 @@
 //! from it, which land in the first-level folder reserved for it at the scan), and the files
 //! directly in the source root form "Root files". Built once per snapshot, so the queue
 //! panel draws thousands of files without walking the session per row and frame.
-use crate::model::*;
+use crate::{model::*, paths::display};
 use std::{cmp::Ordering, path::Path};
 
 /// The queue tabs. In the overview they decide which groups appear and what they count; in a
@@ -301,11 +301,16 @@ impl Overview {
     }
 }
 
-/// The group of a job by its output: the first folder below the output root, or the root
-/// files when the output lies directly in the output root. An archive job's output is its
-/// folder. (A file extracted from an archive takes its archive's key, see `Overview::new`;
-/// it lands in that folder anyway.)
+/// Standalone extractions each get their own folder relative to Input. Conversion jobs
+/// are grouped under the first folder below Output, or under Root files.
 fn key(s: &Session, job: &Job) -> Key {
+    if job.kind == Kind::Archive && s.archive_setup.is_some() {
+        let relative = job
+            .output
+            .strip_prefix(&s.config.input)
+            .unwrap_or_else(|_| Path::new(job.output.file_name().unwrap_or_default()));
+        return Key::Folder(relative.to_string_lossy().into_owned());
+    }
     let relative = job
         .output
         .strip_prefix(&s.config.output)
@@ -334,6 +339,11 @@ fn compare(a: &Key, b: &Key) -> Ordering {
 /// `→ Album A 1..100.jpg`, plus how many keep their names in subfolders. Without Rename, and
 /// for the root files, it is the destination folder.
 fn preview(s: &Session, group: &Group) -> String {
+    if s.archive_setup.is_some()
+        && let Some(index) = group.archive
+    {
+        return format!("→ {}", display(&s.jobs[index].output));
+    }
     let output = &s.config.output;
     let folder = match &group.key {
         Key::Root => output.clone(),
@@ -382,14 +392,6 @@ fn preview(s: &Session, group: &Group) -> String {
         text.push_str(&format!(" · {nested} in subfolders keep their names"));
     }
     text
-}
-
-/// A path as the queue shows it, without the `\\?\` prefix of an extended-length path.
-fn display(path: &Path) -> String {
-    let text = path.display().to_string();
-    text.strip_prefix(r"\\?\")
-        .map(str::to_owned)
-        .unwrap_or(text)
 }
 
 /// The work the queue shows as in progress: the active group rows, their chips, the
@@ -624,6 +626,7 @@ mod tests {
             folders: Vec::new(),
             skipped: Vec::new(),
             extracting: false,
+            archive_setup: None,
         }
     }
     fn archive(folder: &str, state: JobState) -> Job {
@@ -744,6 +747,35 @@ mod tests {
         s.jobs[2].state = Running;
         s.state = BatchState::Running;
         assert_eq!(status(&s)[0], Status::Copying);
+    }
+
+    #[test]
+    fn standalone_extraction_groups_archives_by_their_distinct_input_destinations() {
+        let mut finished = archive("Album 2", Completed);
+        finished.output = PathBuf::from("C:/in/Album 2");
+        let mut active = archive("Album 2", Running);
+        active.input = PathBuf::from("C:/in/nested/Album 2.rar");
+        active.output = PathBuf::from("C:/in/nested/Album 2");
+        let mut failed = archive("Album 10", Failed("broken".into()));
+        failed.output = PathBuf::from("C:/in/Album 10");
+        let mut s = session(vec![finished, active, failed], false);
+        s.extracting = true;
+        s.archive_setup = Some(ArchiveSetup {
+            archived_originals: "C:/archived-originals".into(),
+            start_after_extract: false,
+        });
+
+        let o = Overview::new(&s);
+        assert_eq!(
+            names(&o, Filter::All),
+            ["Album 2", "Album 10", "nested/Album 2"]
+        );
+        assert_eq!(names(&o, Filter::Failed), ["Album 10"]);
+        assert_eq!(o.running, [(1, 2)]);
+        assert_eq!(o.groups[0].status(&s, Filter::All), Status::Extracted);
+        assert_eq!(o.groups[2].status(&s, Filter::All), Status::Extracting);
+        assert_eq!(o.groups[2].jobs, [1]);
+        assert_eq!(o.groups[2].preview, "→ C:/in/nested/Album 2");
     }
 
     #[test]

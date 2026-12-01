@@ -113,6 +113,7 @@ pub fn plan(mut config: Config) -> Result<Session> {
         folders: Vec::new(),
         skipped: Vec::new(),
         extracting: !found.is_empty(),
+        archive_setup: None,
     };
     for archive in &found {
         let job = archive_job(&session, archive)?;
@@ -120,6 +121,58 @@ pub fn plan(mut config: Config) -> Result<Session> {
     }
     if !session.extracting {
         plan_files(&session)?.apply(&mut session);
+    }
+    Ok(session)
+}
+
+pub fn plan_extraction(
+    mut config: Config,
+    mut setup: ArchiveSetup,
+    review: paths::Review,
+    found: &[archive::Found],
+) -> Result<Session> {
+    ensure!(
+        !found.is_empty(),
+        "Scan Input for archives before extracting."
+    );
+    setup.archived_originals = paths::inspect_archived_originals(
+        &setup.archived_originals,
+        &review.input,
+        &review.output,
+    )?;
+    config.input = review.input;
+    config.output = review.output;
+    config.auto_extract = false;
+    let mut session = Session {
+        version: 2,
+        id: Uuid::new_v4(),
+        config,
+        state: BatchState::Running,
+        jobs: Vec::with_capacity(found.len()),
+        completion_notified: false,
+        folders: Vec::new(),
+        skipped: Vec::new(),
+        extracting: true,
+        archive_setup: Some(setup),
+    };
+    let workspace = workspace::session_root(&session);
+    let archived = &session.archive_setup.as_ref().unwrap().archived_originals;
+    ensure!(
+        [&session.config.input, &session.config.output, archived]
+            .into_iter()
+            .filter(|path| !path.as_os_str().is_empty())
+            .all(|path| !workspace.starts_with(path) && !path.starts_with(&workspace)),
+        "Input, Output and Archived originals cannot overlap the extraction workspace"
+    );
+    for group in found.chunk_by(|left, right| left.path.parent() == right.path.parent()) {
+        archive::check_names(
+            group[0].path.parent().context("Missing archive folder")?,
+            group,
+        )?;
+        for archive in group {
+            let job = archive_job(&session, archive)?;
+            session.jobs.push(job);
+        }
     }
     Ok(session)
 }
@@ -135,8 +188,16 @@ fn archive_job(s: &Session, found: &archive::Found) -> Result<Job> {
     Ok(Job {
         id,
         input: found.path.clone(),
-        output: s.config.output.join(&found.name),
-        staging: workspace::job_path(&s.config.output, s.id, id, Kind::Archive, s.version),
+        output: if s.archive_setup.is_some() {
+            found
+                .path
+                .parent()
+                .context("Missing archive folder")?
+                .join(&found.name)
+        } else {
+            s.config.output.join(&found.name)
+        },
+        staging: workspace::job_path(workspace::anchor(s), s.id, id, Kind::Archive, s.version),
         kind: Kind::Archive,
         state: match &missing {
             Some(message) => JobState::Failed(message.clone()),

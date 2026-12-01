@@ -29,6 +29,12 @@ use std::{
 
 pub enum Command {
     Plan(Config),
+    ScanInput(PathBuf),
+    ExtractArchives {
+        config: Config,
+        setup: ArchiveSetup,
+    },
+    StartBatch(Config),
     ConfirmPlan {
         request_id: uuid::Uuid,
         accepted: bool,
@@ -79,6 +85,9 @@ impl Command {
     fn name(&self) -> &'static str {
         match self {
             Self::Plan(_) => "plan",
+            Self::ScanInput(_) => "scan_input",
+            Self::ExtractArchives { .. } => "extract_archives",
+            Self::StartBatch(_) => "start_batch",
             Self::ConfirmPlan { .. } => "confirm_plan",
             Self::AnswerTools { .. } => "answer_tools",
             Self::SetTools { .. } => "set_tools",
@@ -99,6 +108,10 @@ impl Command {
     }
 }
 pub enum Event {
+    InputScanned {
+        inventory: crate::input::Inventory,
+        prompt: bool,
+    },
     ConfirmationRequired {
         request_id: uuid::Uuid,
         title: String,
@@ -466,9 +479,9 @@ struct Actor {
     /// More work is ready at once (finalization was cut at its time slice).
     again: bool,
     log: Option<Log>,
-    pending_plan: Option<(uuid::Uuid, Config, paths::Review)>,
+    pending_plan: Option<(uuid::Uuid, Config, paths::Review, bool)>,
     /// A scan waiting for the answer to `Event::ToolsRequired`, with its approved paths.
-    pending_tools: Option<(uuid::Uuid, Config, paths::Review)>,
+    pending_tools: Option<(uuid::Uuid, Config, paths::Review, bool)>,
     /// Runs HandBrakeCLI `--version` at scan time (`tools::check`; tests pass a fake).
     handbrake_check: fn(&Path) -> Result<String>,
     /// HandBrakeCLI paths that passed, with the size and modified time they had, so a scan
@@ -510,6 +523,7 @@ struct Extraction {
     /// The listing without a password failed because the headers are encrypted. A listing
     /// with a password then proves that password right before anything is extracted.
     headers_encrypted: bool,
+    source_fingerprints: Option<Vec<crate::input::Fingerprint>>,
 }
 
 /// Image headers read for the memory estimate (`estimate`), and how long the reads took.
@@ -940,9 +954,10 @@ impl Actor {
     /// that need a failing tool as Failed instead of asking.
     fn request_plan(
         &mut self,
-        config: Config,
+        mut config: Config,
         approved: Option<paths::Review>,
         without: bool,
+        start: bool,
     ) -> Result<()> {
         ensure!(
             self.active.is_empty()
@@ -960,13 +975,29 @@ impl Actor {
             self.pending_tools.is_none(),
             "A question about the conversion tools is already open"
         );
+        if start {
+            config.auto_extract = false;
+            let (inventory, _) = crate::input::scan(&config.input)?;
+            if inventory.archive_sets > 0 {
+                let _ = self.send.send(Event::InputScanned {
+                    inventory,
+                    prompt: false,
+                });
+                anyhow::bail!("Input contains archives. Extract them before starting the batch.");
+            }
+        }
         let review = paths::inspect(&config)?;
-        if let Some((title, message)) = review.warning()
+        let warning = if start {
+            review.warning_for("start the batch")
+        } else {
+            review.warning()
+        };
+        if let Some((title, message)) = warning
             && approved.as_ref() != Some(&review)
         {
             let request_id = uuid::Uuid::new_v4();
             self.record("WARN","path_confirmation_requested",None,json!({"request_id":request_id,"input":review.input,"output":review.output,"missing_output":review.missing_output,"nonempty_output":review.nonempty_output}))?;
-            self.pending_plan = Some((request_id, config, review));
+            self.pending_plan = Some((request_id, config, review, start));
             let _ = self.send.send(Event::ConfirmationRequired {
                 request_id,
                 title: title.into(),
@@ -1000,7 +1031,7 @@ impl Actor {
                 None,
                 json!({"request_id":request_id,"needs":needs}),
             )?;
-            self.pending_tools = Some((request_id, config, review));
+            self.pending_tools = Some((request_id, config, review, start));
             let _ = self.send.send(Event::ToolsRequired { request_id, needs });
             return Ok(());
         }
@@ -1013,8 +1044,7 @@ impl Actor {
                 json!({"tool":need.tool,"path":need.path,"error":need.error,"failed":failed}),
             )?;
         }
-        if planned.extracting {
-            // Extraction starts at once; the queue is Ready once the files are planned.
+        if planned.extracting || start {
             planned.state = BatchState::Running;
         }
         review.prepare_output()?;
@@ -1026,6 +1056,53 @@ impl Actor {
         self.record_archives()?;
         self.check_vault()?;
         self.record_skipped()
+    }
+
+    fn request_extraction(&mut self, config: Config, setup: ArchiveSetup) -> Result<()> {
+        ensure!(
+            self.active.is_empty()
+                && self
+                    .session
+                    .as_ref()
+                    .is_none_or(|s| matches!(s.state, BatchState::Finished | BatchState::Stopped))
+                && self.pending_plan.is_none()
+                && self.pending_tools.is_none(),
+            "Close the current queue before extracting another batch"
+        );
+        let (inventory, found) = crate::input::scan(&config.input)?;
+        if found.is_empty() {
+            let _ = self.send.send(Event::InputScanned {
+                inventory,
+                prompt: false,
+            });
+            return Ok(());
+        }
+        let review = paths::inspect_extraction(&config)?;
+        ensure!(
+            review.input == inventory.input,
+            "Input changed since it was scanned"
+        );
+        let planned = planner::plan_extraction(config, setup, review, &found)?;
+        if let Some(need) = self.tool_needs(&planned)?.into_iter().next() {
+            anyhow::bail!("{SEVENZIP_NOT_SET_UP}\n{}", need.error);
+        }
+        let archived = &planned
+            .archive_setup
+            .as_ref()
+            .context("Missing archive setup")?
+            .archived_originals;
+        fs::create_dir_all(archived).context("Cannot create Archived originals")?;
+        ensure!(
+            archived.canonicalize()? == *archived,
+            "Archived originals changed while setting up extraction"
+        );
+        if let Some(previous) = &self.session {
+            cleanup_workspace(&self.log, previous)?;
+        }
+        self.session = Some(planned);
+        self.save()?;
+        self.record_archives()?;
+        self.check_vault()
     }
     /// A scan that found archives able to take a password reads the vault once, so a file
     /// that exists but cannot be read is reported now, without blocking the scan, instead of
@@ -1100,7 +1177,9 @@ impl Actor {
     /// extract a tiny test archive.
     fn tool_needs(&mut self, s: &Session) -> Result<Vec<ToolNeed>> {
         let mut needs = Vec::new();
-        let videos = if s.extracting {
+        let videos = if s.archive_setup.is_some() {
+            0
+        } else if s.extracting {
             source_videos(&s.config)
         } else {
             s.jobs
@@ -1215,6 +1294,15 @@ impl Actor {
         use crate::model::ArchiveFailure as Class;
         let s = self.session.as_ref().context("Missing session")?;
         let job = &s.jobs[index];
+        if s.archive_setup.is_some() {
+            let parent = job.input.parent().context("Missing archive parent")?;
+            if parent.canonicalize().ok().as_deref() != Some(parent) {
+                return Ok(Err(Failure::new(
+                    Class::Other,
+                    "The archive folder changed since extraction began.",
+                )));
+            }
+        }
         if let Some(first) = archive::later_volume(&job.input) {
             return Ok(Err(Failure::new(
                 Class::Corrupt,
@@ -1240,11 +1328,25 @@ impl Actor {
         };
         let key = (job.input.clone(), job.source_size, job.source_modified);
         let attempts = archive::Attempts::new(format, &vault, self.remembered.get(&key));
+        let source_fingerprints = if s.archive_setup.is_some() {
+            match crate::input::original_fingerprints(job) {
+                Ok(fingerprints) => Some(fingerprints),
+                Err(error) => {
+                    return Ok(Err(Failure::new(
+                        Class::Other,
+                        format!("Cannot read the archive volumes: {error:#}"),
+                    )));
+                }
+            }
+        } else {
+            None
+        };
         self.extraction = Some(Extraction {
             attempts,
             vault: vault.len(),
             vault_error,
             headers_encrypted: false,
+            source_fingerprints,
         });
         self.next_attempt(index)
     }
@@ -1439,7 +1541,8 @@ impl Actor {
         self.started = None;
         let s = self.session.as_mut().context("Missing session")?;
         let job = &mut s.jobs[index];
-        let removed = archive::remove_folder(&job.staging).is_ok();
+        let awaiting_commit = s.archive_setup.is_some() && crate::input::has_receipt(&job.staging)?;
+        let removed = !awaiting_commit && archive::remove_folder(&job.staging).is_ok();
         job.state = JobState::Failed(failure.message.clone());
         job.failure = Some(failure.class);
         job.attempts = attempts;
@@ -1470,6 +1573,26 @@ impl Actor {
         };
         match result {
             Ok(extracted) => {
+                if s.archive_setup.is_some()
+                    && let Err(error) = crate::input::commit_archive(
+                        s,
+                        index,
+                        self.extraction
+                            .as_ref()
+                            .and_then(|e| e.source_fingerprints.as_deref()),
+                    )
+                {
+                    self.fail_archive(
+                        index,
+                        Failure::new(
+                            crate::model::ArchiveFailure::Other,
+                            format!("Cannot finish archiving the originals: {error:#}"),
+                        ),
+                        exit,
+                        "",
+                    )?;
+                    return self.finish_step(index);
+                }
                 self.remember(index);
                 let (attempt, attempts) = self
                     .extraction
@@ -1545,6 +1668,9 @@ impl Actor {
     /// extracted data and leaves the queue to be set up again, like a refused scan.
     fn finish_extraction(&mut self) -> Result<()> {
         let s = self.session.as_ref().context("Missing session")?;
+        if s.archive_setup.is_some() {
+            return self.finish_input_extraction();
+        }
         let planned = planner::plan_files(s);
         let s = self.session.as_mut().context("Missing session")?;
         match planned {
@@ -1579,6 +1705,53 @@ impl Actor {
                 ))
             }
         }
+    }
+
+    fn finish_input_extraction(&mut self) -> Result<()> {
+        let s = self
+            .session
+            .as_mut()
+            .context("Missing extraction session")?;
+        let setup = s.archive_setup.as_ref().context("Missing archive setup")?;
+        if s.failed() > 0 {
+            s.state = BatchState::Ready;
+            let input = s.config.input.clone();
+            self.save()?;
+            self.publish();
+            let (inventory, _) = crate::input::scan(&input)?;
+            let _ = self.send.send(Event::InputScanned {
+                inventory,
+                prompt: false,
+            });
+            return Ok(());
+        }
+        let config = s.config.clone();
+        let auto_start = setup.start_after_extract;
+        cleanup_workspace(&self.log, s)?;
+        s.state = BatchState::Stopped;
+        s.extracting = false;
+        s.jobs.clear();
+        self.save()?;
+        self.publish();
+        let (inventory, _) = crate::input::scan(&config.input)?;
+        let clean = inventory.archive_sets == 0;
+        let _ = self.send.send(Event::InputScanned {
+            inventory,
+            prompt: false,
+        });
+        if auto_start && clean {
+            if config.output.as_os_str().is_empty() {
+                let _ = self.send.send(Event::Notice(
+                    "Extraction finished. Choose Output before starting the batch.".into(),
+                ));
+                return Ok(());
+            }
+            self.request_plan(config, None, false, true)?;
+            if self.pending_plan.is_none() && self.pending_tools.is_none() {
+                self.publish();
+            }
+        }
+        Ok(())
     }
     /// Log the system files a copy-only scan left out: the count and the first paths.
     fn record_skipped(&self) -> Result<()> {
@@ -2088,6 +2261,22 @@ impl Actor {
             self.stats.wakes += 1;
             return Ok(false); // `run` ticks right after every command.
         }
+        if let Command::ScanInput(input) = &command {
+            ensure!(
+                self.active.is_empty()
+                    && self.session.as_ref().is_none_or(|s| matches!(
+                        s.state,
+                        BatchState::Finished | BatchState::Stopped
+                    )),
+                "Close the current queue before scanning Input"
+            );
+            let (inventory, _) = crate::input::scan(input)?;
+            let _ = self.send.send(Event::InputScanned {
+                inventory,
+                prompt: true,
+            });
+            return Ok(false);
+        }
         let command_name = command.name();
         let waited = self.waited.take();
         self.stats.commands += 1;
@@ -2112,7 +2301,13 @@ impl Actor {
                 ));
             }
             Command::Plan(config) => {
-                self.request_plan(config, None, false)?;
+                self.request_plan(config, None, false, false)?;
+            }
+            Command::StartBatch(config) => {
+                self.request_plan(config, None, false, true)?;
+            }
+            Command::ExtractArchives { config, setup } => {
+                self.request_extraction(config, setup)?;
             }
             Command::AnswerTools { request_id, answer } => {
                 ensure!(
@@ -2121,7 +2316,7 @@ impl Actor {
                         .is_some_and(|p| p.0 == request_id),
                     "This question about the conversion tools is no longer current. Scan again."
                 );
-                let (_, mut config, review) =
+                let (_, mut config, review, start) =
                     self.pending_tools.take().context("Missing pending plan")?;
                 let name = match &answer {
                     ToolAnswer::Retry { .. } => "retry",
@@ -2141,9 +2336,9 @@ impl Actor {
                     } => {
                         config.handbrake = handbrake;
                         config.sevenzip = sevenzip;
-                        self.request_plan(config, Some(review), false)?;
+                        self.request_plan(config, Some(review), false, start)?;
                     }
-                    ToolAnswer::Continue => self.request_plan(config, Some(review), true)?,
+                    ToolAnswer::Continue => self.request_plan(config, Some(review), true, start)?,
                     ToolAnswer::Cancel => {
                         let _ = self.send.send(Event::PlanCancelled);
                     }
@@ -2172,7 +2367,7 @@ impl Actor {
                         .is_some_and(|p| p.0 == request_id),
                     "This path confirmation is no longer current. Scan again."
                 );
-                let (_, config, review) =
+                let (_, config, review, start) =
                     self.pending_plan.take().context("Missing pending plan")?;
                 self.record(
                     "INFO",
@@ -2181,12 +2376,12 @@ impl Actor {
                     json!({"request_id":request_id,"accepted":accepted,"output":review.output}),
                 )?;
                 if accepted {
-                    self.request_plan(config, Some(review), false)?;
+                    self.request_plan(config, Some(review), false, start)?;
                 } else {
                     let _ = self.send.send(Event::PlanCancelled);
                 }
             }
-            Command::Log { .. } | Command::Wake => {}
+            Command::Log { .. } | Command::Wake | Command::ScanInput(_) => {}
             Command::Shutdown => {
                 self.stop()?;
                 self.audio.take();
@@ -2236,10 +2431,10 @@ impl Actor {
             }
             Command::Resume => {
                 if let Some(s) = &self.session {
-                    ensure!(
-                        s.config.output.is_dir(),
-                        "Output folder no longer exists or is not a folder. Edit setup and scan again to confirm folder creation."
-                    );
+                    Self::check_working_folder(s)?;
+                    if s.archive_setup.is_some() && s.state == BatchState::Ready {
+                        anyhow::bail!("Retry the failed archives before starting the batch.");
+                    }
                 }
                 if let Some(s) = &mut self.session
                     && matches!(s.state, BatchState::Ready | BatchState::Paused)
@@ -2334,7 +2529,16 @@ impl Actor {
                     self.active.is_empty(),
                     "Stop or pause the converter before closing the queue"
                 );
+                let mut refresh = None;
                 if let Some(s) = &mut self.session {
+                    if s.archive_setup.is_some() {
+                        for job in s.archives().filter(|j| j.state != JobState::Completed) {
+                            ensure!(
+                                !crate::input::has_receipt(&job.staging)?,
+                                "Retry the unfinished move to Archived originals before closing the extraction queue."
+                            );
+                        }
+                    }
                     // Converted files are regenerable; source inputs are retained.
                     cleanup_workspace(&self.log, s)?;
                     for job in &mut s.jobs {
@@ -2344,15 +2548,33 @@ impl Actor {
                         job.step = Step::Convert; // Kept encodes went with the workspace.
                     }
                     // Extracted files went with it too: back to before the extraction.
-                    reset_extraction(s);
+                    if s.archive_setup.is_some() {
+                        refresh = Some(s.config.input.clone());
+                        s.jobs.clear();
+                        s.extracting = false;
+                    } else {
+                        reset_extraction(s);
+                    }
                     s.state = BatchState::Stopped;
                 }
                 self.save()?;
+                if let Some(input) = refresh {
+                    let (inventory, _) = crate::input::scan(&input)?;
+                    let _ = self.send.send(Event::InputScanned {
+                        inventory,
+                        prompt: false,
+                    });
+                }
             }
         }
-        self.record("INFO","command_applied",None,json!({"command":command_name,"state":self.session.as_ref().map(|s|s.state),
+        self.record(
+            "INFO",
+            "command_applied",
+            None,
+            json!({"command":command_name,"state":self.session.as_ref().map(|s|s.state),
             "session_schema":self.session.as_ref().map(|s|s.version),
-            "workspace":self.session.as_ref().map(|s|workspace::root(&s.config.output,s.id,s.version))}))?;
+            "workspace":self.session.as_ref().map(workspace::session_root)}),
+        )?;
         if self.pending_plan.is_none() && self.pending_tools.is_none() {
             self.publish();
         }
@@ -2626,10 +2848,7 @@ impl Actor {
             // still created before it starts (`prepare_job`), and publication checks the
             // output folder again.
             if !self.dispatching {
-                ensure!(
-                    s.config.output.is_dir(),
-                    "Output folder was removed or replaced. Restore it before resuming."
-                );
+                Self::check_working_folder(s)?;
                 workspace::create(s)?;
                 self.begin_run()?;
                 if !alone && self.active.len() >= self.limit() {
@@ -2653,6 +2872,22 @@ impl Actor {
             }
         }
         self.peak = self.peak.max(self.active.len());
+        Ok(())
+    }
+
+    fn check_working_folder(s: &Session) -> Result<()> {
+        if let Some(setup) = &s.archive_setup {
+            ensure!(
+                s.config.input.canonicalize()? == s.config.input
+                    && setup.archived_originals.canonicalize()? == setup.archived_originals,
+                "Input or Archived originals changed. Restore the folder before resuming."
+            );
+        } else {
+            ensure!(
+                s.config.output.is_dir(),
+                "Output folder no longer exists or is not a folder. Edit setup and scan again to confirm folder creation."
+            );
+        }
         Ok(())
     }
     /// Ask the prober for the estimates of the next pending images in plan order, about two
@@ -2695,7 +2930,7 @@ impl Actor {
         self.dispatching = true;
         self.peak = 0;
         let s = self.session.as_ref().context("Missing session")?;
-        let (id, workspace) = (s.id, workspace::root(&s.config.output, s.id, s.version));
+        let (id, workspace) = (s.id, workspace::session_root(s));
         let parallel = s.config.parallel;
         if let Some(log) = &self.log {
             log.event(
@@ -2734,15 +2969,35 @@ impl Actor {
     fn start_alone(&mut self, index: usize) -> Result<()> {
         let s = self.session.as_ref().context("Missing session")?;
         if s.jobs[index].kind == Kind::Archive {
-            match self.start_archive(index)? {
-                Ok(process) => {
-                    let s = self.session.as_mut().context("Missing session")?;
-                    s.jobs[index].state = JobState::Running;
-                    self.active.push((index, process));
-                    self.started = Some(Instant::now());
-                    self.stall = None;
+            if s.archive_setup.is_some() && crate::input::has_receipt(&s.jobs[index].staging)? {
+                match crate::input::commit_archive(s, index, None) {
+                    Ok(()) => {
+                        let job =
+                            &mut self.session.as_mut().context("Missing session")?.jobs[index];
+                        job.state = JobState::Completed;
+                        job.failure = None;
+                    }
+                    Err(error) => self.fail_archive(
+                        index,
+                        Failure::new(
+                            crate::model::ArchiveFailure::Other,
+                            format!("Cannot finish archiving the originals: {error:#}"),
+                        ),
+                        None,
+                        "",
+                    )?,
                 }
-                Err(failure) => self.fail_archive(index, failure, None, "")?,
+            } else {
+                match self.start_archive(index)? {
+                    Ok(process) => {
+                        let s = self.session.as_mut().context("Missing session")?;
+                        s.jobs[index].state = JobState::Running;
+                        self.active.push((index, process));
+                        self.started = Some(Instant::now());
+                        self.stall = None;
+                    }
+                    Err(failure) => self.fail_archive(index, failure, None, "")?,
+                }
             }
         } else {
             self.start_file(index, 0)?;
@@ -3101,7 +3356,7 @@ fn reset_extraction(s: &mut Session) {
 }
 
 fn cleanup_workspace(log: &Option<Log>, s: &Session) -> Result<()> {
-    let path = workspace::root(&s.config.output, s.id, s.version);
+    let path = workspace::session_root(s);
     if let Some(log) = log {
         log.event(
             "INFO",
@@ -5224,6 +5479,265 @@ mod tests {
         outputs.sort();
         outputs
     }
+    #[test]
+    fn extraction_with_a_space_before_the_rar_extension_preserves_the_original_name() {
+        let root = tempfile::tempdir().unwrap();
+        let fake = FakeArchiver::default();
+        fake.set("Album .rar", Unpack::Files(vec![("photo.png", b"image")]));
+        fake.set(
+            "Multipart .part1.rar",
+            Unpack::Files(vec![("photo.png", b"parts")]),
+        );
+        let (mut a, _) = archive_actor(root.path(), &fake);
+        let names = ["Album .rar", "Multipart .part1.rar", "Multipart .part2.rar"];
+        let config = archive_config(root.path(), &names);
+        let archived = root.path().join("archived-originals");
+        a.command(Command::ExtractArchives {
+            config: config.clone(),
+            setup: ArchiveSetup {
+                archived_originals: archived.clone(),
+                start_after_extract: false,
+            },
+        })
+        .unwrap();
+        run_until_settled(&mut a);
+        assert_eq!(session(&a).state, BatchState::Stopped);
+        assert_eq!(
+            fs::read(config.input.join("Album/photo.png")).unwrap(),
+            b"image"
+        );
+        assert_eq!(
+            fs::read(config.input.join("Multipart/photo.png")).unwrap(),
+            b"parts"
+        );
+        for name in names {
+            assert!(!config.input.join(name).exists());
+            assert_eq!(fs::read(archived.join(name)).unwrap(), name.as_bytes());
+        }
+    }
+
+    #[test]
+    fn scan_extract_and_start_are_separate_for_multipart_archives() {
+        let root = tempfile::tempdir().unwrap();
+        let fake = FakeArchiver::default();
+        fake.set(
+            "Album.part1.rar",
+            Unpack::Files(vec![("photo.png", b"image")]),
+        );
+        let (mut a, events) = archive_actor(root.path(), &fake);
+        let config = archive_config(
+            root.path(),
+            &[
+                "Album.part1.rar",
+                "Album.part2.rar",
+                "Existing/photo.png",
+                "clip.mkv",
+            ],
+        );
+        fs::remove_dir(&config.output).unwrap();
+        let archived = root.path().join("archived-originals");
+
+        a.command(Command::ScanInput(config.input.clone())).unwrap();
+        let Event::InputScanned { inventory, prompt } = events.try_recv().unwrap() else {
+            panic!("Expected input inventory");
+        };
+        assert!(prompt);
+        assert_eq!(
+            (
+                inventory.archive_sets,
+                inventory.top_level_folders,
+                inventory.images,
+                inventory.videos
+            ),
+            (1, 1, 1, 1)
+        );
+        assert_eq!((inventory.image_bytes, inventory.video_bytes), (18, 8));
+        assert!(a.session.is_none() && !a.checkpoint.exists());
+        assert!(
+            !config.output.exists() && !archived.exists() && !config.input.join("Album").exists()
+        );
+        assert!(a.command(Command::StartBatch(config.clone())).is_err());
+
+        a.command(Command::ExtractArchives {
+            config: config.clone(),
+            setup: ArchiveSetup {
+                archived_originals: archived.clone(),
+                start_after_extract: false,
+            },
+        })
+        .unwrap();
+        run_until_settled(&mut a);
+        assert_eq!(session(&a).state, BatchState::Stopped);
+        assert!(!config.output.exists());
+        assert_eq!(
+            fs::read(config.input.join("Album/photo.png")).unwrap(),
+            b"image"
+        );
+        for file in ["Album.part1.rar", "Album.part2.rar"] {
+            assert!(!config.input.join(file).exists());
+            assert_eq!(fs::read(archived.join(file)).unwrap(), file.as_bytes());
+        }
+        let refreshed = events
+            .try_iter()
+            .filter_map(|event| match event {
+                Event::InputScanned {
+                    inventory,
+                    prompt: false,
+                } => Some(inventory),
+                _ => None,
+            })
+            .last()
+            .unwrap();
+        assert_eq!(
+            (
+                refreshed.archive_sets,
+                refreshed.top_level_folders,
+                refreshed.images
+            ),
+            (0, 2, 2)
+        );
+
+        a.command(Command::StartBatch(config.clone())).unwrap();
+        let id = a.pending_plan.as_ref().unwrap().0;
+        a.command(Command::ConfirmPlan {
+            request_id: id,
+            accepted: true,
+        })
+        .unwrap();
+        run_until_settled(&mut a);
+        assert_eq!(session(&a).state, BatchState::Finished);
+        assert_eq!(
+            fs::read(config.output.join("Album/photo.png")).unwrap(),
+            b"image"
+        );
+    }
+
+    #[test]
+    fn auto_start_waits_for_failed_archive_and_can_retry_it() {
+        let root = tempfile::tempdir().unwrap();
+        let fake = FakeArchiver::default();
+        fake.set("good.zip", Unpack::Files(vec![("first.png", b"one")]));
+        fake.set(
+            "bad.zip",
+            Unpack::Fail(2, "ERRORS:\r\nUnexpected end of archive"),
+        );
+        let (mut a, _) = archive_actor(root.path(), &fake);
+        let config = archive_config(root.path(), &["good.zip", "sub/bad.zip"]);
+        let archived = root.path().join("archived-originals");
+        a.command(Command::ExtractArchives {
+            config: config.clone(),
+            setup: ArchiveSetup {
+                archived_originals: archived.clone(),
+                start_after_extract: true,
+            },
+        })
+        .unwrap();
+        run_until_settled(&mut a);
+        assert_eq!(session(&a).state, BatchState::Ready);
+        assert_eq!(session(&a).failed(), 1);
+        assert!(!config.input.join("good.zip").exists() && archived.join("good.zip").is_file());
+        assert!(config.input.join("sub/bad.zip").is_file());
+        assert!(!config.input.join("sub/bad").exists());
+        assert!(!archived.join("sub/bad.zip").exists());
+        assert!(fs::read_dir(&config.output).unwrap().next().is_none());
+        assert!(a.command(Command::Resume).is_err());
+
+        fake.set("bad.zip", Unpack::Files(vec![("second.png", b"two")]));
+        a.command(Command::RetryFailed).unwrap();
+        run_until_settled(&mut a);
+        assert_eq!(session(&a).state, BatchState::Finished);
+        assert!(
+            !config.input.join("sub/bad.zip").exists() && archived.join("sub/bad.zip").is_file()
+        );
+        assert_eq!(
+            fs::read(config.output.join("sub/bad/second.png")).unwrap(),
+            b"two"
+        );
+    }
+
+    #[test]
+    fn an_existing_archived_volume_blocks_the_move_without_overwriting_anything() {
+        let root = tempfile::tempdir().unwrap();
+        let fake = FakeArchiver::default();
+        fake.set(
+            "Album.part1.rar",
+            Unpack::Files(vec![("photo.png", b"image")]),
+        );
+        let (mut a, _) = archive_actor(root.path(), &fake);
+        let config = archive_config(root.path(), &["Album.part1.rar", "Album.part2.rar"]);
+        let archived = root.path().join("archived-originals");
+        fs::create_dir(&archived).unwrap();
+        fs::write(archived.join("Album.part2.rar"), b"existing").unwrap();
+        a.command(Command::ExtractArchives {
+            config: config.clone(),
+            setup: ArchiveSetup {
+                archived_originals: archived.clone(),
+                start_after_extract: true,
+            },
+        })
+        .unwrap();
+        run_until_settled(&mut a);
+        assert_eq!(session(&a).state, BatchState::Ready);
+        assert_eq!(session(&a).failed(), 1);
+        for volume in ["Album.part1.rar", "Album.part2.rar"] {
+            assert_eq!(
+                fs::read(config.input.join(volume)).unwrap(),
+                volume.as_bytes()
+            );
+        }
+        assert_eq!(
+            fs::read(archived.join("Album.part2.rar")).unwrap(),
+            b"existing"
+        );
+        assert!(!archived.join("Album.part1.rar").exists());
+        assert!(!config.input.join("Album").exists());
+    }
+
+    #[test]
+    fn interrupted_archive_commit_can_resume_without_reextracting() {
+        let root = tempfile::tempdir().unwrap();
+        let fake = FakeArchiver::default();
+        let (mut a, _) = archive_actor(root.path(), &fake);
+        let mut config = archive_config(root.path(), &["Album.part1.rar", "Album.part2.rar"]);
+        config.output.clear();
+        let archived = root.path().join("archived-originals");
+        a.command(Command::ExtractArchives {
+            config: config.clone(),
+            setup: ArchiveSetup {
+                archived_originals: archived.clone(),
+                start_after_extract: false,
+            },
+        })
+        .unwrap();
+        let s = a.session.as_mut().unwrap();
+        workspace::create(s).unwrap();
+        fs::create_dir(&s.jobs[0].staging).unwrap();
+        fs::write(s.jobs[0].staging.join("photo.png"), b"image").unwrap();
+        s.jobs[0].state = JobState::Running;
+        a.save().unwrap();
+        crate::input::commit_archive(session(&a), 0, None).unwrap();
+
+        let restored = session::load(&a.checkpoint).unwrap();
+        assert_eq!(restored.state, BatchState::Paused);
+        a.session = None;
+        a.command(Command::Start(restored)).unwrap();
+        a.command(Command::Resume).unwrap();
+        run_until_settled(&mut a);
+        assert_eq!(session(&a).state, BatchState::Stopped);
+        assert_eq!(
+            fs::read(config.input.join("Album/photo.png")).unwrap(),
+            b"image"
+        );
+        assert!(
+            archived.join("Album.part1.rar").is_file()
+                && archived.join("Album.part2.rar").is_file()
+        );
+        assert!(
+            !config.input.join("Album.part1.rar").exists()
+                && !config.input.join("Album.part2.rar").exists()
+        );
+    }
+
     #[test]
     fn auto_extract_scan_extracts_then_plans_and_waits_for_start() {
         let root = tempfile::tempdir().unwrap();

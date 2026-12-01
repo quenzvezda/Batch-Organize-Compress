@@ -17,6 +17,16 @@ pub fn root(output: &Path, id: Uuid, version: u32) -> PathBuf {
             .join(id.to_string())
     }
 }
+pub fn anchor(s: &Session) -> &Path {
+    if s.archive_setup.is_some() {
+        &s.config.input
+    } else {
+        &s.config.output
+    }
+}
+pub fn session_root(s: &Session) -> PathBuf {
+    root(anchor(s), s.id, s.version)
+}
 pub fn job_path(output: &Path, session: Uuid, job: Uuid, kind: Kind, version: u32) -> PathBuf {
     let root = root(output, session, version);
     if kind == Kind::Archive {
@@ -41,15 +51,30 @@ pub fn job_path(output: &Path, session: Uuid, job: Uuid, kind: Kind, version: u3
     ))
 }
 pub fn create(s: &Session) -> Result<()> {
-    let root = root(&s.config.output, s.id, s.version);
+    let root = session_root(s);
     if s.version == 1 {
         fs::create_dir_all(root)?;
         return Ok(());
     }
+    if s.archive_setup.is_some() {
+        let parent = root
+            .parent()
+            .context("Missing extraction workspace parent")?;
+        fs::create_dir_all(parent)?;
+        ensure!(
+            parent.canonicalize()? == parent,
+            "Extraction workspace parent is linked"
+        );
+        fs::create_dir_all(&root)?;
+        ensure!(
+            root.canonicalize()? == root,
+            "Extraction workspace is linked"
+        );
+    }
     fs::create_dir_all(root.join("converted"))?;
     fs::create_dir_all(root.join("extracted"))?;
     let marker = root.join("owner.json");
-    let expected = serde_json::json!({"session":s.id,"output":s.config.output});
+    let expected = serde_json::json!({"session":s.id,"output":anchor(s)});
     if marker.exists() {
         ensure!(
             serde_json::from_slice::<serde_json::Value>(&fs::read(&marker)?)? == expected,
@@ -61,9 +86,15 @@ pub fn create(s: &Session) -> Result<()> {
     Ok(())
 }
 pub fn cleanup(s: &Session) -> Result<()> {
-    let root = root(&s.config.output, s.id, s.version);
+    let root = session_root(s);
     if !root.exists() {
         return Ok(());
+    }
+    if s.archive_setup.is_some() {
+        ensure!(
+            root.canonicalize()? == root,
+            "Extraction workspace is linked"
+        );
     }
     if s.version == 1 {
         // Old layouts have no ownership marker. Remove only known files, then
@@ -78,7 +109,7 @@ pub fn cleanup(s: &Session) -> Result<()> {
         }
         fs::remove_dir(&root).context("Legacy workspace contains unexpected files")?;
     } else {
-        let expected = serde_json::json!({"session":s.id,"output":s.config.output});
+        let expected = serde_json::json!({"session":s.id,"output":anchor(s)});
         let marker: serde_json::Value =
             serde_json::from_slice(&fs::read(root.join("owner.json"))?)?;
         ensure!(

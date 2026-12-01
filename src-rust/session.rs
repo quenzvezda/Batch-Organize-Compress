@@ -35,19 +35,59 @@ pub fn load(path: &Path) -> Result<Session> {
         matches!(session.version, 1 | 2),
         "Unsupported session version"
     );
+    let standalone_extraction = session.archive_setup.is_some();
     ensure!(
-        session.config.input.is_absolute() && session.config.output.is_absolute(),
+        session.config.input.is_absolute()
+            && (session.config.output.is_absolute()
+                || standalone_extraction && session.config.output.as_os_str().is_empty()),
         "Session paths must be absolute"
     );
+    if let Some(setup) = &session.archive_setup {
+        let archived = &setup.archived_originals;
+        ensure!(
+            session.version == 2
+                && archived.is_absolute()
+                && [archived, &session.config.input, &session.config.output]
+                    .into_iter()
+                    .all(|path| !path
+                        .components()
+                        .any(|c| c == std::path::Component::ParentDir))
+                && [&session.config.input, &session.config.output]
+                    .into_iter()
+                    .filter(|path| !path.as_os_str().is_empty())
+                    .all(|path| !archived.starts_with(path) && !path.starts_with(archived)),
+            "Invalid Archived originals folder in session"
+        );
+    }
     for job in &session.jobs {
         let expected = crate::workspace::job_path(
-            &session.config.output,
+            crate::workspace::anchor(&session),
             session.id,
             job.id,
             job.kind,
             session.version,
         );
         ensure!(job.staging == expected, "Invalid staging path in session");
+        if standalone_extraction {
+            let parent = job.input.parent().context("Missing archive parent")?;
+            ensure!(
+                job.kind == Kind::Archive
+                    && job.archive.is_none()
+                    && parent.starts_with(&session.config.input)
+                    && !parent
+                        .components()
+                        .any(|c| c == std::path::Component::ParentDir)
+                    && job.output.parent() == Some(parent)
+                    && job.output.file_name().is_some()
+                    && job
+                        .volumes
+                        .iter()
+                        .all(|volume| volume.parent() == Some(parent)
+                            && volume.file_name().is_some()),
+                "Invalid archive job paths in session"
+            );
+            continue;
+        }
         // A file from an archive lies in that archive's extraction folder.
         let source = match job.archive {
             Some(archive) => {
@@ -114,6 +154,7 @@ pub fn load(path: &Path) -> Result<Session> {
         }
         // Still extracting and the folder is gone: extract that archive again.
         if session.extracting
+            && !standalone_extraction
             && job.kind == Kind::Archive
             && job.state == JobState::Completed
             && !job.staging.is_dir()
@@ -121,7 +162,9 @@ pub fn load(path: &Path) -> Result<Session> {
             job.state = JobState::Pending;
         }
     }
-    session.state = BatchState::Paused;
+    if !standalone_extraction || session.state != BatchState::Stopped {
+        session.state = BatchState::Paused;
+    }
     Ok(session)
 }
 
