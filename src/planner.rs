@@ -1,4 +1,4 @@
-use crate::{archive, model::*, paths, workspace};
+use crate::{archive, image_convert::is_animated_gif, model::*, paths, workspace};
 use anyhow::{Context, Result, bail, ensure};
 use std::{
     cmp::Ordering,
@@ -70,6 +70,12 @@ fn suffix(name: &str) -> &str {
         Some(dot) if name[..dot].chars().any(|c| c != '.') => &name[dot..],
         _ => "",
     }
+}
+
+/// True for a `.gif` name, in any case.
+fn is_gif(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("gif"))
 }
 
 /// Plan a batch from `config`. With Auto-extract on and archives directly in the source,
@@ -321,6 +327,12 @@ fn plan_sources(
                     continue;
                 }
                 _ if !config.convert => Kind::Copy,
+                // A JPEG would keep only the first frame of an animated GIF, so it is copied
+                // unchanged and keeps its `.gif` (docs/gif-conversion.md). Only `.gif` names
+                // are read; the converter refuses an animated GIF under another extension.
+                Some(Kind::Image) if is_gif(entry.path()) && is_animated_gif(entry.path()) => {
+                    Kind::Copy
+                }
                 Some(kind) => kind,
                 None => continue,
             };
@@ -886,6 +898,72 @@ mod tests {
         let mut planned = outputs(&s);
         planned.sort();
         assert_eq!(planned, ["Album/._1.gz", "Album/Sub_1", "Album/Sub_2"]);
+    }
+    #[test]
+    fn animated_gifs_are_copied_with_their_extension_while_still_ones_convert() {
+        let root = tempfile::tempdir().unwrap();
+        let c = Config {
+            rename: true,
+            ..config(root.path())
+        };
+        let album = c.input.join("Album");
+        fs::create_dir_all(&album).unwrap();
+        let animated = crate::image_convert::test_gif(3);
+        for (name, bytes) in [
+            ("1 moving.gif", animated.clone()),
+            ("1 moving.jpg", b"a photo".to_vec()),
+            ("2 still.gif", crate::image_convert::test_gif(1)),
+            ("3 LOUD.GIF", animated.clone()),
+            // Only `.gif` names are read; the converter refuses this one with a clear error.
+            ("4 renamed.png", animated.clone()),
+            ("5 text.gif", b"not an image".to_vec()),
+        ] {
+            fs::write(album.join(name), bytes).unwrap();
+        }
+        let s = plan(c.clone()).unwrap();
+        let planned: Vec<_> = s
+            .jobs
+            .iter()
+            .map(|j| (filename(&j.input), j.kind))
+            .zip(outputs(&s))
+            .map(|((input, kind), output)| (input, kind, output))
+            .collect();
+        // The copy next to `1 moving.jpg` keeps `.gif`, so the two no longer collide, and
+        // copies take Rename numbers like converted files.
+        assert_eq!(
+            planned,
+            [
+                (
+                    "1 moving.gif".into(),
+                    Kind::Copy,
+                    "Album/Album 1.gif".into()
+                ),
+                (
+                    "1 moving.jpg".into(),
+                    Kind::Image,
+                    "Album/Album 2.jpg".into()
+                ),
+                (
+                    "2 still.gif".into(),
+                    Kind::Image,
+                    "Album/Album 3.jpg".into()
+                ),
+                ("3 LOUD.GIF".into(), Kind::Copy, "Album/Album 4.GIF".into()),
+                (
+                    "4 renamed.png".into(),
+                    Kind::Image,
+                    "Album/Album 5.jpg".into()
+                ),
+                ("5 text.gif".into(), Kind::Image, "Album/Album 6.jpg".into()),
+            ]
+        );
+        // Convert Off copies everything anyway, without reading any file.
+        let s = plan(Config {
+            convert: false,
+            ..c
+        })
+        .unwrap();
+        assert!(s.jobs.iter().all(|j| j.kind == Kind::Copy));
     }
     /// Stand in for 7-Zip: write `files` into each archive's folder and mark it extracted.
     fn extract(s: &mut Session, contents: &[&[&str]]) {

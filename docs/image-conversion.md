@@ -82,7 +82,10 @@ result is `Send`, so it can run on any thread.
 3. **Convert to RGB as Pillow does**: alpha dropped (an RGBA buffer is kept as it is; its
    fourth byte is never read), grey replicated, palette colours used even for transparent
    entries, 16-bit RGB(A) by its high byte, CMYK/YCCK converted by zune-jpeg (or by
-   Pillow's `cmyk2rgb` after jpeg-decoder), a GIF's first frame. Pixels stay four bytes wide (RGBX) to the end.
+   Pillow's `cmyk2rgb` after jpeg-decoder), a still GIF's one frame. An animated GIF is
+   refused, since a JPEG would keep only its first frame; a scan copies `.gif` files like
+   it unchanged (see [gif-conversion.md](gif-conversion.md)). Pixels stay four bytes wide
+   (RGBX) to the end.
 4. **Resize** with Pillow 10.3 `thumbnail` semantics: its size rounding, `reduce()` by the
    integer factor that keeps at least twice the target (Reduce.c's fixed-point rounding),
    then Catmull-Rom (Pillow's bicubic, a = −0.5) from the matching fractional box, with
@@ -127,7 +130,8 @@ optimization, or by `jpegtran -scans`) is decoded by jpeg-decoder instead; see
 Messages follow Pillow's where there is one: `cannot identify image file '<path>'` (not
 an image, empty, or a format other than JPEG, PNG, GIF or BMP), `image file is truncated
 (<detail>)`, `broken data stream when reading image file (<detail>)`, the
-decompression-bomb message, `EXIF data is too long`. A JPEG that neither decoder reads
+decompression-bomb message, `EXIF data is too long`. An animated GIF fails with
+`image_convert::ANIMATED_GIF` (no Pillow equivalent: Pillow converted its first frame). A JPEG that neither decoder reads
 fails with `unsupported JPEG (arithmetic coding|hierarchical mode|<n>-bit samples), …`. As with Pillow, a JPEG with stray
 bytes, an unexpected marker or junk after its end converts, while one whose data ends
 early fails; a PNG without its IEND chunk converts (the chunk is added). A panic inside a
@@ -139,6 +143,8 @@ decoder fails that image only ("The image decoder failed unexpectedly: …").
   every value to 255, so the output was almost white (mean 248 on the sample). Here it is
   scaled by its high byte (mean 90), which is the picture. This is the only sample whose
   size and SSIM differ (+189 %, SSIM 0.30).
+- **Animated GIFs** are not converted (Pillow kept the first frame): see
+  [gif-conversion.md](gif-conversion.md).
 - Formats are limited to the accepted extensions' formats: a TIFF or WebP renamed to
   `.png` fails, which Pillow would have converted.
 - Arithmetic-coded JPEGs fail ("unsupported JPEG (arithmetic coding)"); Pillow converts

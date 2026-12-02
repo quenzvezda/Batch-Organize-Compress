@@ -187,6 +187,10 @@ recording date. When it left system files out (`desktop.ini`, `Thumbs.db`,
 `ehthumbs.db`, `.DS_Store`, any case), it logs `system_files_skipped` with the new batch
 ID, `count`, the first 50 `paths` relative to the source, `truncated` and the matched
 `names`. Filter with `-Event 'folder_*' -Json` or `-Event 'system_files_*' -Json`.
+A scan with Convert on that found animated GIFs logs `animated_gifs_copied` with `count`,
+the first 50 `paths` and `truncated`: they are copied unchanged instead of converted (see
+[GIF conversion](gif-conversion.md)). An archive extracted again after the batch started
+logs its own record for its files.
 
 **Extract archives** checks 7-Zip and logs `archive_tool_checked` (`path`, `formats`,
 `error`). After the extraction session exists, `archive_discovered` is logged per

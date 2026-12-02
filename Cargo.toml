@@ -31,6 +31,9 @@ jpeg-encoder = { version = "0.7.1", features = ["simd"] }
 # Decodes the JPEG layouts zune-jpeg 0.5.15 gets wrong (image_convert/jpeg.rs). Without rayon:
 # it starts its own threads per component for larger images.
 jpeg-decoder = { version = "0.3.2", default-features = false }
+# Counts a GIF's frames without decoding them, so animated GIFs are copied instead of
+# flattened (docs/gif-conversion.md). The same crate `image` already uses.
+gif = { version = "0.14.2", default-features = false, features = ["std"] }
 # First-run setup downloads the pinned HandBrakeCLI (src/download.rs): HTTPS through
 # rustls with the ring provider and the webpki root store (no OpenSSL, no gzip), SHA-256
 # before anything is extracted, and a pure-Rust inflate for the zip.

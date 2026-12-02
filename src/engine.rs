@@ -1055,7 +1055,8 @@ impl Actor {
         self.save()?;
         self.record_archives()?;
         self.check_vault()?;
-        self.record_skipped()
+        self.record_skipped()?;
+        self.record_animated_gifs(0)
     }
 
     fn request_extraction(&mut self, config: Config, setup: ArchiveSetup) -> Result<()> {
@@ -1644,10 +1645,12 @@ impl Actor {
             Ok(planned) => {
                 let s = self.session.as_mut().context("Missing session")?;
                 let (files, folders) = (planned.jobs.len(), planned.folders.len());
+                let appended = s.jobs.len();
                 planned.append(s);
                 let data = json!({"archive":s.jobs[index].input,"files":files,"folders":folders,
                     "jobs":s.jobs.len(),"state":s.state});
                 self.record("INFO", "archive_files_appended", Some(id), data)?;
+                self.record_animated_gifs(appended)?;
                 self.fail_videos_without_handbrake()
             }
             Err(error) => self.fail_archive(
@@ -1689,6 +1692,7 @@ impl Actor {
                 self.save()?;
                 self.record("INFO", "archives_planned", None, data)?;
                 self.record_skipped()?;
+                self.record_animated_gifs(0)?;
                 self.publish();
                 Ok(())
             }
@@ -1763,6 +1767,33 @@ impl Actor {
         let data = json!({"count":s.skipped.len(),"paths":paths,"truncated":s.skipped.len()>SHOWN,
             "names":SYSTEM_FILES});
         self.record("INFO", "system_files_skipped", None, data)
+    }
+    /// Log the animated GIFs a converting scan planned as copies (jobs from `from` on), and
+    /// tell the user, so no animation turns into a still JPEG unnoticed. With Convert on, a
+    /// copy job is always one of them (`planner::plan_sources`).
+    fn record_animated_gifs(&self, from: usize) -> Result<()> {
+        let Some(s) = self.session.as_ref().filter(|s| s.config.convert) else {
+            return Ok(());
+        };
+        let paths: Vec<_> = s
+            .jobs
+            .iter()
+            .skip(from)
+            .filter(|j| j.kind == Kind::Copy)
+            .map(|j| &j.input)
+            .collect();
+        if paths.is_empty() {
+            return Ok(());
+        }
+        const SHOWN: usize = 50;
+        let data = json!({"count":paths.len(),"paths":&paths[..paths.len().min(SHOWN)],
+            "truncated":paths.len()>SHOWN});
+        self.record("INFO", "animated_gifs_copied", None, data)?;
+        let _ = self.send.send(Event::Notice(match paths.len() {
+            1 => "1 animated GIF will be copied unchanged: converting it to JPEG would keep only its first frame.".into(),
+            n => format!("{n} animated GIFs will be copied unchanged: converting them to JPEG would keep only their first frame."),
+        }));
+        Ok(())
     }
     /// Read the source `creation_time` before encoding, so the staged encode can get it back.
     /// A source the reader cannot read fails here, before HandBrake runs: the app could not
@@ -6346,6 +6377,36 @@ mod tests {
             records(root.path(), "handbrake_missing_videos_failed")[0]["data"]["failed"],
             1
         );
+    }
+    #[test]
+    fn an_animated_gif_is_copied_unchanged_with_a_notice_and_a_log() {
+        let root = tempfile::tempdir().unwrap();
+        let (mut a, events) = media_actor(root.path(), &FakeMedia::default());
+        let input = root.path().join("in");
+        fs::create_dir_all(&input).unwrap();
+        fs::create_dir_all(root.path().join("out")).unwrap();
+        let animated = crate::image_convert::test_gif(2);
+        fs::write(input.join("moving.gif"), &animated).unwrap();
+        fs::write(input.join("still.gif"), crate::image_convert::test_gif(1)).unwrap();
+        a.command(Command::Plan(config(root.path()))).unwrap();
+        settle(&mut a);
+        assert!(events.try_iter().any(|e| matches!(
+            &e,
+            Event::Notice(text) if text.starts_with("1 animated GIF will be copied unchanged")
+        )));
+        let logged = records(root.path(), "animated_gifs_copied");
+        assert_eq!(logged.len(), 1);
+        assert_eq!(logged[0]["data"]["count"], 1);
+        let path = logged[0]["data"]["paths"][0].as_str().unwrap();
+        assert!(path.ends_with(r"in\moving.gif"), "{path}");
+        a.command(Command::Resume).unwrap();
+        settle(&mut a);
+        assert_eq!(session(&a).state, BatchState::Finished);
+        assert_eq!(session(&a).failed(), 0);
+        let out = root.path().join("out");
+        assert_eq!(fs::read(out.join("moving.gif")).unwrap(), animated);
+        assert!(out.join("still.jpg").is_file());
+        assert!(!out.join("still.gif").exists());
     }
     #[test]
     fn a_video_started_without_handbrake_fails_as_not_set_up() {

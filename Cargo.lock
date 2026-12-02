@@ -312,6 +312,7 @@ dependencies = [
  "eframe",
  "fast_image_resize",
  "fs2",
+ "gif",
  "image",
  "jpeg-decoder",
  "jpeg-encoder",

@@ -26,6 +26,11 @@ pub const MAX_PIXELS: u64 = 2 * 89_478_485;
 /// The error of a conversion that `cancel` stopped. No output file is left behind.
 pub const STOPPED: &str = "The image conversion was stopped";
 
+/// The error for a GIF with more than one frame. A JPEG would keep only its first frame, so
+/// it is not converted; a scan plans a `.gif` like it as a copy (`is_animated_gif`). Only a
+/// GIF under another extension, or one that changed after the scan, gets here.
+pub const ANIMATED_GIF: &str = "This is an animated GIF: converting it to JPEG would keep only its first frame. Animated GIFs named .gif are copied unchanged; rename it to .gif and scan again";
+
 /// The decoder that read the source.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -276,12 +281,53 @@ fn decode(data: &[u8], path: &Path) -> Result<Decoded> {
     let unidentified = || anyhow!("cannot identify image file '{}'", path.display());
     match image::guess_format(data).map_err(|_| unidentified())? {
         ImageFormat::Jpeg => jpeg::decode(data),
+        ImageFormat::Gif if animated_gif(data) => bail!(ANIMATED_GIF),
         format @ (ImageFormat::Png | ImageFormat::Gif | ImageFormat::Bmp) => {
             decode_other(data, format)
         }
         // Formats outside the accepted extensions (TIFF, WebP, …) are not built in.
         _ => Err(unidentified()),
     }
+}
+
+/// True when the file at `path` is, by its content, a GIF with more than one frame. Only the
+/// block headers are read and the image data is skipped, not decoded, so this costs one read
+/// of the file and no pixel memory. A file that cannot be read, is not a GIF, or breaks
+/// before a second frame is not animated; converting it reports any error as before.
+pub fn is_animated_gif(path: &Path) -> bool {
+    File::open(path).is_ok_and(animated_gif)
+}
+
+/// `is_animated_gif` on a reader: stops at the second frame.
+fn animated_gif(data: impl std::io::Read) -> bool {
+    let mut options = gif::DecodeOptions::new();
+    options.skip_frame_decoding(true);
+    let Ok(mut decoder) = options.read_info(data) else {
+        return false;
+    };
+    let mut frames = 0;
+    while let Ok(Some(_)) = decoder.read_next_frame() {
+        frames += 1;
+        if frames > 1 {
+            return true;
+        }
+    }
+    false
+}
+
+/// A 2×2 GIF with `frames` frames, alternating black and white, for tests of this crate.
+#[cfg(test)]
+pub(crate) fn test_gif(frames: u8) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    let mut encoder = gif::Encoder::new(&mut bytes, 2, 2, &[0, 0, 0, 255, 255, 255]).unwrap();
+    for frame in 0..frames {
+        let pixels = vec![frame % 2; 4];
+        let mut frame = gif::Frame::from_indexed_pixels(2, 2, pixels, None);
+        frame.delay = 10;
+        encoder.write_frame(&frame).unwrap();
+    }
+    drop(encoder);
+    bytes
 }
 
 /// The IEND chunk that closes every PNG.
@@ -310,7 +356,7 @@ fn decode_other(data: &[u8], format: image::ImageFormat) -> Result<Decoded> {
     // loading the pixels (the worker read `info["exif"]` right after opening).
     let exif = decoder.exif_metadata().map_err(decode_error)?;
     let color = decoder.color_type();
-    // A GIF yields its first frame, composed on its canvas.
+    // A GIF has one frame here (`decode` refuses animated ones), composed on its canvas.
     let image = image::DynamicImage::from_decoder(decoder).map_err(decode_error)?;
     Ok(Decoded {
         pixels: Pixels {
@@ -944,19 +990,51 @@ mod tests {
         assert_eq!(estimate >> 20, 208);
     }
     #[test]
-    fn an_animated_gif_gives_its_first_frame() {
+    fn an_animated_gif_is_detected_and_not_flattened() {
         let root = tempfile::tempdir().unwrap();
-        let path = root.path().join("animated.gif");
+        let write = |name: &str, bytes: &[u8]| {
+            let path = root.path().join(name);
+            fs::write(&path, bytes).unwrap();
+            path
+        };
         let frame =
             |colour: [u8; 4]| image::Frame::new(RgbaImage::from_pixel(24, 16, Rgba(colour)));
-        let mut encoder = image::codecs::gif::GifEncoder::new(File::create(&path).unwrap());
-        encoder
+        let mut animated = Vec::new();
+        image::codecs::gif::GifEncoder::new(&mut animated)
             .encode_frames([frame([255, 0, 0, 255]), frame([0, 0, 255, 255])])
             .unwrap();
-        drop(encoder);
-        let (outcome, output) = run(&path, MAX).unwrap();
-        assert_eq!((outcome.width, outcome.height), (24, 16));
-        assert_near(decoded(&output).get_pixel(12, 8), [255, 0, 0]);
+        let still = test_gif(1);
+        let two = test_gif(2);
+
+        let path = write("animated.gif", &animated);
+        assert!(is_animated_gif(&path));
+        let error = run(&path, MAX).unwrap_err().to_string();
+        assert_eq!(error, ANIMATED_GIF);
+        assert!(!root.path().join("animated.gif.out.jpg").exists());
+        // By content: the same GIF named .png is refused too.
+        assert!(is_animated_gif(&write("animated.png", &two)));
+        assert_eq!(
+            run(&root.path().join("animated.png"), MAX)
+                .unwrap_err()
+                .to_string(),
+            ANIMATED_GIF
+        );
+
+        // One frame converts as before.
+        let path = write("still.gif", &still);
+        assert!(!is_animated_gif(&path));
+        let (outcome, _) = run(&path, MAX).unwrap();
+        assert_eq!((outcome.width, outcome.height), (2, 2));
+
+        // Not a GIF, cut before the second frame, unreadable: not animated; converting
+        // reports their errors as before.
+        assert!(!is_animated_gif(&write("text.gif", b"not an image")));
+        let cut = write("cut.gif", &two[..two.len() - 12]);
+        assert!(!is_animated_gif(&cut));
+        assert!(!is_animated_gif(&root.path().join("missing.gif")));
+        let error = run(&root.path().join("text.gif"), MAX).unwrap_err();
+        assert!(error.to_string().starts_with("cannot identify image file"));
+        assert!(!matches!(run(&cut, MAX), Err(e) if e.to_string() == ANIMATED_GIF));
     }
     #[test]
     fn cmyk_progressive_and_grey_jpegs_convert() {
@@ -1827,14 +1905,10 @@ with Image.open(source) as image:
             let p = rgb.get_pixel(x, y);
             Rgba([p[0] & 0xE0, p[1] & 0xE0, p[2] & 0xC0, 255])
         });
+        // One frame: an animated GIF is refused on purpose (ANIMATED_GIF), unlike Pillow.
         let mut encoder =
-            image::codecs::gif::GifEncoder::new(File::create(add("animated.gif")).unwrap());
-        encoder
-            .encode_frames([
-                image::Frame::new(first),
-                image::Frame::new(RgbaImage::from_pixel(w, h, Rgba([0, 0, 255, 255]))),
-            ])
-            .unwrap();
+            image::codecs::gif::GifEncoder::new(File::create(add("palette.gif")).unwrap());
+        encoder.encode_frames([image::Frame::new(first)]).unwrap();
         drop(encoder);
         files
     }
