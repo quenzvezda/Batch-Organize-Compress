@@ -7,6 +7,7 @@ pub mod image_convert;
 pub mod input;
 pub mod metadata;
 pub mod model;
+pub mod mover;
 pub mod parallel;
 pub mod paths;
 pub mod planner;

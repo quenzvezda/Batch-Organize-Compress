@@ -24,7 +24,7 @@ pub type Wake = Arc<dyn Fn() + Send + Sync>;
 
 /// Runs on a worker thread around its work: below-normal CPU priority first, then the work,
 /// then `finished` and `wake`, so `done` is true by the time the engine is woken.
-fn worker<T: Send + 'static>(
+pub(crate) fn worker<T: Send + 'static>(
     name: &str,
     finished: Arc<AtomicBool>,
     wake: Option<Wake>,

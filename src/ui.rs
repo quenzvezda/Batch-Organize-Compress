@@ -118,6 +118,32 @@ fn decode_png(bytes: &[u8]) -> Option<image::RgbaImage> {
 /// Windows `/t` above 0 implies `/f`, so this warning is shown wherever shutdown is offered.
 const FORCE_CLOSE_WARNING: &str = "Windows force-closes other open apps when the delay ends, so unsaved work in them can be lost.";
 
+/// The move to Archived originals in progress, from the engine's `Event::MoveProgress`.
+#[derive(Debug, Clone, PartialEq)]
+struct MoveCard {
+    done: usize,
+    total: usize,
+    bytes_done: u64,
+    bytes_total: u64,
+    /// The file being moved, relative to Input.
+    current: PathBuf,
+    /// Stop was clicked; the file in progress still finishes.
+    stopping: bool,
+}
+impl MoveCard {
+    /// The moved share for the progress bar: by bytes once their total is known, else by
+    /// files.
+    fn fraction(&self) -> f32 {
+        if self.bytes_total > 0 {
+            (self.bytes_done as f64 / self.bytes_total as f64).min(1.0) as f32
+        } else if self.total > 0 {
+            self.done as f32 / self.total as f32
+        } else {
+            0.0
+        }
+    }
+}
+
 /// A shutdown the engine scheduled or restored. Stays visible until cancelled or dismissed.
 struct ShutdownBanner {
     pending: PendingShutdown,
@@ -314,6 +340,9 @@ pub struct App {
     awake: bool,
     /// The "move the other files to Archived originals" confirmation is open.
     others_prompt: bool,
+    /// Files are being moved to Archived originals (`Command::ArchiveOthers`), until
+    /// `Event::MoveFinished`. Scanning, starting and editing the setup wait for it.
+    moving: Option<MoveCard>,
     /// A folder dropped on the window, waiting for "Use as Input / Output".
     dropped: Option<PathBuf>,
     /// Bundled presets discovered in `locations.presets` as `(PresetName, path)`.
@@ -434,6 +463,7 @@ impl App {
             prev_batch_state: None,
             awake: false,
             others_prompt: false,
+            moving: None,
             dropped: None,
             bundled_presets: discover_presets(&locations.presets),
         };
@@ -626,12 +656,18 @@ impl App {
             parallel: self.parallel,
         }
     }
+    /// A command is unanswered or files are being moved: the buttons that send work wait.
+    fn busy(&self) -> bool {
+        self.pending || self.moving.is_some()
+    }
+    /// No queue is open: there is none, or it finished or was stopped.
+    fn queue_closed(&self) -> bool {
+        self.batch
+            .as_ref()
+            .is_none_or(|s| matches!(s.state, BatchState::Finished | BatchState::Stopped))
+    }
     fn can_edit(&self) -> bool {
-        !self.pending
-            && self
-                .batch
-                .as_ref()
-                .is_none_or(|s| matches!(s.state, BatchState::Finished | BatchState::Stopped))
+        !self.busy() && self.queue_closed()
     }
     /// Scan only needs Input. Output is checked when a batch starts.
     fn folders_ready(&self) -> bool {
@@ -814,6 +850,25 @@ impl App {
                     self.notice = Some(("Scan cancelled. No conversion was started.".into(), false))
                 }
                 Event::Notice(message) => self.notice = Some((message, false)),
+                Event::MoveProgress {
+                    done,
+                    total,
+                    bytes_done,
+                    bytes_total,
+                    current,
+                } => {
+                    let stopping = self.moving.as_ref().is_some_and(|card| card.stopping);
+                    self.moving = Some(MoveCard {
+                        done,
+                        total,
+                        bytes_done,
+                        bytes_total,
+                        current,
+                        stopping,
+                    });
+                }
+                // The notice with the result and the new scan of Input follow.
+                Event::MoveFinished { .. } => self.moving = None,
                 Event::InputScanned { inventory, prompt } => {
                     self.archive_prompt = prompt && inventory.archive_sets > 0;
                     self.inventory = Some((self.input.trim().to_owned(), inventory));
@@ -1993,7 +2048,19 @@ impl App {
                         .collect();
                     pausing_text(&files, self.combined_progress())
                 });
-                let (title, hint): (String, String) = match (pausing, state) {
+                let moving = self.moving.as_ref().map(|card| {
+                    (
+                        s.move_title.to_owned(),
+                        i18n::move_progress(
+                            self.ui_prefs.language,
+                            card.done,
+                            card.total,
+                            card.bytes_done,
+                            card.bytes_total,
+                        ),
+                    )
+                });
+                let (title, hint): (String, String) = match (moving.or(pausing), state) {
                     (Some(text), _) => text,
                     (None, state) => match state {
                         Some(BatchState::Running) if extracting => (
@@ -2067,6 +2134,7 @@ impl App {
                     },
                 };
                 let status = match state {
+                    _ if self.moving.is_some() => BLUE,
                     _ if inventory_archives.is_some_and(|count| count > 0) => AMBER,
                     _ if inventory_archives == Some(0) => BLUE,
                     Some(state) => batch_label(state, extracting).1,
@@ -2101,7 +2169,7 @@ impl App {
                         if matches!(state, Some(BatchState::Ready | BatchState::Paused))
                             && tip(
                                 ui.add_enabled(
-                                    !self.pending,
+                                    !self.busy(),
                                     egui::Button::new(s.edit_setup).min_size(Vec2::new(0.0, 32.0)),
                                 ),
                                 EDIT_SETUP_TIP,
@@ -2119,7 +2187,7 @@ impl App {
                         if retry_shown
                             && tip(
                                 ui.add_enabled(
-                                    !self.pending && retryable > 0,
+                                    !self.busy() && retryable > 0,
                                     egui::Button::new(s.retry_failed)
                                         .min_size(Vec2::new(0.0, 32.0)),
                                 ),
@@ -2184,7 +2252,7 @@ impl App {
                         {
                             self.restore();
                         }
-                        if self.pending {
+                        if self.busy() {
                             ui.spinner();
                         }
 
@@ -2280,7 +2348,7 @@ impl App {
             return;
         }
         let enabled =
-            action.enabled() && !self.pending && (action != Primary::Scan || self.folders_ready());
+            action.enabled() && !self.busy() && (action != Primary::Scan || self.folders_ready());
         let label = match action {
             Primary::Scan => s.scan_input,
             Primary::Start => s.start_batch,
@@ -2391,7 +2459,10 @@ impl App {
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(BG).inner_margin(0))
             .show(ctx, |ui| {
-                let inventory = self.can_edit().then(|| self.inventory().cloned()).flatten();
+                // Still shown while its files move, with the move's progress in its banner.
+                let inventory = (self.can_edit() || self.moving.is_some() && self.queue_closed())
+                    .then(|| self.inventory().cloned())
+                    .flatten();
                 let extracting = self.batch.as_ref().is_some_and(|st| st.extracting);
                 let total = self.batch.as_ref().map_or(0, |st| st.jobs.len());
                 let state = self.shown_state();
@@ -2814,7 +2885,10 @@ impl App {
                 });
             ui.add_space(8.0);
         }
-        if self.convert && !inventory.others.is_empty() {
+        if self.moving.is_some() {
+            self.move_card(ui);
+            ui.add_space(8.0);
+        } else if self.convert && !inventory.others.is_empty() {
             let types = input::extension_counts(&inventory.others, 4);
             egui::Frame::new()
                 .fill(BLUE.gamma_multiply(0.08))
@@ -2839,7 +2913,7 @@ impl App {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui
                                 .add_enabled(
-                                    !self.archived_originals.trim().is_empty() && !self.pending,
+                                    !self.archived_originals.trim().is_empty() && !self.busy(),
                                     egui::Button::new(
                                         RichText::new(s.inv_others_action).size(12.0),
                                     )
@@ -2874,6 +2948,74 @@ impl App {
                         });
                 }
             });
+    }
+
+    /// The move to Archived originals in progress, in place of the banner that started it:
+    /// the file being moved (its full path on hover), files and bytes so far, an overall bar
+    /// and Stop. Not modal, so the window stays usable; the engine refuses scans and starts
+    /// until the move ends.
+    fn move_card(&mut self, ui: &mut egui::Ui) {
+        let Some(card) = self.moving.clone() else {
+            return;
+        };
+        let lang = self.ui_prefs.language;
+        let s = i18n::tr(lang);
+        let name = filename(&card.current);
+        let full = display_path(&Path::new(self.input.trim()).join(&card.current));
+        let counts = i18n::move_progress(
+            lang,
+            card.done,
+            card.total,
+            card.bytes_done,
+            card.bytes_total,
+        );
+        let mut stop = false;
+        egui::Frame::new()
+            .fill(BLUE.gamma_multiply(0.08))
+            .stroke(egui::Stroke::new(1.0_f32, BLUE.gamma_multiply(0.32)))
+            .corner_radius(7)
+            .inner_margin(egui::Margin::symmetric(12, 9))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    stop = ui
+                        .add_enabled(
+                            !card.stopping,
+                            egui::Button::new(
+                                RichText::new(if card.stopping {
+                                    s.move_stopping
+                                } else {
+                                    s.move_stop
+                                })
+                                .size(12.0),
+                            )
+                            .min_size(Vec2::new(0.0, 28.0)),
+                        )
+                        .on_hover_text(s.move_stop_tip)
+                        .on_disabled_hover_text(s.move_stop_tip)
+                        .clicked();
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new(s.move_title).size(12.5).strong());
+                        if !name.is_empty() {
+                            ui.add(egui::Label::new(RichText::new(&name).size(11.5)).truncate())
+                                .on_hover_text(&full);
+                        }
+                        ui.label(RichText::new(&counts).size(11.5).color(MUTED));
+                    });
+                });
+                ui.add_space(6.0);
+                ui.add(
+                    egui::ProgressBar::new(card.fraction())
+                        .fill(BLUE)
+                        .desired_height(5.0),
+                );
+            });
+        if stop {
+            if let Some(card) = &mut self.moving {
+                card.stopping = true;
+            }
+            self.send(Command::StopMove);
+        }
     }
 
     /// Files dragged from Explorer. winit 0.30 reports no cursor position during the drag

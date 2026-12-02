@@ -6,7 +6,8 @@ Features that are decided or under discussion. When an item ships, it moves to
 Last reviewed 2026-12-02. Shipped in 0.2.3: keep the PC awake, more video formats and
 WMV recording dates, reporting and archiving non-media files, the size summary, WebP,
 keeping the source JPEG when re-encoding does not shrink it, and dropping a folder to set
-Input or Output.
+Input or Output. Since then (unreleased): `Move to Archived originals` runs on a worker
+thread with progress and Stop.
 
 | # | Feature | Effort | Status |
 | --- | --- | --- | --- |
@@ -36,8 +37,9 @@ To settle while implementing:
 
 - Name collisions in Input: the recommendation is to skip the item and list it, never
   replace, as `Move to Archived originals` does.
-- The move should run on the engine thread (or a worker it owns) and reuse
-  `input::move_other`: rename on one volume, verified copy then delete across volumes.
+- The move can reuse `mover::Mover`, which already runs `input::move_other` (rename on one
+  volume, verified copy then delete across volumes) on a thread the engine owns, with
+  progress events and Stop, for `Move to Archived originals`.
 - The drop chooser then offers *Use as Input*, *Use as Output* and *Move into Input*.
 
 ## 2. Images with transparency keep it — Open

@@ -26,13 +26,38 @@ Input inventory lists the other files (archive volumes and system files aside) w
 types, *37 files are not image or video — left out of the batch (webp ×20, pdf ×12, txt
 ×5)*, and **Move to Archived originals** moves them there after a confirmation, each to
 the same relative path (`Input/A/notes.txt` → `Archived originals/A/notes.txt`), then
-scans Input again (`input::archive_others`). Nothing is replaced: a file whose target
-exists stays in Input and the notice names it. On one volume a move is a rename; across
-volumes the file is copied, flushed and compared before the source is deleted, so an
-interruption leaves each file in one place or the other. The move runs on the engine
-thread and only without an open queue, like a scan. The files a plan leaves out are also
-logged and announced when the batch is planned (`Session::skipped`), whether or not they
-were moved.
+scans Input again. Nothing is replaced: a file whose target exists stays in Input and the
+notice names it. On one volume a move is a rename; across volumes the file is copied,
+flushed and compared before the source is deleted (`input::move_other`), so an
+interruption leaves each file in one place or the other. The files a plan leaves out are
+also logged and announced when the batch is planned (`Session::skipped`), whether or not
+they were moved.
+
+**The move runs on a thread of the engine's** (`mover::Mover`), so a large move across
+drives blocks neither other commands nor snapshots. `Command::ArchiveOthers` is accepted
+only without an open queue (no job in flight, no session or a Finished or Stopped one) and
+without another move; it scans Input, builds the moves (`input::others_to_archive`, which
+checks Archived originals with `paths::inspect_archived_originals` before anything moves),
+starts the thread and returns. The thread reads the sizes, then moves one file after the
+other. Every engine tick (at most 50 ms apart, and at once when the thread ends and wakes the
+loop) sends `Event::MoveProgress` with the files handled of the total, their bytes plus what
+is copied of the current file, and that file's path, but only when something changed. When
+the thread has ended the engine logs `non_media_archived`, sends `Event::MoveFinished`
+(`moved`, `kept`, `stopped`), the notice, and the new scan of Input.
+
+While files move, the engine refuses Scan input, planning (Start batch and the answers to
+its questions), Extract archives, Restore queue, Resume, Retry failed and a second move with
+*Wait until the files have been moved to Archived originals.*; settings and Stop are
+accepted. **Stop** (`Command::StopMove`) moves no further file: the file in progress is
+finished (a rename, or the copy that is verified before its source is deleted), and every
+file not attempted stays in Input, reported as kept with the reason `Stopped` (the notice
+starts *Stopped after moving 12 files to Archived originals.*). Closing the window stops the
+move the same way and waits for that file.
+
+The GUI shows the move in place of the banner that started it: the file being moved (its
+full path on hover), *3/120 files · 1.2 GB of 4.8 GB*, an overall bar (by bytes) and
+**Stop**. The status line says the same; scanning, starting and the setup wait until
+`MoveFinished`.
 
 **Media by extension, `.ts` by content.** A file is an image or a video by its extension
 (`model::media_kind`), with one exception: `.ts` is also the extension of TypeScript source,

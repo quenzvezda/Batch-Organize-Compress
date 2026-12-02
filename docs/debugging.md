@@ -192,10 +192,13 @@ the first 50 `paths` and `truncated`: they are copied unchanged instead of conve
 [GIF conversion](gif-conversion.md)). A scan with Convert on logs `non_media_left_out`
 (`count`, the first 50 `paths`, `truncated`, and `types`, e.g. `webp ×20, pdf ×5`) for the
 files that are neither images nor videos (system files aside) and shows the same count as a
-notice. **Move to Archived originals** in the Input inventory logs `non_media_archived`
-(`archived`, `moved`, the first 50 moved `paths`, and `kept`/`kept_count` for files that
-stayed in Input, each with its `error`), at WARN when any stayed. An archive extracted
-again after the batch started logs its own record for its files.
+notice. **Move to Archived originals** in the Input inventory logs
+`non_media_move_started` (`input`, `archived`, `files`) when its thread starts, then
+`non_media_archived` when it ends (`archived`, `moved`, the first 50 moved `paths`,
+`kept`/`kept_count` for files that stayed in Input, each with its `error`, and `stopped`
+when **Stop** ended it early; its files not attempted have the error `Stopped`), at WARN
+when any stayed. An archive extracted again after the batch started logs its own record
+for its files.
 
 Every `output_published` has `bytes`, the published size (`Job.output_size`, null when it
 could not be read), and `batch_finished` sums them up: `measured_files`, `input_bytes` and

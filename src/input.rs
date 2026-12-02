@@ -7,8 +7,9 @@ use anyhow::{Context, Result, ensure};
 use std::{
     collections::BTreeSet,
     fs,
-    io::{self, Write},
-    path::{Path, PathBuf},
+    io::{self, Read, Write},
+    path::{Component, Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
 };
 use walkdir::WalkDir;
 
@@ -112,35 +113,57 @@ pub fn extension_counts(paths: &[PathBuf], shown: usize) -> String {
     text
 }
 
-/// What `archive_others` did: the files moved and the ones it left in Input, with why.
-#[derive(Debug, Default)]
-pub struct MovedOthers {
-    pub moved: Vec<PathBuf>,
-    pub kept: Vec<(PathBuf, String)>,
+/// Files to move from Input to the same relative path below Archived originals
+/// (`Input/A/notes.txt` → `Archived originals/A/notes.txt`), as extraction does with archive
+/// volumes. `mover::Mover` moves them, one `move_other` each.
+#[derive(Debug, Clone)]
+pub struct Moves {
+    /// The canonical Input folder.
+    pub input: PathBuf,
+    /// Archived originals, checked to be apart from Input and Output.
+    pub archived: PathBuf,
+    /// Relative to both, in the order they are moved.
+    pub files: Vec<PathBuf>,
 }
 
-/// Move the files a converting batch leaves out (`Inventory::others`, scanned again here)
-/// from Input to the same relative path below Archived originals, as extraction does with
-/// archive volumes. Nothing is replaced: a file whose target exists stays in Input. On one
-/// volume a move is a rename; across volumes the file is copied, flushed and compared before
-/// the source is deleted. Each file is independent, so an interruption leaves every file in
-/// one place or the other, never lost.
-pub fn archive_others(input: &Path, archived: &Path) -> Result<MovedOthers> {
-    let (inventory, _) = scan(input)?;
-    let input = inventory.input;
-    let archived = paths::inspect_archived_originals(archived, &input, Path::new(""))?;
-    let mut result = MovedOthers::default();
-    for relative in inventory.others {
-        let (source, target) = (input.join(&relative), archived.join(&relative));
-        match move_other(&source, &target) {
-            Ok(()) => result.moved.push(relative),
-            Err(error) => result.kept.push((relative, format!("{error:#}"))),
-        }
+/// The moves of `files` (relative to the canonical `input`) to below `archived`. Archived
+/// originals is checked first (`paths::inspect_archived_originals`; `output` may be empty), so
+/// nothing moves when it lies inside Input or Output. A path that is not plainly relative
+/// (`..`, a root) is refused, since a checkpoint can be edited by hand.
+pub fn moves_to_archived(
+    input: &Path,
+    archived: &Path,
+    output: &Path,
+    files: Vec<PathBuf>,
+) -> Result<Moves> {
+    let archived = paths::inspect_archived_originals(archived, input, output)?;
+    for file in &files {
+        ensure!(
+            file.components().next().is_some()
+                && file.components().all(|c| matches!(c, Component::Normal(_))),
+            "Not a file below Input: {}",
+            paths::display(file)
+        );
     }
-    Ok(result)
+    Ok(Moves {
+        input: input.to_owned(),
+        archived,
+        files,
+    })
 }
 
-fn move_other(source: &Path, target: &Path) -> Result<()> {
+/// The files a converting batch leaves out (`Inventory::others`, scanned again here), to move
+/// to Archived originals.
+pub fn others_to_archive(input: &Path, archived: &Path) -> Result<Moves> {
+    let (inventory, _) = scan(input)?;
+    moves_to_archived(&inventory.input, archived, Path::new(""), inventory.others)
+}
+
+/// Move one file to `target` without replacing anything there. On one volume a move is a
+/// rename; across volumes the file is copied, flushed and compared before the source is
+/// deleted, so an interruption leaves it in one place or the other, never lost. `copied`
+/// counts the bytes of such a copy as they are written (a rename adds nothing).
+pub(crate) fn move_other(source: &Path, target: &Path, copied: &AtomicU64) -> Result<()> {
     let parent = target.parent().context("Missing target folder")?;
     fs::create_dir_all(parent)?;
     missing(target)?;
@@ -151,7 +174,7 @@ fn move_other(source: &Path, target: &Path) -> Result<()> {
         Err(error) if error.raw_os_error() == Some(17) => {}
         Err(error) => return Err(error.into()),
     }
-    copy_original(source, target)?;
+    copy_original(source, target, Some(copied))?;
     ensure!(
         planner::fingerprint(target)?.0 == before.0 && planner::fingerprint(source)? == before,
         "The file changed while it was being moved"
@@ -245,16 +268,29 @@ fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
     fs::rename(from, to)
 }
 
-/// Use a link when possible and a flushed, no-replace copy across drives or shares.
-fn copy_original(source: &Path, target: &Path) -> Result<()> {
+/// Counts the bytes read through it, for the progress of a copy.
+struct Counted<'a, R>(R, &'a AtomicU64);
+impl<R: Read> Read for Counted<'_, R> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let n = self.0.read(buffer)?;
+        self.1.fetch_add(n as u64, Ordering::Relaxed);
+        Ok(n)
+    }
+}
+
+/// Use a link when possible and a flushed, no-replace copy across drives or shares. `copied`
+/// counts the bytes copied so far.
+fn copy_original(source: &Path, target: &Path, copied: Option<&AtomicU64>) -> Result<()> {
     if fs::hard_link(source, target).is_ok() {
         return Ok(());
     }
     missing(target)?;
-    let mut source = fs::File::open(source)?;
+    let source = fs::File::open(source)?;
     let mut temp =
         tempfile::NamedTempFile::new_in(target.parent().context("Missing archive folder")?)?;
-    io::copy(&mut source, &mut temp)?;
+    let unused = AtomicU64::new(0);
+    let mut reader = Counted(&source, copied.unwrap_or(&unused));
+    io::copy(&mut reader, &mut temp)?;
     if let Ok(modified) = source.metadata()?.modified() {
         temp.as_file().set_modified(modified)?;
     }
@@ -331,7 +367,7 @@ pub(crate) fn commit_archive(
             let temp = staging
                 .path()
                 .join(target.file_name().context("Missing volume name")?);
-            copy_original(source, &temp)
+            copy_original(source, &temp, None)
                 .with_context(|| format!("Cannot archive {}", paths::display(source)))?;
             ensure!(
                 planner::fingerprint(source)? == before,
@@ -502,29 +538,73 @@ mod tests {
     }
 
     #[test]
-    fn archive_others_moves_by_relative_path_and_never_replaces() {
+    fn others_go_to_the_same_relative_path_below_archived_originals() {
         let root = tempfile::tempdir().unwrap();
         let (input, archived) = (root.path().join("in"), root.path().join("archived"));
         write(&input.join("A/notes.txt"), b"notes");
         write(&input.join("A/photo.jpg"), b"jpg");
         write(&input.join("B/sub/scan.pdf"), b"pdf");
-        write(&archived.join("B/sub/scan.pdf"), b"older");
-        let result = archive_others(&input, &archived).unwrap();
-        assert_eq!(result.moved, [PathBuf::from("A").join("notes.txt")]);
-        assert_eq!(result.kept.len(), 1);
-        assert!(
-            result.kept[0].1.contains("already exists"),
-            "{:?}",
-            result.kept
+        let moves = others_to_archive(&input, &archived).unwrap();
+        assert_eq!(moves.input, input.canonicalize().unwrap());
+        assert!(moves.archived.is_absolute());
+        let files: Vec<_> = moves.files.iter().map(|p| display_relative(p)).collect();
+        assert_eq!(
+            files,
+            ["A/notes.txt", "B/sub/scan.pdf"],
+            "media stays in Input"
         );
-        assert_eq!(fs::read(archived.join("A/notes.txt")).unwrap(), b"notes");
-        assert!(!input.join("A/notes.txt").exists());
-        assert!(input.join("A/photo.jpg").exists(), "media stays in Input");
-        assert_eq!(fs::read(input.join("B/sub/scan.pdf")).unwrap(), b"pdf");
-        assert_eq!(fs::read(archived.join("B/sub/scan.pdf")).unwrap(), b"older");
-        // Archived originals inside Input is refused before anything moves.
-        assert!(archive_others(&input, &input.join("A")).is_err());
-        assert!(input.join("B/sub/scan.pdf").exists());
+        // Archived originals inside Input or Output is refused before anything moves.
+        assert!(others_to_archive(&input, &input.join("A")).is_err());
+        let output = root.path().join("out");
+        fs::create_dir_all(&output).unwrap();
+        let output = output.canonicalize().unwrap();
+        assert!(moves_to_archived(&moves.input, &output.join("x"), &output, Vec::new()).is_err());
+        // A path out of Input, as a hand-edited checkpoint could hold, is refused.
+        for bad in ["../escape.txt", ""] {
+            assert!(
+                moves_to_archived(&moves.input, &archived, Path::new(""), vec![bad.into()])
+                    .is_err(),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn move_other_never_replaces_and_counts_nothing_for_a_rename() {
+        let root = tempfile::tempdir().unwrap();
+        write(&root.path().join("in/a.txt"), b"new");
+        write(&root.path().join("out/a.txt"), b"old");
+        write(&root.path().join("in/b.txt"), b"bee");
+        let copied = AtomicU64::new(0);
+        let error = move_other(
+            &root.path().join("in/a.txt"),
+            &root.path().join("out/a.txt"),
+            &copied,
+        )
+        .unwrap_err();
+        assert!(format!("{error:#}").contains("already exists"), "{error:#}");
+        assert_eq!(fs::read(root.path().join("out/a.txt")).unwrap(), b"old");
+        assert_eq!(fs::read(root.path().join("in/a.txt")).unwrap(), b"new");
+        move_other(
+            &root.path().join("in/b.txt"),
+            &root.path().join("out/sub/b.txt"),
+            &copied,
+        )
+        .unwrap();
+        assert_eq!(fs::read(root.path().join("out/sub/b.txt")).unwrap(), b"bee");
+        assert!(!root.path().join("in/b.txt").exists());
+        assert_eq!(copied.load(Ordering::Relaxed), 0, "one volume: a rename");
+    }
+
+    #[test]
+    fn a_counted_copy_reports_its_bytes() {
+        let root = tempfile::tempdir().unwrap();
+        write(&root.path().join("a.bin"), &[7u8; 3000]);
+        let copied = AtomicU64::new(0);
+        let source = fs::File::open(root.path().join("a.bin")).unwrap();
+        let mut sink = Vec::new();
+        io::copy(&mut Counted(&source, &copied), &mut sink).unwrap();
+        assert_eq!((sink.len(), copied.load(Ordering::Relaxed)), (3000, 3000));
     }
 
     fn display_relative(path: &Path) -> String {

@@ -70,6 +70,10 @@ pub(super) struct Strings {
     pub inv_others_detail: &'static str,
     pub inv_others_confirm: &'static str,
     pub inv_others_cancel: &'static str,
+    pub move_title: &'static str,
+    pub move_stop: &'static str,
+    pub move_stopping: &'static str,
+    pub move_stop_tip: &'static str,
     pub drop_overlay: &'static str,
     pub drop_title: &'static str,
     pub drop_use_input: &'static str,
@@ -286,6 +290,10 @@ pub(super) const EN: Strings = Strings {
     inv_others_detail: "They stay in Input unless you move them. Nothing in Archived originals is replaced.",
     inv_others_confirm: "Move files",
     inv_others_cancel: "Cancel",
+    move_title: "Moving files to Archived originals",
+    move_stop: "Stop",
+    move_stopping: "Stopping…",
+    move_stop_tip: "Stop after the file being moved now. The other files stay in Input.",
     drop_overlay: "Drop a folder to use it as Input or Output",
     drop_title: "Use this folder as",
     drop_use_input: "Input",
@@ -499,6 +507,10 @@ pub(super) const ID: Strings = Strings {
     inv_others_detail: "File tetap di Input kecuali Anda memindahkannya. Tidak ada file di Archived originals yang ditimpa.",
     inv_others_confirm: "Pindahkan file",
     inv_others_cancel: "Batal",
+    move_title: "Memindahkan file ke Archived originals",
+    move_stop: "Hentikan",
+    move_stopping: "Menghentikan…",
+    move_stop_tip: "Berhenti setelah file yang sedang dipindahkan selesai. File lainnya tetap di Input.",
     drop_overlay: "Lepaskan folder untuk dijadikan Input atau Output",
     drop_title: "Jadikan folder ini sebagai",
     drop_use_input: "Input",
@@ -758,6 +770,27 @@ pub(super) fn others_move_question(lang: Language, n: usize, archived: &str) -> 
     }
 }
 
+/// `3/120 files · 1.2 GB of 4.8 GB` while files move to Archived originals.
+pub(super) fn move_progress(
+    lang: Language,
+    done: usize,
+    total: usize,
+    bytes_done: u64,
+    bytes_total: u64,
+) -> String {
+    let (moved, all) = (
+        batch_mover::archive::size(bytes_done),
+        batch_mover::archive::size(bytes_total),
+    );
+    match lang {
+        Language::En => format!(
+            "{done}/{total} file{} · {moved} of {all}",
+            if total == 1 { "" } else { "s" }
+        ),
+        Language::Id => format!("{done}/{total} file · {moved} dari {all}"),
+    }
+}
+
 pub(super) fn groups_hint(lang: Language, n: usize, extracting: bool) -> String {
     match (lang, extracting) {
         (Language::En, true) => format!("{n} archive{}", if n == 1 { "" } else { "s" }),
@@ -788,6 +821,18 @@ pub(super) fn failed_pill(lang: Language, failed: usize) -> String {
 mod tests {
     use super::*;
     use batch_mover::model::Sizes;
+
+    #[test]
+    fn move_progress_counts_files_and_bytes() {
+        assert_eq!(
+            move_progress(Language::En, 3, 120, 1_200_000_000, 4_800_000_000),
+            "3/120 files · 1.2 GB of 4.8 GB"
+        );
+        assert_eq!(
+            move_progress(Language::Id, 0, 1, 0, 5),
+            "0/1 file · 0 bytes dari 5 bytes"
+        );
+    }
 
     #[test]
     fn finished_sizes_says_how_much_smaller_or_larger() {

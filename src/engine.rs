@@ -3,6 +3,7 @@ use crate::{
     diagnostics::Log,
     metadata::{self, Media, Problem},
     model::*,
+    mover::{self, Mover},
     parallel, paths, planner,
     power::{self, Abort, PendingShutdown, Power},
     session, sound,
@@ -32,10 +33,15 @@ pub enum Command {
     ScanInput(PathBuf),
     /// Move the files a converting batch would leave out (`Inventory::others`) from `input`
     /// to Archived originals, then scan Input again. Only without an open queue, like a scan.
+    /// The files move on a thread of the engine's (`mover::Mover`): the command returns once
+    /// the move has started, `Event::MoveProgress` reports it, `Event::MoveFinished` ends it.
     ArchiveOthers {
         input: PathBuf,
         archived: PathBuf,
     },
+    /// Move no further file of the running `ArchiveOthers`. The file in progress is finished;
+    /// the others stay in Input and are reported as kept (`mover::STOPPED`).
+    StopMove,
     ExtractArchives {
         config: Config,
         setup: ArchiveSetup,
@@ -93,6 +99,7 @@ impl Command {
             Self::Plan(_) => "plan",
             Self::ScanInput(_) => "scan_input",
             Self::ArchiveOthers { .. } => "archive_others",
+            Self::StopMove => "stop_move",
             Self::ExtractArchives { .. } => "extract_archives",
             Self::StartBatch(_) => "start_batch",
             Self::ConfirmPlan { .. } => "confirm_plan",
@@ -156,6 +163,24 @@ pub enum Event {
     Parallel {
         limit: usize,
         auto: bool,
+    },
+    /// How far the move of `Command::ArchiveOthers` has come: files handled (moved or kept)
+    /// of `total`, their bytes plus the copied part of the current file, and the file being
+    /// moved, relative to Input. Sent when the move starts and whenever this changes.
+    MoveProgress {
+        done: usize,
+        total: usize,
+        bytes_done: u64,
+        bytes_total: u64,
+        current: PathBuf,
+    },
+    /// The move has ended: `moved` files are in Archived originals, `kept` stayed in Input
+    /// (a target that exists, a file that changed, or not attempted after `StopMove`). The
+    /// notice and the new scan of Input follow.
+    MoveFinished {
+        moved: usize,
+        kept: usize,
+        stopped: bool,
     },
     /// The engine has handled this many commands (every command but `Log` and `Wake`), in
     /// the order they were sent, whether they succeeded or not. Sent after the command's
@@ -324,6 +349,7 @@ impl Engine {
                 shutdown: None,
                 extraction: None,
                 remembered: HashMap::new(),
+                moving: None,
                 waited: None,
                 stats: LoopStats::default(),
             }
@@ -514,6 +540,43 @@ struct Actor {
     /// scan) tries it first. Only in memory: never checkpointed, logged or shown, and gone
     /// after a restart.
     remembered: HashMap<Remembered, archive::Secret>,
+    /// The files of `Command::ArchiveOthers` being moved, polled by `collect`.
+    moving: Option<Moving>,
+}
+
+/// A running move to Archived originals and the progress last sent for it.
+struct Moving {
+    mover: Mover,
+    sent: Option<mover::Progress>,
+}
+
+fn move_progress(progress: &mover::Progress) -> Event {
+    Event::MoveProgress {
+        done: progress.done,
+        total: progress.total,
+        bytes_done: progress.bytes_done,
+        bytes_total: progress.bytes_total,
+        current: progress.current.clone(),
+    }
+}
+
+/// The commands that scan, plan, extract or start work, or start another move: refused while
+/// files are being moved out of Input, so nothing reads Input while it changes. Settings,
+/// Pause and closing stay available.
+fn waits_for_move(command: &Command) -> bool {
+    matches!(
+        command,
+        Command::ScanInput(_)
+            | Command::Plan(_)
+            | Command::StartBatch(_)
+            | Command::ExtractArchives { .. }
+            | Command::AnswerTools { .. }
+            | Command::ConfirmPlan { .. }
+            | Command::Start(_)
+            | Command::ArchiveOthers { .. }
+            | Command::Resume
+            | Command::RetryFailed
+    )
 }
 
 /// An archive file as `Actor::remembered` knows it: its path, size and modified time.
@@ -2320,6 +2383,10 @@ impl Actor {
             self.stats.wakes += 1;
             return Ok(false); // `run` ticks right after every command.
         }
+        ensure!(
+            self.moving.is_none() || !waits_for_move(&command),
+            "Wait until the files have been moved to Archived originals."
+        );
         if let Command::ScanInput(input) = &command {
             ensure!(
                 self.active.is_empty()
@@ -2450,48 +2517,20 @@ impl Actor {
                         )),
                     "Close the current queue before moving files out of Input"
                 );
-                let result = crate::input::archive_others(&input, &archived)?;
-                const SHOWN: usize = 50;
-                let kept: Vec<_> = result
-                    .kept
-                    .iter()
-                    .take(SHOWN)
-                    .map(|(path, error)| json!({"path":path,"error":error}))
-                    .collect();
-                self.record(
-                    if result.kept.is_empty() {
-                        "INFO"
-                    } else {
-                        "WARN"
-                    },
-                    "non_media_archived",
-                    None,
-                    json!({"archived":archived,"moved":result.moved.len(),
-                        "paths":&result.moved[..result.moved.len().min(SHOWN)],
-                        "kept":kept,"kept_count":result.kept.len()}),
-                )?;
-                let mut notice = match result.moved.len() {
-                    1 => "Moved 1 file to Archived originals.".to_owned(),
-                    n => format!("Moved {n} files to Archived originals."),
-                };
-                if let Some((path, error)) = result.kept.first() {
-                    notice.push_str(&format!(
-                        " {} stayed in Input, e.g. {}: {error}",
-                        match result.kept.len() {
-                            1 => "1 file".to_owned(),
-                            n => format!("{n} files"),
-                        },
-                        path.display()
-                    ));
+                let moves = crate::input::others_to_archive(&input, &archived)?;
+                self.start_move(moves)?;
+            }
+            Command::StopMove => {
+                if let Some(moving) = &self.moving {
+                    moving.mover.stop();
                 }
-                let _ = self.send.send(Event::Notice(notice));
-                let (inventory, _) = crate::input::scan(&input)?;
-                let _ = self.send.send(Event::InputScanned {
-                    inventory,
-                    prompt: false,
-                });
             }
             Command::Shutdown => {
+                // The file in progress is finished, the rest stay in Input; logged as usual.
+                if let Some(moving) = &self.moving {
+                    moving.mover.stop();
+                    self.finish_move()?;
+                }
                 self.stop()?;
                 self.audio.take();
                 self.poll_audio()?;
@@ -2765,8 +2804,105 @@ impl Actor {
             self.snapshot_due.set(true);
         }
     }
+    /// Start moving `moves` on the mover's thread and report its first progress at once, so
+    /// the GUI shows the move before the first file is done.
+    fn start_move(&mut self, moves: crate::input::Moves) -> Result<()> {
+        self.record(
+            "INFO",
+            "non_media_move_started",
+            None,
+            json!({"input":moves.input,"archived":moves.archived,"files":moves.files.len()}),
+        )?;
+        let mover = Mover::start(moves, self.wake.clone())?;
+        let progress = mover.progress();
+        let _ = self.send.send(move_progress(&progress));
+        self.moving = Some(Moving {
+            mover,
+            sent: Some(progress),
+        });
+        Ok(())
+    }
+    /// Send the move's progress when it changed; once its thread has ended, finish it.
+    fn collect_move(&mut self) -> Result<()> {
+        let Some(moving) = &mut self.moving else {
+            return Ok(());
+        };
+        let finished = moving.mover.finished();
+        let progress = moving.mover.progress();
+        if moving.sent.as_ref() != Some(&progress) {
+            let _ = self.send.send(move_progress(&progress));
+            moving.sent = Some(progress);
+        }
+        if finished {
+            self.finish_move()?;
+        }
+        Ok(())
+    }
+    /// Wait for the move's thread, log what it did (`non_media_archived`), tell the GUI
+    /// (`MoveFinished`, then the notice) and scan Input again.
+    fn finish_move(&mut self) -> Result<()> {
+        let Some(Moving { mover, .. }) = self.moving.take() else {
+            return Ok(());
+        };
+        let (input, archived) = (mover.input().to_owned(), mover.archived().to_owned());
+        let result = mover.join()?;
+        const SHOWN: usize = 50;
+        let kept: Vec<_> = result
+            .kept
+            .iter()
+            .take(SHOWN)
+            .map(|(path, error)| json!({"path":path,"error":error}))
+            .collect();
+        self.record(
+            if result.kept.is_empty() {
+                "INFO"
+            } else {
+                "WARN"
+            },
+            "non_media_archived",
+            None,
+            json!({"archived":archived,"moved":result.moved.len(),
+                "paths":&result.moved[..result.moved.len().min(SHOWN)],
+                "kept":kept,"kept_count":result.kept.len(),"stopped":result.stopped}),
+        )?;
+        let _ = self.send.send(Event::MoveFinished {
+            moved: result.moved.len(),
+            kept: result.kept.len(),
+            stopped: result.stopped,
+        });
+        let mut notice = match (result.stopped, result.moved.len()) {
+            (false, 1) => "Moved 1 file to Archived originals.".to_owned(),
+            (false, n) => format!("Moved {n} files to Archived originals."),
+            (true, 1) => "Stopped after moving 1 file to Archived originals.".to_owned(),
+            (true, n) => format!("Stopped after moving {n} files to Archived originals."),
+        };
+        // The first file kept for a reason of its own, else the first one not attempted.
+        let first = result
+            .kept
+            .iter()
+            .find(|(_, error)| error != mover::STOPPED)
+            .or(result.kept.first());
+        if let Some((path, error)) = first {
+            notice.push_str(&format!(
+                " {} stayed in Input, e.g. {}: {error}",
+                match result.kept.len() {
+                    1 => "1 file".to_owned(),
+                    n => format!("{n} files"),
+                },
+                path.display()
+            ));
+        }
+        let _ = self.send.send(Event::Notice(notice));
+        let (inventory, _) = crate::input::scan(&input)?;
+        let _ = self.send.send(Event::InputScanned {
+            inventory,
+            prompt: false,
+        });
+        Ok(())
+    }
     /// Collect the jobs in flight that ended, and send the progress of the others.
     fn collect(&mut self) -> Result<()> {
+        self.collect_move()?;
         let mut ended = Vec::new();
         let mut extracting = None;
         let mut at = 0;
@@ -3745,6 +3881,7 @@ mod tests {
             shutdown: None,
             extraction: None,
             remembered: HashMap::new(),
+            moving: None,
             waited: None,
             stats: LoopStats::default(),
         };
@@ -4554,6 +4691,7 @@ mod tests {
         loop {
             a.tick().unwrap();
             let busy = !a.active.is_empty()
+                || a.moving.is_some()
                 || a.session.as_ref().is_some_and(|s| {
                     matches!(
                         s.state,
@@ -6498,6 +6636,9 @@ mod tests {
             archived: archived.clone(),
         })
         .unwrap();
+        // The command only starts the move; the engine collects it on a later tick.
+        assert!(a.moving.is_some());
+        settle(&mut a);
         assert_eq!(
             fs::read(archived.join("Album/notes.txt")).unwrap(),
             b"notes"
@@ -6506,16 +6647,180 @@ mod tests {
         let events: Vec<_> = events.try_iter().collect();
         assert!(events.iter().any(|e| matches!(
             e,
-            Event::Notice(text) if text == "Moved 1 file to Archived originals."
+            Event::MoveProgress {
+                total: 1,
+                bytes_total: 0 | 5,
+                ..
+            }
+        )));
+        let finished = events
+            .iter()
+            .position(|e| {
+                matches!(
+                    e,
+                    Event::MoveFinished {
+                        moved: 1,
+                        kept: 0,
+                        stopped: false
+                    }
+                )
+            })
+            .expect("MoveFinished");
+        let notice = events
+            .iter()
+            .position(|e| matches!(e, Event::Notice(text) if text == "Moved 1 file to Archived originals."))
+            .expect("notice");
+        let scanned = events
+            .iter()
+            .position(|e| {
+                matches!(
+                    e,
+                    Event::InputScanned { inventory, prompt: false } if inventory.others.is_empty()
+                )
+            })
+            .expect("Input scanned again");
+        assert!(finished < notice && notice < scanned);
+        let logged = &records(root.path(), "non_media_archived")[0]["data"];
+        assert_eq!(
+            (&logged["moved"], &logged["stopped"]),
+            (&json!(1), &json!(false))
+        );
+        assert_eq!(
+            records(root.path(), "non_media_move_started")[0]["data"]["files"],
+            1
+        );
+    }
+    /// Input with `count` text files of 1 KiB, and Archived originals beside it.
+    fn other_files(root: &std::path::Path, count: usize) -> (PathBuf, PathBuf) {
+        let input = root.join("in");
+        fs::create_dir_all(input.join("Docs")).unwrap();
+        for n in 0..count {
+            fs::write(input.join(format!("Docs/note {n:03}.txt")), [b'x'; 1024]).unwrap();
+        }
+        (input, root.join("archived"))
+    }
+    #[test]
+    fn moving_reports_progress_keeps_collisions_and_refuses_other_work_meanwhile() {
+        let root = tempfile::tempdir().unwrap();
+        let (mut a, events) = media_actor(root.path(), &FakeMedia::default());
+        let (input, archived) = other_files(root.path(), 3);
+        fs::create_dir_all(archived.join("Docs")).unwrap();
+        fs::write(archived.join("Docs/note 001.txt"), b"older").unwrap();
+        a.command(Command::ArchiveOthers {
+            input: input.clone(),
+            archived: archived.clone(),
+        })
+        .unwrap();
+        // Scanning, planning, starting and a second move wait for this one.
+        let refused = [
+            Command::ScanInput(input.clone()),
+            Command::Plan(config(root.path())),
+            Command::StartBatch(config(root.path())),
+            Command::ArchiveOthers {
+                input: input.clone(),
+                archived: archived.clone(),
+            },
+            Command::Resume,
+        ];
+        for command in refused {
+            let name = command.name();
+            let error = a.command(command).expect_err(name);
+            assert!(
+                format!("{error:#}").contains("Wait until the files have been moved"),
+                "{name}: {error:#}"
+            );
+        }
+        assert!(a.session.is_none(), "nothing was planned");
+        settle(&mut a);
+        let events: Vec<_> = events.try_iter().collect();
+        let progress: Vec<_> = events
+            .iter()
+            .filter_map(|e| match e {
+                Event::MoveProgress {
+                    done,
+                    total,
+                    bytes_done,
+                    bytes_total,
+                    ..
+                } => Some((*done, *total, *bytes_done, *bytes_total)),
+                _ => None,
+            })
+            .collect();
+        assert!(!progress.is_empty());
+        assert!(progress.iter().all(|p| p.1 == 3));
+        assert_eq!(progress.last(), Some(&(3, 3, 3072, 3072)));
+        assert!(
+            progress.windows(2).all(|w| w[0] != w[1]),
+            "only changes are sent: {progress:?}"
+        );
+        assert!(events.iter().any(|e| matches!(
+            e,
+            Event::MoveFinished {
+                moved: 2,
+                kept: 1,
+                stopped: false
+            }
         )));
         assert!(events.iter().any(|e| matches!(
             e,
-            Event::InputScanned { inventory, prompt: false } if inventory.others.is_empty()
+            Event::Notice(text) if text.starts_with("Moved 2 files to Archived originals. 1 file stayed in Input, e.g. ")
+                && text.contains("note 001.txt")
+                && text.contains("already exists")
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            Event::InputScanned { inventory, prompt: false } if inventory.others.len() == 1
         )));
         assert_eq!(
-            records(root.path(), "non_media_archived")[0]["data"]["moved"],
-            1
+            fs::read(archived.join("Docs/note 001.txt")).unwrap(),
+            b"older"
         );
+        assert!(input.join("Docs/note 001.txt").exists());
+        let logged = &records(root.path(), "non_media_archived")[0];
+        assert_eq!(logged["level"], "WARN");
+        assert_eq!(logged["data"]["kept_count"], 1);
+        // Once the move has ended, a scan works again.
+        a.command(Command::ScanInput(input.clone())).unwrap();
+    }
+    #[test]
+    fn stop_move_finishes_the_current_file_and_leaves_the_rest_in_input() {
+        let root = tempfile::tempdir().unwrap();
+        let (mut a, events) = media_actor(root.path(), &FakeMedia::default());
+        let (input, archived) = other_files(root.path(), 200);
+        a.command(Command::ArchiveOthers {
+            input: input.clone(),
+            archived: archived.clone(),
+        })
+        .unwrap();
+        a.command(Command::StopMove).unwrap();
+        settle(&mut a);
+        let events: Vec<_> = events.try_iter().collect();
+        let Some((moved, kept)) = events.iter().find_map(|e| match e {
+            Event::MoveFinished {
+                moved,
+                kept,
+                stopped: true,
+            } => Some((*moved, *kept)),
+            _ => None,
+        }) else {
+            panic!("no stopped MoveFinished: the move ended before the stop");
+        };
+        assert_eq!(moved + kept, 200);
+        assert!(kept > 0);
+        // Every file is whole in exactly one place.
+        let left = fs::read_dir(input.join("Docs")).unwrap().count();
+        let gone = fs::read_dir(archived.join("Docs")).map_or(0, |d| d.count());
+        assert_eq!((left, gone), (kept, moved));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            Event::Notice(text) if text.starts_with("Stopped after moving") && text.ends_with(": Stopped")
+        )));
+        let logged = &records(root.path(), "non_media_archived")[0]["data"];
+        assert_eq!(logged["stopped"], true);
+        assert_eq!(logged["kept_count"], kept);
+        assert!(logged["kept"].as_array().unwrap().len() <= 50);
+        // Stop without a move changes nothing.
+        a.command(Command::StopMove).unwrap();
     }
     #[test]
     fn an_animated_gif_is_copied_unchanged_with_a_notice_and_a_log() {
