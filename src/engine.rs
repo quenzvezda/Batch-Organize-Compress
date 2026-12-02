@@ -73,6 +73,10 @@ pub enum Command {
     Resume,
     StopAndRequeue,
     RetryFailed,
+    /// Retry failed for some jobs only (one group of the queue view): the failed jobs among
+    /// these IDs are queued again and every other failed job stays failed. It never plans the
+    /// queue anew, which would reset the other groups too.
+    RetryFailedJobs(Vec<uuid::Uuid>),
     CloseQueue,
     /// Change the loaded batch's shutdown setting. Allowed in every state; it only affects
     /// a finish that has not happened yet and never reschedules a pending shutdown.
@@ -114,7 +118,7 @@ impl Command {
             Self::Pause => "pause",
             Self::Resume => "resume",
             Self::StopAndRequeue => "stop_requeue",
-            Self::RetryFailed => "retry_failed",
+            Self::RetryFailed | Self::RetryFailedJobs(_) => "retry_failed",
             Self::CloseQueue => "close_queue",
             Self::SetShutdown(_) => "set_shutdown",
             Self::SetParallel(_) => "set_parallel",
@@ -583,6 +587,7 @@ fn waits_for_move(command: &Command) -> bool {
             | Command::ArchiveOthers { .. }
             | Command::Resume
             | Command::RetryFailed
+            | Command::RetryFailedJobs(_)
     )
 }
 
@@ -2419,6 +2424,12 @@ impl Actor {
             Command::Plan(config) => {
                 json!({"command":command_name,"config":config,"queued_ms":queued_ms})
             }
+            Command::RetryFailed => {
+                json!({"command":command_name,"scope":"all","before_state":self.session.as_ref().map(|s|s.state),"queued_ms":queued_ms})
+            }
+            Command::RetryFailedJobs(ids) => {
+                json!({"command":command_name,"scope":"jobs","jobs":ids.len(),"before_state":self.session.as_ref().map(|s|s.state),"queued_ms":queued_ms})
+            }
             _ => {
                 json!({"command":command_name,"before_state":self.session.as_ref().map(|s|s.state),"queued_ms":queued_ms})
             }
@@ -2617,83 +2628,8 @@ impl Actor {
             Command::SetShutdown(settings) => self.set_shutdown(settings)?,
             Command::SetParallel(parallel) => self.set_parallel(parallel)?,
             Command::CancelShutdown => self.cancel_shutdown()?,
-            Command::RetryFailed => {
-                let mut replanned = None;
-                let mut appended = None;
-                if let Some(s) = &mut self.session {
-                    let failed_archives = s
-                        .archives()
-                        .filter(|j| matches!(j.state, JobState::Failed(_)))
-                        .count();
-                    // Before any file was attempted, failed archives are extracted again and
-                    // the files planned anew. After that, a failed archive is extracted again
-                    // and appends only its own files (`append_archive`); failed files rerun.
-                    let replan = failed_archives > 0 && s.replannable();
-                    // Ready: archives that failed at the scan, or files planned as Failed
-                    // because their tool was not set up.
-                    ensure!(
-                        self.active.is_empty()
-                            && matches!(
-                                s.state,
-                                BatchState::Finished | BatchState::Paused | BatchState::Ready
-                            ),
-                        "Pause before retrying"
-                    );
-                    if replan {
-                        for j in &mut s.jobs {
-                            if j.kind == Kind::Archive && matches!(j.state, JobState::Failed(_)) {
-                                j.state = JobState::Pending;
-                                j.failure = None;
-                            }
-                        }
-                        s.jobs.retain(|j| j.kind == Kind::Archive);
-                        s.folders.clear();
-                        s.skipped.clear();
-                        s.extracting = true;
-                        s.completion_notified = false;
-                        // A queue that was waiting for Start extracts again at once, as after
-                        // a scan; a paused extraction continues on Resume.
-                        if s.state != BatchState::Paused {
-                            s.state = BatchState::Running;
-                        }
-                        replanned = Some(failed_archives);
-                    } else {
-                        for j in &mut s.jobs {
-                            if matches!(j.state, JobState::Failed(_)) {
-                                j.state = JobState::Pending;
-                                j.failure = None;
-                                s.completion_notified = false;
-                            }
-                        }
-                        // Archive jobs come first in the queue, so they extract before the
-                        // pending files, and their files join the end of it.
-                        if failed_archives > 0 {
-                            appended = Some(failed_archives);
-                        }
-                        // A queue that never started keeps waiting for Start.
-                        if s.state != BatchState::Ready {
-                            s.state = BatchState::Paused;
-                        }
-                    }
-                }
-                self.save()?;
-                if let Some(archives) = replanned {
-                    self.record(
-                        "INFO",
-                        "archive_retry_replan",
-                        None,
-                        json!({"archives":archives}),
-                    )?;
-                }
-                if let Some(archives) = appended {
-                    self.record(
-                        "INFO",
-                        "archive_retry_append",
-                        None,
-                        json!({"archives":archives}),
-                    )?;
-                }
-            }
+            Command::RetryFailed => self.retry_failed(None)?,
+            Command::RetryFailedJobs(ids) => self.retry_failed(Some(ids.into_iter().collect()))?,
             Command::CloseQueue => {
                 ensure!(
                     self.active.is_empty(),
@@ -2749,6 +2685,112 @@ impl Actor {
             self.publish();
         }
         Ok(false)
+    }
+    /// Retry failed: queue the failed jobs again, or with `only` (one group's jobs) just the
+    /// failed jobs among those IDs; the other failed jobs stay failed.
+    fn retry_failed(&mut self, only: Option<HashSet<uuid::Uuid>>) -> Result<()> {
+        let mut replanned = None;
+        let mut appended = None;
+        if let Some(s) = &mut self.session {
+            let retried = |j: &Job| {
+                matches!(j.state, JobState::Failed(_))
+                    && only.as_ref().is_none_or(|ids| ids.contains(&j.id))
+            };
+            let failed_archives = s.archives().filter(|j| retried(j)).count();
+            // Before any file was attempted, failed archives are extracted again and
+            // the files planned anew. After that, a failed archive is extracted again
+            // and appends only its own files (`append_archive`); failed files rerun.
+            // Retrying some jobs never plans anew: that would reset the other groups as well,
+            // so their archive appends its files at any time, as after Start.
+            let replan = only.is_none() && failed_archives > 0 && s.replannable();
+            // Ready: archives that failed at the scan, or files planned as Failed
+            // because their tool was not set up.
+            ensure!(
+                self.active.is_empty()
+                    && matches!(
+                        s.state,
+                        BatchState::Finished | BatchState::Paused | BatchState::Ready
+                    ),
+                "Pause before retrying"
+            );
+            if let Some(ids) = &only {
+                let known: HashSet<uuid::Uuid> = s.jobs.iter().map(|j| j.id).collect();
+                ensure!(
+                    ids.iter().all(|id| known.contains(id)),
+                    "Some of the files to retry are no longer in the queue"
+                );
+            }
+            if replan {
+                for j in &mut s.jobs {
+                    if j.kind == Kind::Archive && matches!(j.state, JobState::Failed(_)) {
+                        j.state = JobState::Pending;
+                        j.failure = None;
+                    }
+                }
+                s.jobs.retain(|j| j.kind == Kind::Archive);
+                s.folders.clear();
+                s.skipped.clear();
+                s.extracting = true;
+                s.completion_notified = false;
+                // A queue that was waiting for Start extracts again at once, as after
+                // a scan; a paused extraction continues on Resume.
+                if s.state != BatchState::Paused {
+                    s.state = BatchState::Running;
+                }
+                replanned = Some(failed_archives);
+            } else {
+                for j in &mut s.jobs {
+                    if retried(j) {
+                        j.state = JobState::Pending;
+                        j.failure = None;
+                        s.completion_notified = false;
+                    }
+                }
+                if only.is_some()
+                    && failed_archives > 0
+                    && (s.extracting || s.archive_setup.is_some())
+                {
+                    // Some archives of an extraction pass, or of an extraction queue (Extract
+                    // archives in the Input inventory, which has no files to append to): they
+                    // rejoin the pass, which plans their files with the others, as Retry
+                    // failed does for all of them. Paused, it continues on Resume.
+                    s.extracting = true;
+                    if s.state != BatchState::Paused {
+                        s.state = BatchState::Running;
+                    }
+                } else {
+                    // Archive jobs come first in the queue, so they extract before the
+                    // pending files, and their files join the end of it.
+                    if failed_archives > 0 {
+                        appended = Some(failed_archives);
+                    }
+                    // A queue that never started keeps waiting for Start.
+                    if s.state != BatchState::Ready {
+                        s.state = BatchState::Paused;
+                    }
+                }
+            }
+        } else {
+            ensure!(only.is_none(), "There is no queue to retry");
+        }
+        self.save()?;
+        if let Some(archives) = replanned {
+            self.record(
+                "INFO",
+                "archive_retry_replan",
+                None,
+                json!({"archives":archives}),
+            )?;
+        }
+        if let Some(archives) = appended {
+            self.record(
+                "INFO",
+                "archive_retry_append",
+                None,
+                json!({"archives":archives}),
+            )?;
+        }
+        Ok(())
     }
     /// One round of the engine: collect the jobs that ended and send the progress of the
     /// others, then publish staged files while finalizing, or start pending jobs up to the
@@ -6212,6 +6254,180 @@ mod tests {
         drop(events);
     }
     #[test]
+    fn retrying_one_groups_jobs_requeues_only_its_failed_jobs() {
+        let root = tempfile::tempdir().unwrap();
+        let (mut a, _events) = media_actor(root.path(), &FakeMedia::default());
+        let mut s = planned_many(root.path(), 4, 8, Parallel::Fixed(1));
+        let failed = JobState::Failed("fixture".into());
+        for job in &mut s.jobs[..3] {
+            job.state = failed.clone();
+        }
+        s.jobs[3].state = JobState::Completed;
+        fs::create_dir_all(s.jobs[3].output.parent().unwrap()).unwrap();
+        fs::write(&s.jobs[3].output, b"published").unwrap();
+        s.state = BatchState::Finished;
+        s.completion_notified = true;
+        let ids: Vec<_> = s.jobs.iter().map(|j| j.id).collect();
+        a.session = Some(s);
+        let states = |a: &Actor| -> Vec<JobState> {
+            session(a).jobs.iter().map(|j| j.state.clone()).collect()
+        };
+        let last_retry = |root: &std::path::Path| {
+            records(root, "command_received")
+                .into_iter()
+                .rfind(|r| r["data"]["command"] == "retry_failed")
+                .unwrap()
+        };
+        // An ID that is not in the queue is refused, and nothing changes.
+        let unknown = vec![ids[0], uuid::Uuid::new_v4()];
+        assert!(a.command(Command::RetryFailedJobs(unknown)).is_err());
+        assert_eq!(states(&a)[0], failed);
+        // The completed job among the IDs is ignored; the other failed job stays failed.
+        a.command(Command::RetryFailedJobs(vec![ids[0], ids[2], ids[3]]))
+            .unwrap();
+        let expected = [
+            JobState::Pending,
+            failed.clone(),
+            JobState::Pending,
+            JobState::Completed,
+        ];
+        assert_eq!(states(&a), expected);
+        let s = session(&a);
+        assert_eq!(s.state, BatchState::Paused);
+        assert!(!s.completion_notified);
+        assert_eq!(session::load(&a.checkpoint).unwrap().jobs[1].state, failed);
+        let logged = last_retry(root.path());
+        assert_eq!(
+            (&logged["data"]["scope"], &logged["data"]["jobs"]),
+            (&json!("jobs"), &json!(3))
+        );
+        // Running, it waits for a pause like Retry failed.
+        a.session.as_mut().unwrap().state = BatchState::Running;
+        let error = a
+            .command(Command::RetryFailedJobs(vec![ids[1]]))
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("Pause before retrying"),
+            "{error}"
+        );
+        assert_eq!(states(&a)[1], failed);
+        // Retry failed still queues every failed job.
+        a.session.as_mut().unwrap().state = BatchState::Paused;
+        a.command(Command::RetryFailed).unwrap();
+        assert!(states(&a)[..3].iter().all(|s| *s == JobState::Pending));
+        assert_eq!(last_retry(root.path())["data"]["scope"], "all");
+    }
+    #[test]
+    fn retrying_one_archive_before_start_appends_its_files_without_planning_anew() {
+        let root = tempfile::tempdir().unwrap();
+        let fake = FakeArchiver::default();
+        for name in ["a.zip", "c.zip"] {
+            fake.set(
+                name,
+                Unpack::Fail(2, "ERRORS:\r\nUnexpected end of archive"),
+            );
+        }
+        let (mut a, events) = archive_actor(root.path(), &fake);
+        let config = archive_config(root.path(), &["a.zip", "b.zip", "c.zip", "loose.txt"]);
+        a.command(Command::Plan(config)).unwrap();
+        settle(&mut a);
+        let s = session(&a);
+        assert_eq!((s.state, s.failed()), (BatchState::Ready, 2));
+        assert!(s.replannable());
+        let planned = s.jobs.clone();
+        fake.set("a.zip", Unpack::Files(vec![("x.png", b"x")]));
+        let id = archive_job(&a, "a.zip").id;
+        a.command(Command::RetryFailedJobs(vec![id])).unwrap();
+        // Retry failed would plan the whole queue anew here; one group keeps the rest as it
+        // is and waits for Start.
+        let s = session(&a);
+        assert!(!s.extracting);
+        assert_eq!(s.state, BatchState::Ready);
+        assert_eq!(s.jobs.len(), planned.len());
+        assert_eq!(archive_job(&a, "a.zip").state, JobState::Pending);
+        assert!(matches!(
+            archive_job(&a, "c.zip").state,
+            JobState::Failed(_)
+        ));
+        for (before, after) in planned.iter().zip(&s.jobs) {
+            assert_eq!((before.id, &before.output), (after.id, &after.output));
+        }
+        a.command(Command::Resume).unwrap();
+        settle(&mut a);
+        let s = session(&a);
+        assert_eq!((s.state, s.failed()), (BatchState::Finished, 1));
+        assert_eq!(planned_outputs(s), ["a/x.png", "b/photo.png", "loose.txt"]);
+        let extracted: Vec<_> = fake
+            .calls()
+            .into_iter()
+            .filter(|c| c.starts_with("extract"))
+            .collect();
+        assert_eq!(
+            extracted,
+            [
+                "extract a.zip",
+                "extract b.zip",
+                "extract c.zip",
+                "extract a.zip"
+            ]
+        );
+        assert!(records(root.path(), "archive_retry_replan").is_empty());
+        assert_eq!(
+            records(root.path(), "archive_retry_append")[0]["data"]["archives"],
+            1
+        );
+        drop(events);
+    }
+    #[test]
+    fn retrying_one_archive_of_an_extraction_queue_extracts_only_it() {
+        let root = tempfile::tempdir().unwrap();
+        let fake = FakeArchiver::default();
+        for name in ["bad.zip", "worse.zip"] {
+            fake.set(
+                name,
+                Unpack::Fail(2, "ERRORS:\r\nUnexpected end of archive"),
+            );
+        }
+        let (mut a, _events) = archive_actor(root.path(), &fake);
+        let config = archive_config(root.path(), &["bad.zip", "worse.zip"]);
+        let archived = root.path().join("archived-originals");
+        a.command(Command::ExtractArchives {
+            config: config.clone(),
+            setup: ArchiveSetup {
+                archived_originals: archived.clone(),
+                start_after_extract: false,
+            },
+        })
+        .unwrap();
+        run_until_settled(&mut a);
+        assert_eq!(
+            (session(&a).state, session(&a).failed()),
+            (BatchState::Ready, 2)
+        );
+        fake.set("bad.zip", Unpack::Files(vec![("photo.png", b"one")]));
+        let id = archive_job(&a, "bad.zip").id;
+        a.command(Command::RetryFailedJobs(vec![id])).unwrap();
+        // Its extraction pass runs again, for this archive only.
+        assert!(session(&a).extracting);
+        assert_eq!(session(&a).state, BatchState::Running);
+        assert!(matches!(
+            archive_job(&a, "worse.zip").state,
+            JobState::Failed(_)
+        ));
+        run_until_settled(&mut a);
+        let s = session(&a);
+        assert_eq!((s.state, s.failed()), (BatchState::Ready, 1));
+        assert_eq!(archive_job(&a, "bad.zip").state, JobState::Completed);
+        assert!(archived.join("bad.zip").is_file());
+        assert!(config.input.join("worse.zip").is_file());
+        let extracted = fake
+            .calls()
+            .into_iter()
+            .filter(|c| c.starts_with("extract"))
+            .count();
+        assert_eq!(extracted, 3);
+    }
+    #[test]
     fn pause_waits_for_the_archive_and_force_stop_removes_its_folder() {
         let root = tempfile::tempdir().unwrap();
         let fake = FakeArchiver::default();
@@ -6759,6 +6975,8 @@ mod tests {
                 from_queue: false,
             },
             Command::Resume,
+            Command::RetryFailed,
+            Command::RetryFailedJobs(Vec::new()),
         ];
         for command in refused {
             let name = command.name();

@@ -7,15 +7,15 @@ Last reviewed 2026-12-02. Shipped in 0.2.3: keep the PC awake, more video format
 WMV recording dates, reporting and archiving non-media files, the size summary, WebP,
 keeping the source JPEG when re-encoding does not shrink it, and dropping a folder to set
 Input or Output. Since then (unreleased): `Move to Archived originals` runs on a worker
-thread with progress and Stop, and stays available in the queue once the batch is planned.
+thread with progress and Stop, and stays available in the queue once the batch is planned;
+a folder of the queue can retry its own failures and open its output.
 
 | # | Feature | Effort | Status |
 | --- | --- | --- | --- |
 | 1 | Drag files from Explorer to move them into Input | Large | Decided |
 | 2 | Images with transparency keep it | Medium–large | Open |
 | 3 | HEIC images | Large | Needs research |
-| 4 | Per-group actions (retry a folder's failures, open its output) | Medium | Later (see `rust-engine.md`) |
-| 5 | Drop on a specific field instead of the whole window | Small–medium | Open |
+| 4 | Drop on a specific field instead of the whole window | Small–medium | Open |
 
 ## 1. Drag files from Explorer to move them into Input — Decided
 
@@ -75,12 +75,7 @@ Research to do: licences and binary size of libheif/libde265 builds for Windows 
 reliably WIC decodes HEIC with and without the extensions, and how iPhone HEIC features
 (grids of tiles, depth maps, Live Photo pairs with a `.mov`) affect each option.
 
-## 4. Per-group actions — Later
-
-Retry the failed files of one folder and open its output folder, from the group view. Noted
-as planned in [rust-engine.md](rust-engine.md#conversion-queue).
-
-## 5. Drop on a specific field — Open
+## 4. Drop on a specific field — Open
 
 winit 0.30 (used by eframe 0.33) does not pass the cursor position to its Windows drop
 handler, so 0.2.3 makes the whole window the drop target and asks what the folder is for.

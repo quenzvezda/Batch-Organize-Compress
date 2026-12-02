@@ -99,6 +99,10 @@ pub(super) struct Strings {
     pub file_details_heading: &'static str,
     pub select_file_hint: &'static str,
     pub add_password_quick: &'static str,
+    pub group_retry_tip: &'static str,
+    pub group_retry_archive_tip: &'static str,
+    pub group_retry_wait_tip: &'static str,
+    pub group_open_output_tip: &'static str,
 
     // Bottom action bar & buttons
     pub restore_queue: &'static str,
@@ -319,6 +323,10 @@ pub(super) const EN: Strings = Strings {
     file_details_heading: "FILE DETAILS",
     select_file_hint: "Select a file to inspect its destination or error details.",
     add_password_quick: "Add password",
+    group_retry_tip: "Queue the failed files of this folder again. Failures in other folders stay as they are.",
+    group_retry_archive_tip: "Extract this archive again, without a password and then with each vault password, and queue its failed files again. Failures in other folders stay as they are.",
+    group_retry_wait_tip: "Pause the batch to retry the failures of this folder.",
+    group_open_output_tip: "Open the folder these files go to",
 
     restore_queue: "Restore queue",
     rescan: "Rescan",
@@ -536,6 +544,10 @@ pub(super) const ID: Strings = Strings {
     file_details_heading: "DETAIL FILE",
     select_file_hint: "Pilih file untuk melihat tujuan lengkap atau detail error.",
     add_password_quick: "Tambah password",
+    group_retry_tip: "Antrekan ulang file yang gagal di folder ini. Kegagalan di folder lain tidak berubah.",
+    group_retry_archive_tip: "Ekstrak ulang arsip ini, tanpa password lalu dengan setiap password di vault, dan antrekan ulang file-nya yang gagal. Kegagalan di folder lain tidak berubah.",
+    group_retry_wait_tip: "Jeda batch untuk mengulang kegagalan di folder ini.",
+    group_open_output_tip: "Buka folder tujuan file-file ini",
 
     restore_queue: "Pulihkan antrean",
     rescan: "Scan ulang",

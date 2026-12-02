@@ -4,7 +4,10 @@
 //! directly in the source root form "Root files". Built once per snapshot, so the queue
 //! panel draws thousands of files without walking the session per row and frame.
 use crate::{model::*, paths::display};
-use std::{cmp::Ordering, path::Path};
+use std::{
+    cmp::Ordering,
+    path::{Path, PathBuf},
+};
 
 /// The queue tabs. In the overview they decide which groups appear and what they count; in a
 /// group they filter its files.
@@ -189,6 +192,20 @@ impl Group {
             Status::Done
         }
     }
+    /// The folder the group's files go to, which its Open output folder opens: its folder
+    /// directly below Output (the key is the first component of its jobs' outputs), Output
+    /// itself for Root files, or the target folder in Input of a standalone extraction.
+    pub fn output_folder(&self, s: &Session) -> PathBuf {
+        if s.archive_setup.is_some()
+            && let Some(index) = self.archive
+        {
+            return s.jobs[index].output.clone();
+        }
+        match &self.key {
+            Key::Root => s.config.output.clone(),
+            Key::Folder(name) => s.config.output.join(name),
+        }
+    }
     /// The jobs of this group that `filter` shows, in queue order.
     pub fn filtered<'a>(
         &'a self,
@@ -339,17 +356,11 @@ fn compare(a: &Key, b: &Key) -> Ordering {
 /// `→ Album A 1..100.jpg`, plus how many keep their names in subfolders. Without Rename, and
 /// for the root files, it is the destination folder.
 fn preview(s: &Session, group: &Group) -> String {
-    if s.archive_setup.is_some()
-        && let Some(index) = group.archive
-    {
-        return format!("→ {}", display(&s.jobs[index].output));
-    }
-    let output = &s.config.output;
-    let folder = match &group.key {
-        Key::Root => output.clone(),
-        Key::Folder(name) => output.join(name),
-    };
+    let folder = group.output_folder(s);
     let shown = display(&folder);
+    if s.archive_setup.is_some() && group.archive.is_some() {
+        return format!("→ {shown}");
+    }
     let files: Vec<&Job> = group
         .jobs
         .iter()
@@ -890,6 +901,39 @@ mod tests {
             format!("→ {}", Path::new("C:/out").join("Album A").display())
         );
         assert_eq!(display(Path::new(r"\\?\E:\out\x")), r"E:\out\x");
+    }
+
+    #[test]
+    fn the_output_folder_is_the_groups_folder_below_output_or_output_itself() {
+        let photos = archive("photos", Failed("broken".into()));
+        let s = session(
+            vec![
+                photos,
+                job("Album/deep/a.jpg", Kind::Image, Pending),
+                job("loose.jpg", Kind::Image, Pending),
+            ],
+            false,
+        );
+        let o = Overview::new(&s);
+        let folders: Vec<_> = o.groups.iter().map(|g| g.output_folder(&s)).collect();
+        let out = Path::new("C:/out");
+        assert_eq!(
+            folders,
+            [out.join("Album"), out.join("photos"), out.to_path_buf()]
+        );
+        // A standalone extraction's target folder is in Input.
+        let mut failed = archive("Album 10", Failed("broken".into()));
+        failed.output = PathBuf::from("C:/in/nested/Album 10");
+        let mut s = session(vec![failed], false);
+        s.archive_setup = Some(ArchiveSetup {
+            archived_originals: "C:/archived-originals".into(),
+            start_after_extract: false,
+        });
+        let o = Overview::new(&s);
+        assert_eq!(
+            o.groups[0].output_folder(&s),
+            Path::new("C:/in/nested/Album 10")
+        );
     }
 
     #[test]

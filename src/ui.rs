@@ -3410,6 +3410,21 @@ impl App {
         let active = activity.is_active(open);
         let extracting = group.archive.and_then(|i| live_fraction(batch, live, i));
         let mut back = false;
+        // Per-group actions. Retry failed takes the group's failed jobs (its archive included)
+        // and, like the action bar's, waits for a paused, finished or ready batch.
+        let group_failed = group.counts(Filter::All).failed > 0;
+        let retry_allowed = matches!(
+            batch.state,
+            BatchState::Paused | BatchState::Finished | BatchState::Ready
+        );
+        let retry_tip = if matches!(status, Status::ArchiveFailed(_)) {
+            s.group_retry_archive_tip
+        } else {
+            s.group_retry_tip
+        };
+        let output_folder = group.output_folder(batch);
+        let mut retry: Option<Vec<uuid::Uuid>> = None;
+        let mut open_output = false;
         ui.horizontal(|ui| {
             let crumb =
                 egui::Button::new(RichText::new(format!("‹ {heading}")).color(BLUE)).frame(false);
@@ -3423,7 +3438,8 @@ impl App {
             ui.label(RichText::new("/").color(MUTED));
             let (kind, color) = group_badge(group.kind);
             badge(ui, kind, color);
-            let name_width = (ui.available_width() - 170.0).max(80.0);
+            let actions_width = if group_failed { 170.0 } else { 40.0 };
+            let name_width = (ui.available_width() - 170.0 - actions_width).max(80.0);
             ui.allocate_ui_with_layout(
                 Vec2::new(name_width, 24.0),
                 egui::Layout::left_to_right(egui::Align::Center),
@@ -3437,6 +3453,39 @@ impl App {
                 let (label, color) = status_chip(status, extracting);
                 badge(ui, &label, color);
                 spinner(ui, spinning && active);
+                if ui
+                    .add_enabled(
+                        output_folder.is_dir(),
+                        egui::Button::new(RichText::new("🗁").size(14.0))
+                            .min_size(Vec2::new(28.0, 22.0)),
+                    )
+                    .on_hover_text(s.group_open_output_tip)
+                    .on_disabled_hover_text(s.sidebar_missing_folder_tip)
+                    .clicked()
+                {
+                    open_output = true;
+                }
+                if group_failed
+                    && ui
+                        .add_enabled(
+                            retry_allowed && !self.busy(),
+                            egui::Button::new(s.retry_failed).min_size(Vec2::new(0.0, 22.0)),
+                        )
+                        .on_hover_text(retry_tip)
+                        .on_disabled_hover_text(if retry_allowed {
+                            retry_tip
+                        } else {
+                            s.group_retry_wait_tip
+                        })
+                        .clicked()
+                {
+                    retry = Some(
+                        group
+                            .filtered(batch, Filter::Failed)
+                            .map(|i| batch.jobs[i].id)
+                            .collect(),
+                    );
+                }
             });
         });
         let all = group.counts(Filter::All);
@@ -3471,6 +3520,19 @@ impl App {
         });
         if back {
             self.nav.back();
+            return;
+        }
+        if open_output && let Err(error) = open_folder(&output_folder) {
+            self.notice = Some((
+                format!("Cannot open {}: {error}", display_path(&output_folder)),
+                true,
+            ));
+        }
+        if let Some(ids) = retry {
+            self.sync_batch_tools();
+            self.send(Command::RetryFailedJobs(ids));
+            self.vault_hint = None;
+            ui.ctx().request_repaint(); // The list is drawn again at once.
             return;
         }
         if shown.is_empty() {

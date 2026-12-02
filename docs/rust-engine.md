@@ -46,13 +46,13 @@ the thread has ended the engine logs `non_media_archived`, sends `Event::MoveFin
 (`moved`, `kept`, `stopped`), the notice, and the new scan of Input.
 
 While files move, the engine refuses Scan input, planning (Start batch and the answers to
-its questions), Extract archives, Restore queue, Resume, Retry failed and a second move with
-*Wait until the files have been moved to Archived originals.*; settings and Stop are
-accepted. **Stop** (`Command::StopMove`) moves no further file: the file in progress is
-finished (a rename, or the copy that is verified before its source is deleted), and every
-file not attempted stays in Input, reported as kept with the reason `Stopped` (the notice
-starts *Stopped after moving 12 files to Archived originals.*). Closing the window stops the
-move the same way and waits for that file.
+its questions), Extract archives, Restore queue, Resume, Retry failed (of the queue or of
+one folder) and a second move with *Wait until the files have been moved to Archived
+originals.*; settings and Stop are accepted. **Stop** (`Command::StopMove`) moves no further
+file: the file in progress is finished (a rename, or the copy that is verified before its
+source is deleted), and every file not attempted stays in Input, reported as kept with the
+reason `Stopped` (the notice starts *Stopped after moving 12 files to Archived originals.*).
+Closing the window stops the move the same way and waits for that file.
 
 The GUI shows the move in place of the banner that started it: the file being moved (its
 full path on hover), *3/120 files · 1.2 GB of 4.8 GB*, an overall bar (by bytes) and
@@ -428,8 +428,23 @@ parallel the engine sends a snapshot at most every 100 ms (each finished or star
 alone would be dozens a second); state changes are sent at once. Both lists draw only the
 visible rows (`ScrollArea::show_rows`), so queues with thousands of files scroll smoothly.
 The open group is remembered by name across snapshots and closes when it disappears (Edit
-setup, a new scan). Per-group actions (retry the failed files of one folder, open its
-output folder) are planned for later.
+setup, a new scan).
+
+The open group's header has two actions beside its status. **↻ Retry failed** appears when
+the group has failures and is enabled under the same conditions as the action bar's (the
+batch is Paused, Finished or Ready, no command is waiting for its answer and no files are
+being moved). It sends `Command::RetryFailedJobs` with the IDs of the group's failed jobs,
+its archive included, and only those are queued again; failures in other groups stay failed.
+A retry of some jobs never plans the queue anew, even before the first file was attempted,
+since that would reset the other groups too: a failed archive is extracted again and appends
+its own files (`append_archive`), as after Start. During an extraction pass, or in a
+standalone extraction queue, which has no files to append to, the retried archive rejoins
+the extraction pass instead. IDs that are not failed are ignored, and an ID that is no
+longer in the queue refuses the whole command. **🗁** opens the folder the group's files go
+to (`Group::output_folder`): its folder directly below Output, Output itself for Root files,
+or the target folder in Input of a standalone extraction; it is disabled while that folder
+does not exist. Both commands log `retry_failed` in `command_received`, with `scope` `all`
+or `jobs` and, for a group, the number of `jobs`.
 
 ## Dropping a folder on the window
 
