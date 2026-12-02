@@ -23,9 +23,9 @@ Conflicting output paths fail the plan, and publication preserves existing files
 
 **Files that are not media.** With Convert on, a batch plans images and videos only. The
 Input inventory lists the other files (archive volumes and system files aside) with their
-types, *37 files are not image or video — left out of the batch (webp ×20, pdf ×12, txt
-×5)*, and **Move to Archived originals** moves them there after a confirmation, each to
-the same relative path (`Input/A/notes.txt` → `Archived originals/A/notes.txt`), then
+types, *7 files are not image or video — left out of the batch (pdf ×5, ts ×1, txt ×1)*,
+and **Move to Archived originals** moves them there after a confirmation, each to the same
+relative path (`Input/A/notes.txt` → `Archived originals/A/notes.txt`), then
 scans Input again. Nothing is replaced: a file whose target exists stays in Input and the
 notice names it. On one volume a move is a rename; across volumes the file is copied,
 flushed and compared before the source is deleted (`input::move_other`), so an
@@ -49,12 +49,13 @@ the thread has ended the engine logs `non_media_archived`, sends `Event::MoveFin
 
 While files move, the engine refuses Scan input, planning (Start batch and the answers to
 its questions), Extract archives, Restore queue, Resume, Retry failed (of the queue or of
-one folder) and a second move with *Wait until the files have been moved to Archived
-originals.*; settings and Stop are accepted. **Stop** (`Command::StopMove`) moves no further
-file: the file in progress is finished (a rename, or the copy that is verified before its
-source is deleted), and every file not attempted stays in Input, reported as kept with the
-reason `Stopped` (the notice starts *Stopped after moving 12 files to Archived originals.*).
-Closing the window stops the move the same way and waits for that file.
+one folder), a second move and a drop's inspection or move into Input with *Wait until the
+files have been moved to Archived originals.*; settings and Stop are accepted. **Stop**
+(`Command::StopMove`) moves no further file: the file in progress is finished (a rename, or
+the copy that is verified before its source is deleted), and every file not attempted stays
+in Input, reported as kept with the reason `Stopped` (the notice starts *Stopped after moving
+12 files to Archived originals.*). Closing the window stops the move the same way and waits
+for that file.
 
 The GUI shows the move in place of the banner that started it: the file being moved (its
 full path on hover), *3/120 files · 1.2 GB of 4.8 GB*, an overall bar (by bytes) and
@@ -87,9 +88,10 @@ extension-only. Convert Off copies every `.ts` file without reading it.
 
 Images become JPEG, or lossless WebP when their transparency is used (see
 [image-conversion.md](image-conversion.md#transparency-and-the-webp-output)), and videos
-become MP4. The video encoder uses the first named
-preset in the selected HandBrake JSON. With Convert off, the app copies files in
-their original formats. See [Convert Off](#convert-off-copy-only).
+become MP4. HEIC and HEIF count as images only in builds with the experimental `heic`
+feature ([heic.md](heic.md)); otherwise they are files that are not media. The video
+encoder uses the first named preset in the selected HandBrake JSON. With Convert off, the
+app copies files in their original formats. See [Convert Off](#convert-off-copy-only).
 
 ## Data locations
 
@@ -419,8 +421,10 @@ Clicking a row opens that group: a breadcrumb `‹ All folders / <name>` (Esc an
 back button go back too), the group's status, a summary such as `118/240 · 2 failed`, and
 an output preview, `→ Album A 1..100.jpg` with Rename (with the extensions when they
 differ, and how many files in subfolders keep their names), otherwise the destination
-folder. Below it are the group's file rows and File details as before; an archive group
-lists the archive itself first, so its error and attempts stay one click away.
+folder. The preview shows the planned names, so an image whose transparency is used is
+counted under `.jpg` there although it is published as `.webp` under the same name. Below
+it are the group's file rows and File details as before; an archive group lists the archive
+itself first, so its error and attempts stay one click away.
 
 The Images, Videos and Failed tabs keep their global counts. In the overview they choose
 the groups shown and what each row counts (Failed lists only groups with failures, with

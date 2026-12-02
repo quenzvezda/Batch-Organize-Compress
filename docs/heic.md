@@ -1,6 +1,6 @@
 # HEIC images
 
-Decision record for roadmap item 3. HEIC is an HEIF container (ISO/IEC 23008-12) holding
+Decision record for the HEIC item of the [roadmap](roadmap.md). HEIC is an HEIF container (ISO/IEC 23008-12) holding
 HEVC-coded pictures: the default photo format of iPhones and of many Android phones and
 cameras. Batch Mover can now convert it to JPEG like every other image, with a pure-Rust
 decoder, in builds with the experimental `heic` Cargo feature. It is off by default, so

@@ -187,7 +187,7 @@ fails with `A WebP holds at most 16384×16384 pixels; …` (the WebP format's li
 
 Until 0.2.3 every image became JPEG, so the transparency of PNG, WebP, GIF and BMP images
 was dropped, as the Pillow worker dropped it. Now an image whose transparency is used keeps
-it, in a lossless WebP with alpha (phase 1 of the roadmap item; a lossy phase may follow).
+it, in a lossless WebP with alpha (a lossy phase is open in the [roadmap](roadmap.md)).
 
 **Which images.** After decoding, `alpha_used` checks the alpha of every pixel: at least one
 below 255 and at least one above 0. That covers RGBA and LA PNG (8 and 16 bit), a palette
