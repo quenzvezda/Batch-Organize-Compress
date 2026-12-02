@@ -8,41 +8,16 @@ WMV recording dates, reporting and archiving non-media files, the size summary, 
 keeping the source JPEG when re-encoding does not shrink it, and dropping a folder to set
 Input or Output. Since then (unreleased): `Move to Archived originals` runs on a worker
 thread with progress and Stop and stays available in the queue once the batch is planned,
-a folder of the queue can retry its own failures and open its output, and images whose
-transparency is used keep it as lossless WebP.
+a folder of the queue can retry its own failures and open its output, images whose
+transparency is used keep it as lossless WebP, and files and folders dropped on the window
+can be moved into Input.
 
 | # | Feature | Effort | Status |
 | --- | --- | --- | --- |
-| 1 | Drag files from Explorer to move them into Input | Large | Decided |
-| 2 | HEIC images | Large | Needs research |
-| 3 | Drop on a specific field instead of the whole window | Small–medium | Open |
+| 1 | HEIC images | Large | Needs research |
+| 2 | Drop on a specific field instead of the whole window | Small–medium | Open |
 
-## 1. Drag files from Explorer to move them into Input — Decided
-
-Dropping files or folders on the window moves (not copies) them into Input, so Input no
-longer has to be arranged by hand in Explorer. Builds on the drop overlay of 0.2.3, which
-today only accepts one folder as Input or Output.
-
-Decided:
-
-- Loose files go into Input itself, never into Output.
-- Before moving, a confirmation states how many items and how much data will move, and
-  warns that a move to another drive copies and then deletes, which takes a while for
-  large videos. There is no undo; the confirmation is the safeguard.
-- While moving, a progress bar shows the item being moved and the overall progress.
-- Not allowed while a queue is open (running, paused or ready), so the queue's source
-  never changes under it. The drop then only gives a notice.
-
-To settle while implementing:
-
-- Name collisions in Input: the recommendation is to skip the item and list it, never
-  replace, as `Move to Archived originals` does.
-- The move can reuse `mover::Mover`, which already runs `input::move_other` (rename on one
-  volume, verified copy then delete across volumes) on a thread the engine owns, with
-  progress events and Stop, for `Move to Archived originals`.
-- The drop chooser then offers *Use as Input*, *Use as Output* and *Move into Input*.
-
-## 2. HEIC images — Needs research
+## 1. HEIC images — Needs research
 
 HEIC is an image format (an HEIF container holding HEVC-compressed images, the default
 photo format of iPhones), not video. HandBrake does not read it and no mature pure-Rust
@@ -58,7 +33,7 @@ Research to do: licences and binary size of libheif/libde265 builds for Windows 
 reliably WIC decodes HEIC with and without the extensions, and how iPhone HEIC features
 (grids of tiles, depth maps, Live Photo pairs with a `.mov`) affect each option.
 
-## 3. Drop on a specific field — Open
+## 2. Drop on a specific field — Open
 
 winit 0.30 (used by eframe 0.33) does not pass the cursor position to its Windows drop
 handler, so 0.2.3 makes the whole window the drop target and asks what the folder is for.

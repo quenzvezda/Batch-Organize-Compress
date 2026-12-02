@@ -34,9 +34,11 @@ also logged and announced when the batch is planned (`Session::skipped`), whethe
 they were moved.
 
 **The move runs on a thread of the engine's** (`mover::Mover`), so a large move across
-drives blocks neither other commands nor snapshots. `Command::ArchiveOthers` is accepted
-with no job in flight, no other move, and no session or one that is Ready, Finished or
-Stopped; it scans Input, builds the moves (`input::others_to_archive`, which checks Archived
+drives blocks neither other commands nor snapshots. The same mover, with its progress and
+Stop, moves items dropped on the window into Input (`mover::Purpose` tells the two apart;
+see [Dropping files and folders](#dropping-files-and-folders-on-the-window)).
+`Command::ArchiveOthers` is accepted with no job in flight, no other move, and no session
+or one that is Ready, Finished or Stopped; it scans Input, builds the moves (`input::others_to_archive`, which checks Archived
 originals with `paths::inspect_archived_originals` before anything moves), starts the
 thread and returns. The thread reads the sizes, then moves one file after the
 other. Every engine tick (at most 50 ms apart, and at once when the thread ends and wakes the
@@ -450,15 +452,62 @@ or the target folder in Input of a standalone extraction; it is disabled while t
 does not exist. Both commands log `retry_failed` in `command_received`, with `scope` `all`
 or `jobs` and, for a group, the number of `jobs`.
 
-## Dropping a folder on the window
+## Dropping files and folders on the window
 
-Dragging a folder from Explorer over the window shows an overlay; dropping it asks *Use
-this folder as Input / Output* and fills that field (only while the setup is editable, as
-for the fields themselves). Files, or more than one item, only give a notice; moving
-dropped files into Input is a planned step. The whole window is the drop target because
-winit 0.30, which eframe 0.33 uses, ignores the cursor position of its Windows
-`IDropTarget` callbacks (`DragEnter`, `DragOver` and `Drop` take `_pt`), so a drop cannot
-be matched to the field under the cursor.
+Dragging files or folders from Explorer over the window shows an overlay. The whole window
+is the drop target because winit 0.30, which eframe 0.33 uses, ignores the cursor position
+of its Windows `IDropTarget` callbacks (`DragEnter`, `DragOver` and `Drop` take `_pt`), so
+a drop cannot be matched to the field under the cursor. A chooser asks what the drop is for:
+
+- **One folder:** *Use as Input*, *Use as Output* (fill that field, only while the setup is
+  editable, as for the fields themselves) or *Move into Input*.
+- **Files, or several items:** only *Move into Input*. Without an Input folder the drop
+  only gives a notice.
+
+**Move into Input** moves (never copies) the dropped items into Input under their own names:
+a loose file lands in Input itself, a folder keeps its structure below Input. It needs no
+open queue (none, or one that finished or was stopped, nothing in flight, no command
+waiting), no other move, and an Input field that names an existing folder; otherwise the
+chooser shows why and the button stays disabled. The engine refuses the commands under the
+same conditions (*Close the current queue before moving files into Input.*), so a queue's
+source never changes under it.
+
+1. `Command::InspectDrop` counts the items on a thread of its own (a folder may hold tens of
+   thousands of files) and answers `Event::DropInspected`: files, bytes and folders that
+   would move, whether an item is on another drive or share than Input (the first component
+   of the canonical paths, `\\?\C:` or `\\?\UNC\server\share`), and the items skipped
+   whole. An item is rejected when it no longer exists, is a link or junction (not
+   followed: it could move files that live elsewhere), is Input itself, lies inside Input,
+   or contains Input (a folder cannot move into itself). An item collides when Input
+   already has its name, or an item dropped before it took that name (compared without
+   case); it is skipped, never merged or replaced, as `Move to Archived originals` skips a
+   file whose target exists.
+2. The confirmation states *Move 120 files in 4 folders (1.2 GB) into Input?*, that the move
+   cannot be undone, and for another drive that each file is copied, checked and deleted,
+   which takes a while for large videos. It lists the first skipped items with their
+   reason. The confirmation is the only safeguard: there is no undo.
+3. `Command::MoveIntoInput` carries the `request_id` of that inspection; another or older
+   one is refused (*This drop is no longer current.*). The engine logs `drop_move_started`
+   (items, files, bytes, folders, `cross_volume`) and starts the mover's thread
+   (`mover::Mover::start_into_input`), which checks every item again before it moves it.
+   A folder on Input's volume moves whole by one rename, which is instant whatever it
+   holds. On another volume, or when the rename reports one (`ERROR_NOT_SAME_DEVICE`, a
+   volume mounted in a folder), its files move one by one with the verified copy of
+   `input::move_other`; each folder that is empty afterwards is made in Input and removed
+   at its source, deepest first. A file whose target exists, a link, or a file that fails
+   stays where it is with the folders that hold it, and the notice names such a folder as
+   moved only in part.
+
+Progress, Stop and closing work as for [the move to Archived originals](#batch-entry-points):
+`Event::MoveProgress` (with `into_input`) drives the same card, titled *Moving files into
+Input*, with the full path of the file being moved; **Stop** lets the file in progress (or
+the folder being renamed) finish and leaves the rest where it is, a folder moved file by
+file then partly in Input and partly at its source. Meanwhile other commands that read
+Input are refused with *Wait until the files have been moved into Input.* When the thread
+ends the engine logs `drop_move_finished` (`moved`, `kept` with reasons, `left` for the
+folders moved in part, `stopped`; path lists cut at 50), sends `MoveFinished`, the notice
+(*Moved 120 files into Input.*, then how many items stayed where they were with the first
+reason) and a new scan of Input (`Event::InputScanned` without the archive prompt).
 
 ## Batch controls
 

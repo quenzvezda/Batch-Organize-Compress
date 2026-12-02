@@ -133,10 +133,43 @@ struct MoveCard {
     total: usize,
     bytes_done: u64,
     bytes_total: u64,
-    /// The file being moved, relative to Input.
+    /// The file being moved, relative to Input (a dropped one by its full path).
     current: PathBuf,
+    /// Dropped items move into Input (`Command::MoveIntoInput`), not to Archived originals.
+    into_input: bool,
     /// Stop was clicked; the file in progress still finishes.
     stopping: bool,
+}
+
+/// The button clicked in the chooser for dropped items (`drop_prompt`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DropChoice {
+    Cancel,
+    Input,
+    Output,
+    Move,
+}
+
+/// *Move into Input* was chosen for dropped items: waiting for the engine's count
+/// (`Event::DropInspected`), then for the user's confirmation.
+#[derive(Debug, Clone)]
+struct DropMove {
+    items: Vec<PathBuf>,
+    /// The Input field when the drop was inspected; the move goes there.
+    input: PathBuf,
+    inspected: Option<DropInspected>,
+}
+
+/// `Event::DropInspected`, kept for the confirmation.
+#[derive(Debug, Clone)]
+struct DropInspected {
+    request_id: uuid::Uuid,
+    files: usize,
+    bytes: u64,
+    folders: usize,
+    cross_volume: bool,
+    collisions: Vec<PathBuf>,
+    rejected: Vec<(PathBuf, String)>,
 }
 impl MoveCard {
     /// The moved share for the progress bar: by bytes once their total is known, else by
@@ -148,6 +181,13 @@ impl MoveCard {
             self.done as f32 / self.total as f32
         } else {
             0.0
+        }
+    }
+    fn title(&self, s: &i18n::Strings) -> &'static str {
+        if self.into_input {
+            s.move_into_input_title
+        } else {
+            s.move_title
         }
     }
 }
@@ -351,8 +391,11 @@ pub struct App {
     /// Files are being moved to Archived originals (`Command::ArchiveOthers`), until
     /// `Event::MoveFinished`. Scanning, starting and editing the setup wait for it.
     moving: Option<MoveCard>,
-    /// A folder dropped on the window, waiting for "Use as Input / Output".
-    dropped: Option<PathBuf>,
+    /// Files or folders dropped on the window, waiting for the chooser (`drop_prompt`): *Use
+    /// as Input / Output* for one folder, *Move into Input* for anything.
+    dropped: Option<Vec<PathBuf>>,
+    /// *Move into Input* waiting for the engine's count and the confirmation (`drop_confirm`).
+    drop_move: Option<DropMove>,
     /// Bundled presets discovered in `locations.presets` as `(PresetName, path)`.
     bundled_presets: Vec<(String, PathBuf)>,
 }
@@ -473,6 +516,7 @@ impl App {
             others_prompt: None,
             moving: None,
             dropped: None,
+            drop_move: None,
             bundled_presets: discover_presets(&locations.presets),
         };
         // What the sidebar starts with is not a change. A stored override that no longer
@@ -864,6 +908,7 @@ impl App {
                     bytes_done,
                     bytes_total,
                     current,
+                    into_input,
                 } => {
                     let stopping = self.moving.as_ref().is_some_and(|card| card.stopping);
                     self.moving = Some(MoveCard {
@@ -872,8 +917,31 @@ impl App {
                         bytes_done,
                         bytes_total,
                         current,
+                        into_input,
                         stopping,
                     });
+                }
+                Event::DropInspected {
+                    request_id,
+                    files,
+                    bytes,
+                    folders,
+                    cross_volume,
+                    collisions,
+                    rejected,
+                } => {
+                    // Cancelled meanwhile: nothing waits for it.
+                    if let Some(waiting) = &mut self.drop_move {
+                        waiting.inspected = Some(DropInspected {
+                            request_id,
+                            files,
+                            bytes,
+                            folders,
+                            cross_volume,
+                            collisions,
+                            rejected,
+                        });
+                    }
                 }
                 // The notice with the result and the new scan of Input follow.
                 Event::MoveFinished { .. } => self.moving = None,
@@ -935,7 +1003,18 @@ impl App {
                     }
                     self.batch = Some(*batch);
                 }
-                Event::Error(error) => self.notice = Some((error, true)),
+                Event::Error(error) => {
+                    // A drop still being counted was refused or could not be read: the
+                    // confirmation would wait for nothing.
+                    if self
+                        .drop_move
+                        .as_ref()
+                        .is_some_and(|d| d.inspected.is_none())
+                    {
+                        self.drop_move = None;
+                    }
+                    self.notice = Some((error, true));
+                }
                 Event::Closed => {
                     self.closing = true;
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -2058,7 +2137,7 @@ impl App {
                 });
                 let moving = self.moving.as_ref().map(|card| {
                     (
-                        s.move_title.to_owned(),
+                        card.title(s).to_owned(),
                         i18n::move_progress(
                             self.ui_prefs.language,
                             card.done,
@@ -2826,6 +2905,11 @@ impl App {
                 egui::Frame::new().inner_margin(16).show(ui, |ui| {
                     ui.spacing_mut().item_spacing = Vec2::new(8.0, 7.0);
                     if total == 0 {
+                        // Dropped items moving into an Input that was not scanned yet.
+                        if self.moving.is_some() {
+                            self.move_card(ui);
+                            ui.add_space(8.0);
+                        }
                         self.empty_state(ui);
                     } else {
                         self.queue(ui);
@@ -2980,10 +3064,10 @@ impl App {
         (!files.is_empty()).then_some(files)
     }
 
-    /// The move to Archived originals in progress, in place of the banner that started it:
-    /// the file being moved (its full path on hover), files and bytes so far, an overall bar
-    /// and Stop. Not modal, so the window stays usable; the engine refuses scans and starts
-    /// until the move ends.
+    /// The move to Archived originals in progress, in place of the banner that started it, or
+    /// the move of dropped items into Input: the file being moved (its full path on hover),
+    /// files and bytes so far, an overall bar and Stop. Not modal, so the window stays usable;
+    /// the engine refuses scans and starts until the move ends.
     fn move_card(&mut self, ui: &mut egui::Ui) {
         let Some(card) = self.moving.clone() else {
             return;
@@ -3000,6 +3084,11 @@ impl App {
             card.bytes_total,
         );
         let mut stop = false;
+        let stop_tip = if card.into_input {
+            s.move_into_input_stop_tip
+        } else {
+            s.move_stop_tip
+        };
         egui::Frame::new()
             .fill(BLUE.gamma_multiply(0.08))
             .stroke(egui::Stroke::new(1.0_f32, BLUE.gamma_multiply(0.32)))
@@ -3021,11 +3110,11 @@ impl App {
                             )
                             .min_size(Vec2::new(0.0, 28.0)),
                         )
-                        .on_hover_text(s.move_stop_tip)
-                        .on_disabled_hover_text(s.move_stop_tip)
+                        .on_hover_text(stop_tip)
+                        .on_disabled_hover_text(stop_tip)
                         .clicked();
                     ui.vertical(|ui| {
-                        ui.label(RichText::new(s.move_title).size(12.5).strong());
+                        ui.label(RichText::new(card.title(s)).size(12.5).strong());
                         if !name.is_empty() {
                             ui.add(egui::Label::new(RichText::new(&name).size(11.5)).truncate())
                                 .on_hover_text(&full);
@@ -3087,62 +3176,224 @@ impl App {
                     );
                 });
         }
-        if dropped.is_empty() {
+        // One drop at a time: a move waiting for its confirmation keeps its items.
+        if dropped.is_empty() || self.drop_move.is_some() {
             return;
         }
-        let folders: Vec<_> = dropped.iter().filter(|p| p.is_dir()).collect();
-        match folders.as_slice() {
-            [folder] if dropped.len() == 1 => self.dropped = Some((*folder).clone()),
-            [] => self.notice = Some((s.drop_files_later.into(), false)),
-            _ => self.notice = Some((s.drop_one_folder.into(), false)),
+        let one_folder = matches!(dropped.as_slice(), [item] if item.is_dir());
+        // Files or several items can only move into Input, which needs an Input folder.
+        if !one_folder && !self.folders_ready() {
+            self.notice = Some((s.drop_needs_input.into(), false));
+            return;
         }
+        self.dropped = Some(dropped);
     }
 
+    /// What the dropped items are for: one folder can become Input or Output, and anything
+    /// can move into Input (`drop_confirm` follows). Moving waits for a closed queue, the end
+    /// of another move and an Input folder; the chooser says which.
     fn drop_prompt(&mut self, ctx: &egui::Context) {
-        let Some(folder) = self.dropped.clone() else {
+        let Some(items) = self.dropped.clone() else {
             return;
         };
-        let s = i18n::tr(self.ui_prefs.language);
+        let lang = self.ui_prefs.language;
+        let s = i18n::tr(lang);
         let editable = self.can_edit();
+        let one_folder = matches!(items.as_slice(), [item] if item.is_dir());
+        let input_ready = self.folders_ready();
+        let move_locked = if self.moving.is_some() {
+            Some(s.drop_move_wait)
+        } else if !self.queue_closed() {
+            Some(s.drop_queue_open)
+        } else if !input_ready {
+            Some(s.drop_needs_input)
+        } else {
+            None
+        };
+        const SHOWN: usize = 3;
         let mut choice = None;
-        let modal = egui::Modal::new(egui::Id::new("dropped_folder"))
+        let modal = egui::Modal::new(egui::Id::new("dropped_items"))
             .frame(card().inner_margin(20))
             .show(ctx, |ui| {
                 ui.set_width(460.0);
-                ui.label(RichText::new(s.drop_title).size(15.0).strong());
-                ui.add(
-                    egui::Label::new(RichText::new(display_path(&folder)).color(BLUE)).truncate(),
-                )
-                .on_hover_text(display_path(&folder));
-                if !editable {
+                let title = if one_folder {
+                    s.drop_title.to_owned()
+                } else {
+                    i18n::dropped_items(lang, items.len())
+                };
+                ui.label(RichText::new(title).size(15.0).strong());
+                for item in items.iter().take(SHOWN) {
+                    ui.add(
+                        egui::Label::new(RichText::new(display_path(item)).color(BLUE)).truncate(),
+                    )
+                    .on_hover_text(display_path(item));
+                }
+                if items.len() > SHOWN {
+                    let more = i18n::and_more(lang, items.len() - SHOWN);
+                    ui.label(RichText::new(more).size(12.0).color(MUTED));
+                }
+                if one_folder && !editable {
                     ui.label(RichText::new(s.paths_locked_note).size(12.0).color(AMBER));
+                }
+                if let Some(why) = move_locked {
+                    ui.label(RichText::new(why).size(12.0).color(AMBER));
                 }
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     if ui.button(s.inv_others_cancel).clicked() {
-                        choice = Some(None);
+                        choice = Some(DropChoice::Cancel);
                     }
+                    if one_folder {
+                        if ui
+                            .add_enabled(editable, egui::Button::new(s.drop_use_output))
+                            .clicked()
+                        {
+                            choice = Some(DropChoice::Output);
+                        }
+                        if ui
+                            .add_enabled(editable, primary(s.drop_use_input))
+                            .clicked()
+                        {
+                            choice = Some(DropChoice::Input);
+                        }
+                    }
+                    let button = if one_folder {
+                        egui::Button::new(s.drop_move_into_input)
+                    } else {
+                        primary(s.drop_move_into_input)
+                    };
                     if ui
-                        .add_enabled(editable, egui::Button::new(s.drop_use_output))
+                        .add_enabled(editable && input_ready, button)
+                        .on_hover_text(s.drop_move_tip)
+                        .on_disabled_hover_text(move_locked.unwrap_or(s.drop_move_tip))
                         .clicked()
                     {
-                        choice = Some(Some(false));
-                    }
-                    if ui
-                        .add_enabled(editable, primary(s.drop_use_input))
-                        .clicked()
-                    {
-                        choice = Some(Some(true));
+                        choice = Some(DropChoice::Move);
                     }
                 });
             });
         if choice.is_some() || modal.should_close() {
             self.dropped = None;
         }
-        match choice.flatten() {
-            Some(true) => self.input = display_path(&folder),
-            Some(false) => self.output = display_path(&folder),
-            None => {}
+        match choice {
+            Some(DropChoice::Input) => self.input = display_path(&items[0]),
+            Some(DropChoice::Output) => self.output = display_path(&items[0]),
+            Some(DropChoice::Move) => {
+                let input = PathBuf::from(self.input.trim());
+                self.send(Command::InspectDrop {
+                    items: items.clone(),
+                    input: input.clone(),
+                });
+                self.drop_move = Some(DropMove {
+                    items,
+                    input,
+                    inspected: None,
+                });
+            }
+            Some(DropChoice::Cancel) | None => {}
+        }
+    }
+
+    /// The confirmation of *Move into Input*, once the engine has counted the dropped items:
+    /// how many files in how many folders and how much data, that the move cannot be undone,
+    /// that another drive means a copy, and the items that will stay where they are.
+    fn drop_confirm(&mut self, ctx: &egui::Context) {
+        let Some(waiting) = self.drop_move.clone() else {
+            return;
+        };
+        let lang = self.ui_prefs.language;
+        let s = i18n::tr(lang);
+        let busy = self.busy();
+        const SHOWN: usize = 5;
+        let mut choice = None;
+        let modal = egui::Modal::new(egui::Id::new("drop_move_confirm"))
+            .frame(card().inner_margin(20))
+            .show(ctx, |ui| {
+                ui.set_width(480.0);
+                let Some(found) = &waiting.inspected else {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(RichText::new(s.drop_checking).size(14.0).strong());
+                    });
+                    ui.add_space(8.0);
+                    if ui.button(s.inv_others_cancel).clicked() {
+                        choice = Some(false);
+                    }
+                    return;
+                };
+                let question = i18n::drop_move_question(
+                    lang,
+                    found.files,
+                    found.folders,
+                    &archive::size(found.bytes),
+                );
+                ui.label(RichText::new(question).size(14.0).strong());
+                ui.add(
+                    egui::Label::new(RichText::new(display_path(&waiting.input)).color(BLUE))
+                        .truncate(),
+                )
+                .on_hover_text(display_path(&waiting.input));
+                ui.label(RichText::new(s.drop_no_undo).size(12.0).color(MUTED));
+                if found.cross_volume {
+                    ui.label(RichText::new(s.drop_cross_volume).size(12.0).color(AMBER));
+                }
+                let skipped: Vec<(String, &str)> = found
+                    .collisions
+                    .iter()
+                    .map(|path| (display_path(path), s.drop_collision))
+                    .chain(
+                        found
+                            .rejected
+                            .iter()
+                            .map(|(path, why)| (display_path(path), why.as_str())),
+                    )
+                    .collect();
+                if !skipped.is_empty() {
+                    ui.add_space(4.0);
+                    let heading = i18n::drop_skipped(lang, skipped.len());
+                    ui.label(RichText::new(heading).size(12.0).strong());
+                    for (path, why) in skipped.iter().take(SHOWN) {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format!("{path} — {why}"))
+                                    .size(11.5)
+                                    .color(MUTED),
+                            )
+                            .truncate(),
+                        )
+                        .on_hover_text(format!("{path}\n{why}"));
+                    }
+                    if skipped.len() > SHOWN {
+                        let more = i18n::and_more(lang, skipped.len() - SHOWN);
+                        ui.label(RichText::new(more).size(11.5).color(MUTED));
+                    }
+                }
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.button(s.inv_others_cancel).clicked() {
+                        choice = Some(false);
+                    }
+                    // An empty dropped folder still moves; nothing to move leaves only Cancel.
+                    let movable = found.files + found.folders > 0;
+                    if ui
+                        .add_enabled(movable && !busy, primary(s.drop_confirm_move))
+                        .clicked()
+                    {
+                        choice = Some(true);
+                    }
+                });
+            });
+        if choice.is_some() || modal.should_close() {
+            self.drop_move = None;
+        }
+        if choice == Some(true)
+            && let Some(found) = waiting.inspected
+        {
+            self.send(Command::MoveIntoInput {
+                request_id: found.request_id,
+                items: waiting.items,
+                input: waiting.input,
+            });
         }
     }
 
@@ -3770,6 +4021,7 @@ impl eframe::App for App {
             || self.archive_prompt
             || self.others_prompt.is_some()
             || self.dropped.is_some()
+            || self.drop_move.is_some()
             || self.vault_add.is_some()
             || self.vault_remove.is_some()
             || self.tools.open
@@ -3791,6 +4043,7 @@ impl eframe::App for App {
         self.others_prompt(ctx);
         self.receive_drop(ctx);
         self.drop_prompt(ctx);
+        self.drop_confirm(ctx);
         self.force_stop_prompt(ctx);
         self.vault_prompts(ctx);
         self.tools_prompt(ctx);

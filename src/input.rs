@@ -5,7 +5,7 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, HashSet},
     fs,
     io::{self, Read, Write},
     path::{Component, Path, PathBuf},
@@ -159,22 +159,193 @@ pub fn others_to_archive(input: &Path, archived: &Path) -> Result<Moves> {
     moves_to_archived(&inventory.input, archived, Path::new(""), inventory.others)
 }
 
+/// What moving the files and folders dropped on the window into Input would do
+/// (`Command::InspectDrop`), counted before the confirmation.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DropInspection {
+    /// The files that would move (a dropped file counts itself), their bytes, and the folders
+    /// (a dropped folder and every folder below it).
+    pub files: usize,
+    pub bytes: u64,
+    pub folders: usize,
+    /// An item that would move is on another drive or share than Input, so its files are
+    /// copied, verified and deleted one by one instead of renamed.
+    pub cross_volume: bool,
+    /// Items whose name Input already holds, or an item dropped before them took: skipped
+    /// whole, as `Move to Archived originals` skips a file whose target exists.
+    pub collisions: Vec<PathBuf>,
+    /// Items that cannot move into Input, with why.
+    pub rejected: Vec<(PathBuf, String)>,
+}
+
+/// One dropped item, as `check_drop` finds it.
+pub(crate) enum Dropped {
+    /// It can move from `source` (canonical) to `target`, Input joined with its name.
+    Move {
+        source: PathBuf,
+        target: PathBuf,
+        cross_volume: bool,
+    },
+    /// Input already holds `target`, or an item before it took that name.
+    Collision(PathBuf),
+    Rejected(String),
+}
+
+/// Why a link or junction is left where it is: following it could move files that live
+/// elsewhere, and a copy of the link itself is not what was dropped.
+pub const DROP_LINK: &str = "A link or junction, not a file or folder: not moved";
+
+/// Check one dropped item against the canonical `input`: it still exists, is a plain file or
+/// folder, is neither Input nor inside it nor around it (a folder cannot move into itself),
+/// and its name is free in Input. `names` holds the names taken by the items before it, in
+/// lowercase as Windows names ignore case. Checked when the drop is inspected and again when
+/// the move reaches the item, since Explorer may change it in between.
+pub(crate) fn check_drop(item: &Path, input: &Path, names: &mut HashSet<String>) -> Dropped {
+    let kind = match fs::symlink_metadata(item) {
+        Ok(metadata) => metadata.file_type(),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Dropped::Rejected("It no longer exists".into());
+        }
+        Err(error) => return Dropped::Rejected(format!("Cannot read it: {error}")),
+    };
+    // A junction is a link here too (`is_symlink` covers every name-surrogate reparse point).
+    if kind.is_symlink() || !(kind.is_file() || kind.is_dir()) {
+        return Dropped::Rejected(DROP_LINK.into());
+    }
+    let source = match item.canonicalize() {
+        Ok(source) => source,
+        Err(error) => return Dropped::Rejected(format!("Cannot read it: {error}")),
+    };
+    if source == input {
+        return Dropped::Rejected("This is the Input folder itself".into());
+    }
+    if source.starts_with(input) {
+        return Dropped::Rejected("It is already inside Input".into());
+    }
+    if input.starts_with(&source) {
+        return Dropped::Rejected("It contains Input, and a folder cannot move into itself".into());
+    }
+    let Some(name) = source.file_name() else {
+        return Dropped::Rejected("A drive or share cannot be moved".into());
+    };
+    let target = input.join(name);
+    let taken = !names.insert(name.to_string_lossy().to_lowercase());
+    // A target that cannot be read counts as taken: nothing is ever replaced.
+    if taken
+        || !matches!(fs::symlink_metadata(&target), Err(e) if e.kind() == io::ErrorKind::NotFound)
+    {
+        return Dropped::Collision(target);
+    }
+    Dropped::Move {
+        cross_volume: volume(&source) != volume(input),
+        source,
+        target,
+    }
+}
+
+/// The drive or share of a canonical path (its prefix), without case. A rename can only move
+/// within one; a folder mounted inside a drive is another volume this cannot see, which the
+/// rename then reports (`not_same_device`).
+fn volume(path: &Path) -> Option<String> {
+    match path.components().next()? {
+        Component::Prefix(prefix) => Some(prefix.as_os_str().to_string_lossy().to_lowercase()),
+        _ => None,
+    }
+}
+
+/// The content of a dropped item, relative to the folder it was dropped from, so each path
+/// starts with the item's name and is also its place in Input.
+#[derive(Debug, Default)]
+pub(crate) struct Walked {
+    /// Files with their sizes; a dropped file is the only one.
+    pub files: Vec<(PathBuf, u64)>,
+    /// Folders, each before the ones inside it (a dropped folder first).
+    pub folders: Vec<PathBuf>,
+    /// Links and junctions inside a dropped folder: a rename of the folder moves them along,
+    /// a move file by file leaves them (`DROP_LINK`).
+    pub links: Vec<PathBuf>,
+}
+
+/// Walk a checked item (`Dropped::Move::source`) without following links.
+pub(crate) fn walk_drop(source: &Path) -> Result<Walked> {
+    let parent = source
+        .parent()
+        .context("A drive or share cannot be moved")?;
+    let mut walked = Walked::default();
+    for entry in WalkDir::new(source).follow_links(false).sort_by_file_name() {
+        let entry = entry.with_context(|| format!("Cannot read {}", paths::display(source)))?;
+        let relative = entry.path().strip_prefix(parent)?.to_owned();
+        let kind = entry.file_type();
+        if kind.is_dir() {
+            walked.folders.push(relative);
+        } else if kind.is_file() {
+            walked.files.push((relative, entry.metadata()?.len()));
+        } else {
+            walked.links.push(relative);
+        }
+    }
+    Ok(walked)
+}
+
+/// Inspect dropped `items` for a move into `input` (`DropInspection`). Fails only when Input
+/// is not an existing folder; an item that cannot be read is rejected with the reason.
+pub fn inspect_drop(items: &[PathBuf], input: &Path) -> Result<DropInspection> {
+    let input = paths::input_folder(input)?;
+    let mut names = HashSet::new();
+    let mut found = DropInspection::default();
+    for item in items {
+        match check_drop(item, &input, &mut names) {
+            Dropped::Rejected(why) => found.rejected.push((item.clone(), why)),
+            Dropped::Collision(_) => found.collisions.push(item.clone()),
+            Dropped::Move {
+                source,
+                cross_volume,
+                ..
+            } => match walk_drop(&source) {
+                Ok(walked) => {
+                    found.files += walked.files.len();
+                    found.bytes += walked.files.iter().map(|(_, size)| size).sum::<u64>();
+                    found.folders += walked.folders.len();
+                    found.cross_volume |= cross_volume;
+                }
+                Err(error) => found.rejected.push((item.clone(), format!("{error:#}"))),
+            },
+        }
+    }
+    Ok(found)
+}
+
 /// Move one file to `target` without replacing anything there. On one volume a move is a
 /// rename; across volumes the file is copied, flushed and compared before the source is
 /// deleted, so an interruption leaves it in one place or the other, never lost. `copied`
 /// counts the bytes of such a copy as they are written (a rename adds nothing).
 pub(crate) fn move_other(source: &Path, target: &Path, copied: &AtomicU64) -> Result<()> {
+    move_file(source, target, copied, false)
+}
+
+/// `move_other`, or with `across` the way it moves a file to another volume even on one
+/// volume (no rename, no hard link), so tests cover that copy on a single drive.
+pub(crate) fn move_file(
+    source: &Path,
+    target: &Path,
+    copied: &AtomicU64,
+    across: bool,
+) -> Result<()> {
     let parent = target.parent().context("Missing target folder")?;
     fs::create_dir_all(parent)?;
     missing(target)?;
     let before = planner::fingerprint(source)?;
-    match rename_new(source, target) {
-        Ok(()) => return Ok(()),
-        // ERROR_NOT_SAME_DEVICE: Archived originals is on another drive or share.
-        Err(error) if error.raw_os_error() == Some(17) => {}
-        Err(error) => return Err(error.into()),
+    if across {
+        copy_bytes(source, target, Some(copied))?;
+    } else {
+        match rename_new(source, target) {
+            Ok(()) => return Ok(()),
+            // The target is on another drive or share.
+            Err(error) if not_same_device(&error) => {}
+            Err(error) => return Err(error.into()),
+        }
+        copy_original(source, target, Some(copied))?;
     }
-    copy_original(source, target, Some(copied))?;
     ensure!(
         planner::fingerprint(target)?.0 == before.0 && planner::fingerprint(source)? == before,
         "The file changed while it was being moved"
@@ -245,9 +416,15 @@ fn missing(path: &Path) -> Result<()> {
     }
 }
 
-/// Move on the same volume without replacing anything at the destination.
+/// ERROR_NOT_SAME_DEVICE (EXDEV elsewhere): a rename cannot reach the target's volume.
+pub(crate) fn not_same_device(error: &io::Error) -> bool {
+    error.raw_os_error() == Some(if cfg!(windows) { 17 } else { 18 })
+}
+
+/// Move on the same volume without replacing anything at the destination. A folder moves
+/// whole, with everything in it.
 #[cfg(windows)]
-fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
+pub(crate) fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
 
@@ -261,7 +438,7 @@ fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
 }
 
 #[cfg(not(windows))]
-fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
+pub(crate) fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
     if fs::symlink_metadata(to).is_ok() {
         return Err(io::Error::from(io::ErrorKind::AlreadyExists));
     }
@@ -284,6 +461,11 @@ fn copy_original(source: &Path, target: &Path, copied: Option<&AtomicU64>) -> Re
     if fs::hard_link(source, target).is_ok() {
         return Ok(());
     }
+    copy_bytes(source, target, copied)
+}
+
+/// The flushed, no-replace copy of `copy_original`, without trying a link first.
+fn copy_bytes(source: &Path, target: &Path, copied: Option<&AtomicU64>) -> Result<()> {
     missing(target)?;
     let source = fs::File::open(source)?;
     let mut temp =
@@ -605,6 +787,72 @@ mod tests {
         let mut sink = Vec::new();
         io::copy(&mut Counted(&source, &copied), &mut sink).unwrap();
         assert_eq!((sink.len(), copied.load(Ordering::Relaxed)), (3000, 3000));
+    }
+
+    #[test]
+    fn a_drop_is_counted_and_items_that_cannot_move_into_input_are_named() {
+        let root = tempfile::tempdir().unwrap();
+        let (input, drop) = (root.path().join("in"), root.path().join("drop"));
+        write(&input.join("taken.jpg"), b"old");
+        write(&input.join("A/inside.jpg"), b"in");
+        write(&drop.join("loose.txt"), b"12345");
+        write(&drop.join("Album/x.jpg"), b"xx");
+        write(&drop.join("Album/sub/y.jpg"), b"yyy");
+        fs::create_dir_all(drop.join("Album/empty")).unwrap();
+        write(&drop.join("taken.jpg"), b"new");
+        write(&drop.join("other/LOOSE.txt"), b"same name");
+        let items: Vec<PathBuf> = [
+            drop.join("loose.txt"),
+            drop.join("Album"),
+            drop.join("taken.jpg"),
+            drop.join("other/LOOSE.txt"),
+            input.join("A/inside.jpg"),
+            input.clone(),
+            root.path().to_owned(),
+            drop.join("gone.txt"),
+        ]
+        .into();
+        let found = inspect_drop(&items, &input).unwrap();
+        assert_eq!(
+            (found.files, found.bytes, found.folders, found.cross_volume),
+            (3, 10, 3, false)
+        );
+        assert_eq!(found.collisions, [items[2].clone(), items[3].clone()]);
+        let rejected: Vec<_> = found.rejected.iter().map(|(_, why)| why.as_str()).collect();
+        assert_eq!(
+            rejected,
+            [
+                "It is already inside Input",
+                "This is the Input folder itself",
+                "It contains Input, and a folder cannot move into itself",
+                "It no longer exists"
+            ]
+        );
+        assert!(
+            inspect_drop(&items, &drop.join("loose.txt")).is_err(),
+            "Input is a file"
+        );
+        let walked = walk_drop(&drop.join("Album").canonicalize().unwrap()).unwrap();
+        let folders: Vec<_> = walked.folders.iter().map(|p| display_relative(p)).collect();
+        assert_eq!(folders, ["Album", "Album/empty", "Album/sub"]);
+        assert_eq!(walked.files[0], (PathBuf::from("Album/sub/y.jpg"), 3));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn volumes_are_compared_by_drive_or_share() {
+        assert_eq!(
+            volume(Path::new(r"\\?\C:\a")),
+            volume(Path::new(r"\\?\c:\b"))
+        );
+        assert_ne!(
+            volume(Path::new(r"\\?\C:\a")),
+            volume(Path::new(r"\\?\D:\a"))
+        );
+        assert_ne!(
+            volume(Path::new(r"\\?\UNC\nas\photos\a")),
+            volume(Path::new(r"\\?\UNC\nas\videos\a"))
+        );
     }
 
     fn display_relative(path: &Path) -> String {

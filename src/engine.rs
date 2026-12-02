@@ -43,9 +43,28 @@ pub enum Command {
         archived: PathBuf,
         from_queue: bool,
     },
-    /// Move no further file of the running `ArchiveOthers`. The file in progress is finished;
-    /// the others stay in Input and are reported as kept (`mover::STOPPED`).
+    /// Move no further file of the running `ArchiveOthers` or `MoveIntoInput`. The file in
+    /// progress is finished; the others stay where they are and are reported as kept
+    /// (`mover::STOPPED`).
     StopMove,
+    /// Count what moving the files and folders dropped on the window into `input` would do
+    /// (`input::inspect_drop`), on a thread of its own since a folder may hold tens of
+    /// thousands of files; answered by `Event::DropInspected`. Accepted when `MoveIntoInput`
+    /// is, and only for an existing Input folder.
+    InspectDrop {
+        items: Vec<PathBuf>,
+        input: PathBuf,
+    },
+    /// Move the dropped `items` that `Event::DropInspected` with `request_id` counted into
+    /// `input`, on the mover's thread as `ArchiveOthers` does (`Event::MoveProgress`,
+    /// `StopMove`, `Event::MoveFinished`), then scan Input again. Only with no queue open
+    /// (none, or Finished or Stopped, with no job in flight), so a queue's source never
+    /// changes under it.
+    MoveIntoInput {
+        request_id: uuid::Uuid,
+        items: Vec<PathBuf>,
+        input: PathBuf,
+    },
     ExtractArchives {
         config: Config,
         setup: ArchiveSetup,
@@ -108,6 +127,8 @@ impl Command {
             Self::ScanInput(_) => "scan_input",
             Self::ArchiveOthers { .. } => "archive_others",
             Self::StopMove => "stop_move",
+            Self::InspectDrop { .. } => "inspect_drop",
+            Self::MoveIntoInput { .. } => "move_into_input",
             Self::ExtractArchives { .. } => "extract_archives",
             Self::StartBatch(_) => "start_batch",
             Self::ConfirmPlan { .. } => "confirm_plan",
@@ -172,19 +193,33 @@ pub enum Event {
         limit: usize,
         auto: bool,
     },
-    /// How far the move of `Command::ArchiveOthers` has come: files handled (moved or kept)
-    /// of `total`, their bytes plus the copied part of the current file, and the file being
-    /// moved, relative to Input. Sent when the move starts and whenever this changes.
+    /// How far the move of `Command::ArchiveOthers` or `MoveIntoInput` (`into_input`) has
+    /// come: files handled (moved or kept) of `total`, their bytes plus the copied part of the
+    /// current file, and the file being moved, relative to Input (a dropped one by its full
+    /// path). Sent when the move starts and whenever this changes.
     MoveProgress {
         done: usize,
         total: usize,
         bytes_done: u64,
         bytes_total: u64,
         current: PathBuf,
+        into_input: bool,
     },
-    /// The move has ended: `moved` files are in Archived originals, `kept` stayed in Input
-    /// (a target that exists, a file that changed, or not attempted after `StopMove`). The
-    /// notice and the new scan of Input follow.
+    /// What moving dropped items into Input would do (`Command::InspectDrop`): the files,
+    /// their bytes and the folders that would move, whether across drives, and the items
+    /// skipped because Input holds their name (`collisions`) or with why (`rejected`).
+    DropInspected {
+        request_id: uuid::Uuid,
+        files: usize,
+        bytes: u64,
+        folders: usize,
+        cross_volume: bool,
+        collisions: Vec<PathBuf>,
+        rejected: Vec<(PathBuf, String)>,
+    },
+    /// The move has ended: `moved` files are in Archived originals (or Input), `kept` stayed
+    /// where they were (a target that exists, a file that changed, a dropped item that cannot
+    /// move, or not attempted after `StopMove`). The notice and the new scan of Input follow.
     MoveFinished {
         moved: usize,
         kept: usize,
@@ -358,6 +393,7 @@ impl Engine {
                 extraction: None,
                 remembered: HashMap::new(),
                 moving: None,
+                dropping: None,
                 waited: None,
                 stats: LoopStats::default(),
             }
@@ -548,8 +584,30 @@ struct Actor {
     /// scan) tries it first. Only in memory: never checkpointed, logged or shown, and gone
     /// after a restart.
     remembered: HashMap<Remembered, archive::Secret>,
-    /// The files of `Command::ArchiveOthers` being moved, polled by `collect`.
+    /// The files of `Command::ArchiveOthers` or `MoveIntoInput` being moved, polled by
+    /// `collect`.
     moving: Option<Moving>,
+    /// The last drop inspected (`Command::InspectDrop`), until `MoveIntoInput` takes it.
+    dropping: Option<PendingDrop>,
+}
+
+/// Dropped items being inspected, then waiting for the move that the GUI confirms.
+struct PendingDrop {
+    request_id: uuid::Uuid,
+    /// As the GUI sent them; `MoveIntoInput` must send the same.
+    items: Vec<PathBuf>,
+    input: PathBuf,
+    inspection: Inspection,
+}
+
+enum Inspection {
+    /// On its thread, which sets `finished` and wakes the engine when it ends.
+    Running {
+        worker: thread::JoinHandle<Result<crate::input::DropInspection>>,
+        finished: Arc<AtomicBool>,
+    },
+    /// Sent to the GUI; logged with the move it confirms.
+    Done(crate::input::DropInspection),
 }
 
 /// A running move to Archived originals and the progress last sent for it.
@@ -561,19 +619,20 @@ struct Moving {
     queue: Option<uuid::Uuid>,
 }
 
-fn move_progress(progress: &mover::Progress) -> Event {
+fn move_progress(mover: &Mover, progress: &mover::Progress) -> Event {
     Event::MoveProgress {
         done: progress.done,
         total: progress.total,
         bytes_done: progress.bytes_done,
         bytes_total: progress.bytes_total,
         current: progress.current.clone(),
+        into_input: matches!(mover.purpose(), mover::Purpose::IntoInput { .. }),
     }
 }
 
 /// The commands that scan, plan, extract or start work, or start another move: refused while
-/// files are being moved out of Input, so nothing reads Input while it changes. Settings,
-/// Pause and closing stay available.
+/// files are being moved out of or into Input, so nothing reads Input while it changes.
+/// Settings, Pause and closing stay available.
 fn waits_for_move(command: &Command) -> bool {
     matches!(
         command,
@@ -585,6 +644,8 @@ fn waits_for_move(command: &Command) -> bool {
             | Command::ConfirmPlan { .. }
             | Command::Start(_)
             | Command::ArchiveOthers { .. }
+            | Command::InspectDrop { .. }
+            | Command::MoveIntoInput { .. }
             | Command::Resume
             | Command::RetryFailed
             | Command::RetryFailedJobs(_)
@@ -2404,10 +2465,16 @@ impl Actor {
             self.stats.wakes += 1;
             return Ok(false); // `run` ticks right after every command.
         }
-        ensure!(
-            self.moving.is_none() || !waits_for_move(&command),
-            "Wait until the files have been moved to Archived originals."
-        );
+        if let Some(moving) = &self.moving
+            && waits_for_move(&command)
+        {
+            anyhow::bail!(match moving.mover.purpose() {
+                mover::Purpose::Archive { .. } =>
+                    "Wait until the files have been moved to Archived originals.",
+                mover::Purpose::IntoInput { .. } =>
+                    "Wait until the files have been moved into Input.",
+            });
+        }
         if let Command::ScanInput(input) = &command {
             ensure!(
                 self.active.is_empty()
@@ -2566,6 +2633,58 @@ impl Actor {
                 if let Some(moving) = &self.moving {
                     moving.mover.stop();
                 }
+            }
+            Command::InspectDrop { items, input } => {
+                self.drop_allowed()?;
+                let folder = paths::input_folder(&input)?;
+                ensure!(!items.is_empty(), "Nothing was dropped.");
+                let finished = Arc::new(AtomicBool::new(false));
+                let worker = {
+                    let items = items.clone();
+                    crate::worker::worker("drop-inspect", finished.clone(), self.wake.clone(), {
+                        move || crate::input::inspect_drop(&items, &folder)
+                    })
+                    .context("Cannot check the dropped items")?
+                };
+                // A drop inspected before is no longer current.
+                self.dropping = Some(PendingDrop {
+                    request_id: uuid::Uuid::new_v4(),
+                    items,
+                    input,
+                    inspection: Inspection::Running { worker, finished },
+                });
+            }
+            Command::MoveIntoInput {
+                request_id,
+                items,
+                input,
+            } => {
+                self.drop_allowed()?;
+                let pending = self.dropping.take_if(|p| {
+                    p.request_id == request_id
+                        && p.items == items
+                        && p.input == input
+                        && matches!(p.inspection, Inspection::Done(_))
+                });
+                let Some(PendingDrop {
+                    inspection: Inspection::Done(found),
+                    ..
+                }) = pending
+                else {
+                    anyhow::bail!("This drop is no longer current. Drop the files again.");
+                };
+                let input = paths::input_folder(&input)?;
+                const SHOWN: usize = 50;
+                self.record(
+                    "INFO",
+                    "drop_move_started",
+                    None,
+                    json!({"request_id":request_id,"input":input,"items":&items[..items.len().min(SHOWN)],
+                        "item_count":items.len(),"files":found.files,"bytes":found.bytes,
+                        "folders":found.folders,"cross_volume":found.cross_volume}),
+                )?;
+                let drop = mover::IntoInput::new(input, items);
+                self.track_move(Mover::start_into_input(drop, self.wake.clone())?, None);
             }
             Command::Shutdown => {
                 // The file in progress is finished, the rest stay in Input; logged as usual.
@@ -2887,14 +3006,81 @@ impl Actor {
             json!({"input":moves.input,"archived":moves.archived,"files":moves.files.len(),
                 "source":if queue.is_some() {"queue"} else {"scan"}}),
         )?;
-        let mover = Mover::start(moves, self.wake.clone())?;
+        self.track_move(Mover::start(moves, self.wake.clone())?, queue);
+        Ok(())
+    }
+    /// Poll a started move from now on (`collect_move`), first sending its progress.
+    fn track_move(&mut self, mover: Mover, queue: Option<uuid::Uuid>) {
         let progress = mover.progress();
-        let _ = self.send.send(move_progress(&progress));
+        let _ = self.send.send(move_progress(&mover, &progress));
         self.moving = Some(Moving {
             mover,
             sent: Some(progress),
             queue,
         });
+    }
+    /// Dropped files may move into Input only with no queue open (none, or one that finished
+    /// or was stopped, with no job in flight), so a queue's source never changes under it.
+    fn drop_allowed(&self) -> Result<()> {
+        ensure!(
+            self.active.is_empty()
+                && self
+                    .session
+                    .as_ref()
+                    .is_none_or(|s| matches!(s.state, BatchState::Finished | BatchState::Stopped)),
+            "Close the current queue before moving files into Input."
+        );
+        Ok(())
+    }
+    /// Once the drop's inspection thread has ended, send its counts (`Event::DropInspected`)
+    /// and keep them for the move, or report why it failed.
+    fn collect_inspection(&mut self) -> Result<()> {
+        let Some(mut pending) = self.dropping.take() else {
+            return Ok(());
+        };
+        let Inspection::Running { finished, .. } = &pending.inspection else {
+            self.dropping = Some(pending);
+            return Ok(());
+        };
+        if !finished.load(Ordering::Acquire) {
+            self.dropping = Some(pending);
+            return Ok(());
+        }
+        let Inspection::Running { worker, .. } = std::mem::replace(
+            &mut pending.inspection,
+            Inspection::Done(Default::default()),
+        ) else {
+            return Ok(());
+        };
+        let found = match worker.join() {
+            Ok(Ok(found)) => found,
+            failed => {
+                let error = match failed {
+                    Ok(Err(error)) => format!("Cannot check the dropped items: {error:#}"),
+                    _ => "The thread checking the dropped items panicked".to_owned(),
+                };
+                self.record(
+                    "WARN",
+                    "drop_inspection_failed",
+                    None,
+                    json!({"error":error}),
+                )?;
+                let _ = self.send.send(Event::Error(error));
+                return Ok(());
+            }
+        };
+        let request_id = pending.request_id;
+        let _ = self.send.send(Event::DropInspected {
+            request_id,
+            files: found.files,
+            bytes: found.bytes,
+            folders: found.folders,
+            cross_volume: found.cross_volume,
+            collisions: found.collisions.clone(),
+            rejected: found.rejected.clone(),
+        });
+        pending.inspection = Inspection::Done(found);
+        self.dropping = Some(pending);
         Ok(())
     }
     /// Send the move's progress when it changed; once its thread has ended, finish it.
@@ -2905,7 +3091,7 @@ impl Actor {
         let finished = moving.mover.finished();
         let progress = moving.mover.progress();
         if moving.sent.as_ref() != Some(&progress) {
-            let _ = self.send.send(move_progress(&progress));
+            let _ = self.send.send(move_progress(&moving.mover, &progress));
             moving.sent = Some(progress);
         }
         if finished {
@@ -2920,8 +3106,12 @@ impl Actor {
         let Some(Moving { mover, queue, .. }) = self.moving.take() else {
             return Ok(());
         };
-        let (input, archived) = (mover.input().to_owned(), mover.archived().to_owned());
+        let purpose = mover.purpose().clone();
         let result = mover.join()?;
+        let (input, archived) = match purpose {
+            mover::Purpose::Archive { input, archived } => (input, archived),
+            mover::Purpose::IntoInput { input } => return self.finish_drop_move(&input, result),
+        };
         const SHOWN: usize = 50;
         let kept: Vec<_> = result
             .kept
@@ -2984,9 +3174,77 @@ impl Actor {
         }
         Ok(())
     }
+    /// The end of a move into Input (`Command::MoveIntoInput`): log it (`drop_move_finished`),
+    /// tell the GUI (`MoveFinished`, then the notice) and scan Input again.
+    fn finish_drop_move(&mut self, input: &Path, result: mover::Moved) -> Result<()> {
+        const SHOWN: usize = 50;
+        let kept: Vec<_> = result
+            .kept
+            .iter()
+            .take(SHOWN)
+            .map(|(path, error)| json!({"path":path,"error":error}))
+            .collect();
+        self.record(
+            if result.kept.is_empty() {
+                "INFO"
+            } else {
+                "WARN"
+            },
+            "drop_move_finished",
+            None,
+            json!({"input":input,"moved":result.moved.len(),
+                "paths":&result.moved[..result.moved.len().min(SHOWN)],
+                "kept":kept,"kept_count":result.kept.len(),
+                "left":&result.left[..result.left.len().min(SHOWN)],"stopped":result.stopped}),
+        )?;
+        let _ = self.send.send(Event::MoveFinished {
+            moved: result.moved.len(),
+            kept: result.kept.len(),
+            stopped: result.stopped,
+        });
+        let mut notice = match (result.stopped, result.moved.len()) {
+            (false, 1) => "Moved 1 file into Input.".to_owned(),
+            (false, n) => format!("Moved {n} files into Input."),
+            (true, 1) => "Stopped after moving 1 file into Input.".to_owned(),
+            (true, n) => format!("Stopped after moving {n} files into Input."),
+        };
+        // The first item kept for a reason of its own, else the first one not attempted.
+        let first = result
+            .kept
+            .iter()
+            .find(|(_, error)| error != mover::STOPPED)
+            .or(result.kept.first());
+        if let Some((path, error)) = first {
+            notice.push_str(&match result.kept.len() {
+                1 => " 1 item stayed where it was".to_owned(),
+                n => format!(" {n} items stayed where they were"),
+            });
+            notice.push_str(&format!(", e.g. {}: {error}.", paths::display(path)));
+        }
+        match result.left.as_slice() {
+            [] => {}
+            [folder] => notice.push_str(&format!(
+                " {} was moved only in part; the rest of it is still there.",
+                paths::display(folder)
+            )),
+            folders => notice.push_str(&format!(
+                " {} folders were moved only in part, e.g. {}; the rest of them is still there.",
+                folders.len(),
+                paths::display(&folders[0])
+            )),
+        }
+        let _ = self.send.send(Event::Notice(notice));
+        let (inventory, _) = crate::input::scan(input)?;
+        let _ = self.send.send(Event::InputScanned {
+            inventory,
+            prompt: false,
+        });
+        Ok(())
+    }
     /// Collect the jobs in flight that ended, and send the progress of the others.
     fn collect(&mut self) -> Result<()> {
         self.collect_move()?;
+        self.collect_inspection()?;
         let mut ended = Vec::new();
         let mut extracting = None;
         let mut at = 0;
@@ -3994,6 +4252,7 @@ mod tests {
             extraction: None,
             remembered: HashMap::new(),
             moving: None,
+            dropping: None,
             waited: None,
             stats: LoopStats::default(),
         };
@@ -7343,6 +7602,275 @@ mod tests {
         a.command(Command::Resume).unwrap();
         settle(&mut a);
         assert_eq!(a.session.as_ref().unwrap().state, BatchState::Finished);
+    }
+    /// Tick until the thread of `Command::InspectDrop` has answered.
+    fn inspected(a: &mut Actor, events: &Receiver<Event>) -> Event {
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            a.tick().unwrap();
+            if let Some(event) = events
+                .try_iter()
+                .find(|e| matches!(e, Event::DropInspected { .. }))
+            {
+                return event;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the drop was not inspected"
+            );
+            thread::yield_now();
+        }
+    }
+    #[test]
+    fn dropped_files_and_folders_move_into_input_and_input_is_scanned_again() {
+        let root = tempfile::tempdir().unwrap();
+        let (mut a, events) = media_actor(root.path(), &FakeMedia::default());
+        let (input, drop) = (root.path().join("in"), root.path().join("drop"));
+        fs::create_dir_all(input.join("A")).unwrap();
+        fs::write(input.join("A/inside.jpg"), b"in").unwrap();
+        fs::write(input.join("taken.jpg"), b"old").unwrap();
+        fs::create_dir_all(drop.join("Album/sub")).unwrap();
+        fs::write(drop.join("loose.txt"), b"12345").unwrap();
+        fs::write(drop.join("Album/x.jpg"), b"xx").unwrap();
+        fs::write(drop.join("Album/sub/y.jpg"), b"yyy").unwrap();
+        fs::write(drop.join("taken.jpg"), b"new").unwrap();
+        let items = vec![
+            drop.join("loose.txt"),
+            drop.join("Album"),
+            drop.join("taken.jpg"),
+            input.join("A/inside.jpg"),
+            root.path().to_owned(),
+        ];
+        a.command(Command::InspectDrop {
+            items: items.clone(),
+            input: input.clone(),
+        })
+        .unwrap();
+        let Event::DropInspected {
+            request_id,
+            files,
+            bytes,
+            folders,
+            cross_volume,
+            collisions,
+            rejected,
+        } = inspected(&mut a, &events)
+        else {
+            unreachable!()
+        };
+        assert_eq!((files, bytes, folders, cross_volume), (3, 10, 2, false));
+        assert_eq!(collisions, [drop.join("taken.jpg")]);
+        let reasons: Vec<_> = rejected
+            .iter()
+            .map(|(path, why)| (path.clone(), why.as_str()))
+            .collect();
+        assert_eq!(
+            reasons,
+            [
+                (input.join("A/inside.jpg"), "It is already inside Input"),
+                (
+                    root.path().to_owned(),
+                    "It contains Input, and a folder cannot move into itself"
+                )
+            ]
+        );
+        // Only the drop that was inspected moves.
+        let error = a
+            .command(Command::MoveIntoInput {
+                request_id: uuid::Uuid::new_v4(),
+                items: items.clone(),
+                input: input.clone(),
+            })
+            .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("no longer current"),
+            "{error:#}"
+        );
+        a.command(Command::MoveIntoInput {
+            request_id,
+            items,
+            input: input.clone(),
+        })
+        .unwrap();
+        assert!(a.moving.is_some() && a.dropping.is_none());
+        settle(&mut a);
+        assert_eq!(fs::read(input.join("Album/sub/y.jpg")).unwrap(), b"yyy");
+        assert_eq!(fs::read(input.join("Album/x.jpg")).unwrap(), b"xx");
+        assert_eq!(fs::read(input.join("loose.txt")).unwrap(), b"12345");
+        assert!(!drop.join("Album").exists() && !drop.join("loose.txt").exists());
+        assert_eq!(fs::read(input.join("taken.jpg")).unwrap(), b"old");
+        assert_eq!(fs::read(drop.join("taken.jpg")).unwrap(), b"new");
+        assert!(input.join("A/inside.jpg").exists());
+        let events: Vec<_> = events.try_iter().collect();
+        assert!(events.iter().any(|e| matches!(
+            e,
+            Event::MoveProgress {
+                into_input: true,
+                ..
+            }
+        )));
+        let finished = events
+            .iter()
+            .position(|e| {
+                matches!(
+                    e,
+                    Event::MoveFinished {
+                        moved: 3,
+                        kept: 3,
+                        stopped: false
+                    }
+                )
+            })
+            .expect("MoveFinished");
+        let notice = events
+            .iter()
+            .position(|e| matches!(e, Event::Notice(text)
+                if text.starts_with("Moved 3 files into Input. 3 items stayed where they were, e.g. ")
+                    && text.contains("Input already has")))
+            .expect("notice");
+        let scanned = events
+            .iter()
+            .position(|e| {
+                matches!(
+                    e,
+                    Event::InputScanned { inventory, prompt: false }
+                        if inventory.images == 4 && inventory.others.len() == 1
+                )
+            })
+            .expect("Input scanned again");
+        assert!(finished < notice && notice < scanned);
+        let started = &records(root.path(), "drop_move_started")[0]["data"];
+        assert_eq!(
+            (
+                &started["files"],
+                &started["bytes"],
+                &started["cross_volume"],
+                &started["item_count"]
+            ),
+            (&json!(3), &json!(10), &json!(false), &json!(5))
+        );
+        let logged = &records(root.path(), "drop_move_finished")[0];
+        assert_eq!(logged["level"], "WARN");
+        assert_eq!(
+            (
+                &logged["data"]["moved"],
+                &logged["data"]["kept_count"],
+                &logged["data"]["stopped"]
+            ),
+            (&json!(3), &json!(3), &json!(false))
+        );
+    }
+    #[test]
+    fn dropped_items_do_not_move_while_a_queue_is_open_or_without_an_input_folder() {
+        let root = tempfile::tempdir().unwrap();
+        let (mut a, _events) = media_actor(root.path(), &FakeMedia::default());
+        let input = root.path().join("in");
+        fs::create_dir_all(&input).unwrap();
+        fs::create_dir_all(root.path().join("out")).unwrap();
+        fs::write(input.join("photo.gif"), crate::image_convert::test_gif(1)).unwrap();
+        fs::write(root.path().join("dropped.txt"), b"x").unwrap();
+        let items = vec![root.path().join("dropped.txt")];
+        let error = a
+            .command(Command::InspectDrop {
+                items: items.clone(),
+                input: root.path().join("missing"),
+            })
+            .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("Input folder does not exist"),
+            "{error:#}"
+        );
+        a.command(Command::Plan(config(root.path()))).unwrap();
+        settle(&mut a);
+        assert_eq!(a.session.as_ref().unwrap().state, BatchState::Ready);
+        let refused = [
+            Command::InspectDrop {
+                items: items.clone(),
+                input: input.clone(),
+            },
+            Command::MoveIntoInput {
+                request_id: uuid::Uuid::new_v4(),
+                items,
+                input: input.clone(),
+            },
+        ];
+        for command in refused {
+            let name = command.name();
+            let error = a.command(command).expect_err(name);
+            assert!(
+                format!("{error:#}")
+                    .contains("Close the current queue before moving files into Input"),
+                "{name}: {error:#}"
+            );
+        }
+        assert!(a.dropping.is_none() && a.moving.is_none());
+        assert!(root.path().join("dropped.txt").exists());
+    }
+    #[test]
+    fn stop_move_leaves_the_dropped_files_not_moved_yet_where_they_are() {
+        let root = tempfile::tempdir().unwrap();
+        let (mut a, events) = media_actor(root.path(), &FakeMedia::default());
+        let (input, drop) = (root.path().join("in"), root.path().join("drop"));
+        fs::create_dir_all(&input).unwrap();
+        fs::create_dir_all(&drop).unwrap();
+        let items: Vec<PathBuf> = (0..200)
+            .map(|n| drop.join(format!("note {n:03}.txt")))
+            .collect();
+        for item in &items {
+            fs::write(item, [b'x'; 1024]).unwrap();
+        }
+        a.command(Command::InspectDrop {
+            items: items.clone(),
+            input: input.clone(),
+        })
+        .unwrap();
+        let Event::DropInspected {
+            request_id,
+            files: 200,
+            ..
+        } = inspected(&mut a, &events)
+        else {
+            panic!("200 files to move");
+        };
+        a.command(Command::MoveIntoInput {
+            request_id,
+            items,
+            input: input.clone(),
+        })
+        .unwrap();
+        // Nothing that reads Input runs while it changes.
+        let error = a.command(Command::ScanInput(input.clone())).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("Wait until the files have been moved into Input"),
+            "{error:#}"
+        );
+        a.command(Command::StopMove).unwrap();
+        settle(&mut a);
+        let events: Vec<_> = events.try_iter().collect();
+        let Some((moved, kept)) = events.iter().find_map(|e| match e {
+            Event::MoveFinished {
+                moved,
+                kept,
+                stopped: true,
+            } => Some((*moved, *kept)),
+            _ => None,
+        }) else {
+            panic!("no stopped MoveFinished: the move ended before the stop");
+        };
+        assert_eq!(moved + kept, 200);
+        assert!(kept > 0);
+        // Every file is whole in exactly one place.
+        let left = fs::read_dir(&drop).unwrap().count();
+        let gone = fs::read_dir(&input).unwrap().count();
+        assert_eq!((left, gone), (kept, moved));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            Event::Notice(text) if text.starts_with("Stopped after moving") && text.ends_with(": Stopped.")
+        )));
+        let logged = &records(root.path(), "drop_move_finished")[0]["data"];
+        assert_eq!(logged["stopped"], true);
+        assert_eq!(logged["kept_count"], kept);
+        assert!(logged["kept"].as_array().unwrap().len() <= 50);
     }
     #[test]
     fn an_animated_gif_is_copied_unchanged_with_a_notice_and_a_log() {
