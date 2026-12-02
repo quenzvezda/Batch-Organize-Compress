@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Drop a folder from Explorer on the window to use it as Input or Output (prototype: the whole window is the drop target, and dropped files are not moved yet).
 - A JPEG that needs no resize is published as it is when converting it would not make it smaller, instead of losing quality to a second encode that is as large or larger. `conversion_staged` logs `kept_original` and `encoded_bytes`.
 - WebP images convert to JPEG like PNG (transparency is dropped). Animated WebPs are copied unchanged with their `.webp`, like animated GIFs.
 - A finished batch shows its size change in the status, e.g. *1240 files · 18.4 GB → 6.1 GB (67% smaller)*, and `batch_finished` logs the same sums. Each published file's size is kept in the checkpoint (`output_size`).

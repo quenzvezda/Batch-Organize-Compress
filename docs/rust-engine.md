@@ -382,6 +382,16 @@ The open group is remembered by name across snapshots and closes when it disappe
 setup, a new scan). Per-group actions (retry the failed files of one folder, open its
 output folder) are planned for later.
 
+## Dropping a folder on the window
+
+Dragging a folder from Explorer over the window shows an overlay; dropping it asks *Use
+this folder as Input / Output* and fills that field (only while the setup is editable, as
+for the fields themselves). Files, or more than one item, only give a notice; moving
+dropped files into Input is a planned step. The whole window is the drop target because
+winit 0.30, which eframe 0.33 uses, ignores the cursor position of its Windows
+`IDropTarget` callbacks (`DragEnter`, `DragOver` and `Drop` take `_pt`), so a drop cannot
+be matched to the field under the cursor.
+
 ## Batch controls
 
 The action bar shows only the buttons that apply to the current state. Each has a

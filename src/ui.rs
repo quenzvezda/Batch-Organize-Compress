@@ -314,6 +314,8 @@ pub struct App {
     awake: bool,
     /// The "move the other files to Archived originals" confirmation is open.
     others_prompt: bool,
+    /// A folder dropped on the window, waiting for "Use as Input / Output".
+    dropped: Option<PathBuf>,
     /// Bundled presets discovered in `locations.presets` as `(PresetName, path)`.
     bundled_presets: Vec<(String, PathBuf)>,
 }
@@ -432,6 +434,7 @@ impl App {
             prev_batch_state: None,
             awake: false,
             others_prompt: false,
+            dropped: None,
             bundled_presets: discover_presets(&locations.presets),
         };
         // What the sidebar starts with is not a change. A stored override that no longer
@@ -2873,6 +2876,104 @@ impl App {
             });
     }
 
+    /// Files dragged from Explorer. winit 0.30 reports no cursor position during the drag
+    /// (its `IDropTarget` ignores `pt`), so the drop target is the whole window: an overlay
+    /// while something hovers, then a choice of what the dropped folder becomes.
+    fn receive_drop(&mut self, ctx: &egui::Context) {
+        let (hovering, dropped) = ctx.input(|i| {
+            (
+                !i.raw.hovered_files.is_empty(),
+                i.raw
+                    .dropped_files
+                    .iter()
+                    .filter_map(|f| f.path.clone())
+                    .collect::<Vec<_>>(),
+            )
+        });
+        let s = i18n::tr(self.ui_prefs.language);
+        if hovering {
+            let screen = ctx.content_rect();
+            egui::Area::new(egui::Id::new("drop_overlay"))
+                .order(egui::Order::Foreground)
+                .fixed_pos(screen.min)
+                .interactable(false)
+                .show(ctx, |ui| {
+                    ui.painter()
+                        .rect_filled(screen, 0.0, BG.gamma_multiply(0.85));
+                    ui.painter().rect_stroke(
+                        screen.shrink(12.0),
+                        10.0,
+                        egui::Stroke::new(2.0_f32, BLUE),
+                        egui::StrokeKind::Inside,
+                    );
+                    ui.painter().text(
+                        screen.center(),
+                        egui::Align2::CENTER_CENTER,
+                        s.drop_overlay,
+                        egui::FontId::proportional(18.0),
+                        TEXT,
+                    );
+                });
+        }
+        if dropped.is_empty() {
+            return;
+        }
+        let folders: Vec<_> = dropped.iter().filter(|p| p.is_dir()).collect();
+        match folders.as_slice() {
+            [folder] if dropped.len() == 1 => self.dropped = Some((*folder).clone()),
+            [] => self.notice = Some((s.drop_files_later.into(), false)),
+            _ => self.notice = Some((s.drop_one_folder.into(), false)),
+        }
+    }
+
+    fn drop_prompt(&mut self, ctx: &egui::Context) {
+        let Some(folder) = self.dropped.clone() else {
+            return;
+        };
+        let s = i18n::tr(self.ui_prefs.language);
+        let editable = self.can_edit();
+        let mut choice = None;
+        let modal = egui::Modal::new(egui::Id::new("dropped_folder"))
+            .frame(card().inner_margin(20))
+            .show(ctx, |ui| {
+                ui.set_width(460.0);
+                ui.label(RichText::new(s.drop_title).size(15.0).strong());
+                ui.add(
+                    egui::Label::new(RichText::new(display_path(&folder)).color(BLUE)).truncate(),
+                )
+                .on_hover_text(display_path(&folder));
+                if !editable {
+                    ui.label(RichText::new(s.paths_locked_note).size(12.0).color(AMBER));
+                }
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.button(s.inv_others_cancel).clicked() {
+                        choice = Some(None);
+                    }
+                    if ui
+                        .add_enabled(editable, egui::Button::new(s.drop_use_output))
+                        .clicked()
+                    {
+                        choice = Some(Some(false));
+                    }
+                    if ui
+                        .add_enabled(editable, primary(s.drop_use_input))
+                        .clicked()
+                    {
+                        choice = Some(Some(true));
+                    }
+                });
+            });
+        if choice.is_some() || modal.should_close() {
+            self.dropped = None;
+        }
+        match choice.flatten() {
+            Some(true) => self.input = display_path(&folder),
+            Some(false) => self.output = display_path(&folder),
+            None => {}
+        }
+    }
+
     fn others_prompt(&mut self, ctx: &egui::Context) {
         if !self.others_prompt {
             return;
@@ -3415,6 +3516,7 @@ impl eframe::App for App {
         let dialog = self.force_stop.is_some()
             || self.archive_prompt
             || self.others_prompt
+            || self.dropped.is_some()
             || self.vault_add.is_some()
             || self.vault_remove.is_some()
             || self.tools.open
@@ -3434,6 +3536,8 @@ impl eframe::App for App {
         self.workspace(ctx);
         self.archive_prompt(ctx);
         self.others_prompt(ctx);
+        self.receive_drop(ctx);
+        self.drop_prompt(ctx);
         self.force_stop_prompt(ctx);
         self.vault_prompts(ctx);
         self.tools_prompt(ctx);
