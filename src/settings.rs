@@ -95,6 +95,9 @@ pub struct UiPrefs {
     pub show_title_progress: bool,
     pub confirm_force_stop: bool,
     pub open_output_on_finish: bool,
+    /// Hold off Windows sleep while a batch runs (`power::keep_awake`). On by default: the
+    /// user who needs it is the one who walks away from a long batch.
+    pub keep_awake: bool,
     pub check_updates_on_startup: bool,
     pub sidebar_collapsed: bool,
 }
@@ -105,6 +108,7 @@ impl Default for UiPrefs {
             show_title_progress: true,
             confirm_force_stop: true,
             open_output_on_finish: false,
+            keep_awake: true,
             check_updates_on_startup: true,
             sidebar_collapsed: false,
         }
@@ -850,6 +854,7 @@ mod tests {
                 show_title_progress: false,
                 confirm_force_stop: false,
                 open_output_on_finish: true,
+                keep_awake: false,
                 check_updates_on_startup: false,
                 sidebar_collapsed: true,
             },

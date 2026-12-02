@@ -310,6 +310,8 @@ pub struct App {
     run_started: Option<(Instant, f32)>,
     /// Previous batch state, to detect completion for `open_output_on_finish`.
     prev_batch_state: Option<BatchState>,
+    /// Whether this thread currently holds off Windows sleep (`power::keep_awake`).
+    awake: bool,
     /// Bundled presets discovered in `locations.presets` as `(PresetName, path)`.
     bundled_presets: Vec<(String, PathBuf)>,
 }
@@ -426,6 +428,7 @@ impl App {
             last_window_title: "Batch Mover".to_owned(),
             run_started: None,
             prev_batch_state: None,
+            awake: false,
             bundled_presets: discover_presets(&locations.presets),
         };
         // What the sidebar starts with is not a change. A stored override that no longer
@@ -545,6 +548,28 @@ impl App {
             .engine
             .commands
             .send(Command::Log { level, event, data });
+    }
+    /// Hold off Windows sleep while the batch works and the setting is on; release it as
+    /// soon as either stops. Only a change calls Windows, so this is cheap per frame.
+    fn sync_keep_awake(&mut self) {
+        let want = self.ui_prefs.keep_awake
+            && self
+                .batch
+                .as_ref()
+                .is_some_and(|batch| batch_mover::power::needs_awake(batch.state));
+        if want == self.awake {
+            return;
+        }
+        self.awake = want;
+        let (level, error) = match batch_mover::power::keep_awake(want) {
+            Ok(()) => ("INFO", None),
+            Err(error) => ("WARN", Some(format!("{error:#}"))),
+        };
+        let _ = self.engine.commands.send(Command::Log {
+            level,
+            event: "keep_awake",
+            data: serde_json::json!({ "on": want, "error": error }),
+        });
     }
     fn send(&mut self, command: Command) {
         let requested = match command {
@@ -3277,6 +3302,7 @@ impl eframe::App for App {
         self.receive(ctx);
         self.poll_tools();
         self.sync_window_title(ctx);
+        self.sync_keep_awake();
         if ctx.input(|i| i.viewport().close_requested()) && !self.closing {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             if self.confirm_close() {

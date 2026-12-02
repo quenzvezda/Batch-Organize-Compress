@@ -110,6 +110,39 @@ fn run(_: &[&str]) -> Result<(Option<i32>, String)> {
     anyhow::bail!("Shutdown is only implemented on Windows")
 }
 
+/// Ask Windows to stay awake (`true`) or let its sleep timer run again (`false`). The request
+/// belongs to the calling thread and lasts until the next call or until that thread ends, so
+/// call it from a thread that lives as long as the batch (the UI thread). The display may
+/// still turn off: only system sleep is held off.
+#[cfg(windows)]
+pub fn keep_awake(on: bool) -> Result<()> {
+    use windows_sys::Win32::System::Power::{
+        ES_CONTINUOUS, ES_SYSTEM_REQUIRED, SetThreadExecutionState,
+    };
+    let flags = if on {
+        ES_CONTINUOUS | ES_SYSTEM_REQUIRED
+    } else {
+        ES_CONTINUOUS
+    };
+    // Returns the previous state, or 0 when the call failed.
+    anyhow::ensure!(
+        unsafe { SetThreadExecutionState(flags) } != 0,
+        "SetThreadExecutionState failed"
+    );
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub fn keep_awake(_: bool) -> Result<()> {
+    Ok(())
+}
+
+/// Whether a batch in `state` is doing work that system sleep would interrupt.
+pub fn needs_awake(state: crate::model::BatchState) -> bool {
+    use crate::model::BatchState::*;
+    matches!(state, Running | Finalizing | Pausing)
+}
+
 /// A shutdown Batch Mover scheduled, kept beside the checkpoint so the countdown can be
 /// shown again after a restart. Independent of the batch checkpoint and its workspace.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -164,6 +197,17 @@ pub fn clear_pending(path: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_working_states_keep_the_pc_awake() {
+        use crate::model::BatchState::*;
+        for state in [Running, Finalizing, Pausing] {
+            assert!(needs_awake(state), "{state:?}");
+        }
+        for state in [Ready, Paused, Finished, Stopped] {
+            assert!(!needs_awake(state), "{state:?}");
+        }
+    }
+
     #[test]
     fn record_round_trips_and_clearing_twice_is_fine() {
         let root = tempfile::tempdir().unwrap();

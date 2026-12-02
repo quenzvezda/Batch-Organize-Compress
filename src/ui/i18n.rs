@@ -150,6 +150,8 @@ pub(super) struct Strings {
     pub general_behavior_group: &'static str,
     pub general_confirm_stop: &'static str,
     pub general_open_output: &'static str,
+    pub general_keep_awake: &'static str,
+    pub general_keep_awake_hint: &'static str,
 
     pub paths_sub: &'static str,
     pub paths_folders_group: &'static str,
@@ -351,6 +353,8 @@ pub(super) const EN: Strings = Strings {
     general_behavior_group: "BEHAVIOR",
     general_confirm_stop: "Ask confirmation before Force stop",
     general_open_output: "Open Destination folder when batch finishes",
+    general_keep_awake: "Keep the PC awake while a batch runs",
+    general_keep_awake_hint: "Stops Windows from sleeping mid-batch. The screen can still turn off.",
 
     paths_sub: "Batch folders and workspace data locations.",
     paths_folders_group: "BATCH FOLDERS",
@@ -552,6 +556,8 @@ pub(super) const ID: Strings = Strings {
     general_behavior_group: "PERILAKU",
     general_confirm_stop: "Minta konfirmasi sebelum Paksa berhenti",
     general_open_output: "Buka folder Tujuan otomatis saat batch selesai",
+    general_keep_awake: "Cegah PC sleep selama batch berjalan",
+    general_keep_awake_hint: "Windows tidak masuk sleep di tengah batch. Layar tetap boleh mati.",
 
     paths_sub: "Folder batch dan lokasi workspace data aplikasi.",
     paths_folders_group: "FOLDER BATCH",

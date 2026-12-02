@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Windows no longer sleeps in the middle of a batch: **Keep the PC awake while a batch runs** (Settings → General, on by default) holds off the idle sleep timer while a batch runs, finalizes or pauses. The screen can still turn off.
 - Animated GIFs are no longer flattened into a still JPEG: a scan copies them unchanged with their `.gif` extension and says so in a notice, and the converter refuses an animated GIF saved under another extension. Still GIFs convert to JPEG as before.
 
 ## [0.2.2](https://github.com/quenzvezda/Batch-Organize-Compress/releases/tag/v0.2.2) — 2026-12-01

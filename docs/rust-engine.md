@@ -97,6 +97,7 @@ and one default vault; the checkpoint lock keeps two copies from owning the queu
 | `setup.shutdown_delay_minutes` | Only the delay. The **Shut down when finished** checkbox is never stored and always starts off, so a later batch cannot power the PC off by surprise. |
 | `setup.parallel` | `"Auto"` or `{"Fixed": n}`. |
 | `setup.preset`, `setup.vault`, `setup.tools.{handbrake,sevenzip}` | Only a path the user chose instead of the default or the discovered tool; `null` means discovery and the defaults still apply (a newly installed tool, the vault in the data folder). `ffprobe` and `ffmpeg` overrides of earlier builds are ignored and dropped at the next save. |
+| `ui.keep_awake` | **Keep the PC awake while a batch runs** (Settings → General), on by default. |
 | `window` | `x`, `y`: outer top-left corner in physical pixels; `width`, `height`: inner size in points; `maximized`. |
 | `tools_setup` | `"done"` (setup was closed with both tools working) or `"skipped"` (closed with one missing or broken). Absent until setup was closed once, so it opens at the next start; settings files of earlier builds have no such key and show it once. An unknown value counts as absent and does not make the file corrupt. (Not `setup`: that key holds the sidebar choices.) |
 | `sections` | Which collapsible sections are open: `completion_sound`, `shutdown`, `parallel_images`, `archive_passwords`, `advanced`. |
@@ -591,6 +592,17 @@ The queue is bounded; a busy sound worker reports a skipped request rather than
 building an unbounded audio backlog. Non-Windows playback is not implemented.
 Automated tests use an injected audio backend without making audible sound; use
 Test sound to verify the local output device and volume.
+
+## Keep the PC awake
+
+With **Keep the PC awake while a batch runs** on (the default), the UI thread calls
+`SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED)` while the batch is Running,
+Finalizing or Pausing, and `ES_CONTINUOUS` alone as soon as it is not, or the setting is
+turned off (`power::keep_awake`, `power::needs_awake`). Windows then does not apply its
+idle sleep timer, so an overnight video encode is not suspended halfway; the display can
+still turn off, and a user-initiated sleep or a laptop lid still applies. The request
+belongs to the UI thread and ends with the process. Each change is logged as `keep_awake`
+(`on`, and `error` when Windows refused).
 
 ## Shutdown when finished
 

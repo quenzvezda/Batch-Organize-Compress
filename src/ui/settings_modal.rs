@@ -508,6 +508,12 @@ impl App {
                 &mut self.ui_prefs.open_output_on_finish,
                 s.general_open_output,
             );
+            check(ui, &mut self.ui_prefs.keep_awake, s.general_keep_awake);
+            ui.label(
+                RichText::new(s.general_keep_awake_hint)
+                    .size(11.5)
+                    .color(MUTED),
+            );
         });
     }
 
