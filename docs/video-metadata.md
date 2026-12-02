@@ -4,7 +4,7 @@ HandBrakeCLI 1.8.1 has no metadata passthrough: every encode carries the encode 
 `creation_time`, at format level and on each stream. The app therefore reads the date from
 the untouched source before encoding and writes it into the staged MP4 afterwards. Both
 steps run inside the app (`src/metadata.rs` with `metadata/iso.rs`, `mkv.rs`,
-`avi.rs` and `time.rs`); no external tool is involved. Until this change ffprobe read the
+`avi.rs`, `asf.rs` and `time.rs`); no external tool is involved. Until this change ffprobe read the
 source and an ffmpeg remux wrote a second staging file (milestone 3 in
 [porting-milestones.md](history/porting-milestones.md#3-restore-video-creation_time-metadata--done)).
 The engine flow, retry and logging are described there and in
@@ -21,8 +21,9 @@ The container is recognized by its first bytes, not by the extension.
 | MP4, MOV, M4V, 3GP (ISO BMFF, QuickTime) | `mvhd` creation time | `mdhd` creation time of the first track whose handler is `vide` (`tkhd` is not shown) | Seconds since 1904; version 0 boxes hold 32 bits, version 1 boxes 64 bits. An mdta key `creation_time` in `moov/meta` or `udta/meta` (or a track's) replaces the binary value and is printed as written. |
 | MKV, WebM (Matroska) | Segment Info `DateUTC` (nanoseconds since 2001-01-01) | A SimpleTag `creation_time` that targets the video track's UID | A global SimpleTag `creation_time` (any case, its key keeps its case) replaces `DateUTC`. The header is read up to the first Cluster, then the Info, Tracks and Tags elements the SeekHead points to, as FFmpeg does. |
 | AVI | `IDIT` chunk, or tag 0x13 of a Nikon `ncdt/nctg` list | none | `Mon Mar 10 15:04:43 2003` becomes `2003-03-10 15:04:43` (no zone); `YYYY/MM/DD…` is copied verbatim with dashes, a trailing `\n` included. `ICRD` is `date`, not `creation_time`. |
-| MPEG-TS, M2TS | none | none | |
-| Anything else | none | none | Logged as a warning (`metadata_read` at WARN). |
+| WMV (ASF) | Creation Date of the File Properties Object (FILETIME, 100 ns since 1601-01-01 UTC) | none | Read by the ASF specification, not by ffprobe parity: 0 or a set Broadcast flag means no date. Kept in whole seconds (`2024-05-06T07:08:09.000000Z`), as MP4 holds no more. |
+| MPEG-TS, M2TS, MTS | none | none | |
+| Anything else (MPEG-PS `mpg`/`mpeg`, FLV) | none | none | Logged as a warning (`metadata_read` at WARN); the video still converts, without a date to restore. |
 
 ffprobe's rules for the binary MP4 values, all reproduced:
 

@@ -655,8 +655,8 @@ fn date_reader_matches_ffprobe() {
         eprintln!("Set BATCH_MOVER_DATE_PARITY_DIR to a folder of videos to compare.");
         return;
     };
-    const VIDEOS: [&str; 9] = [
-        "mp4", "mov", "m4v", "3gp", "mkv", "webm", "avi", "ts", "m2ts",
+    const VIDEOS: [&str; 10] = [
+        "mp4", "mov", "m4v", "3gp", "mkv", "webm", "avi", "ts", "m2ts", "mts",
     ];
     let mut files: Vec<PathBuf> = walkdir::WalkDir::new(&folder)
         .into_iter()

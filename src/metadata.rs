@@ -8,6 +8,7 @@
 //! `mkv` (mkv, webm) and `avi`. Writing overwrites the creation and modification
 //! fields of `mvhd`, every `tkhd` and every `mdhd`, which is what ffmpeg's MP4 muxer
 //! wrote for `-metadata creation_time=…`. Research and the rules: docs/video-metadata.md.
+mod asf;
 mod avi;
 mod iso;
 mod mkv;
@@ -112,6 +113,8 @@ pub enum Container {
     /// Matroska or WebM.
     Matroska,
     Avi,
+    /// ASF: wmv, wma.
+    Asf,
     /// MPEG transport stream (ts, m2ts), which keeps no `creation_time` ffprobe shows.
     MpegTs,
     /// None of the above: no date is looked for.
@@ -123,6 +126,7 @@ impl Container {
             Self::Mp4 => "mp4",
             Self::Matroska => "matroska",
             Self::Avi => "avi",
+            Self::Asf => "asf",
             Self::MpegTs => "mpegts",
             Self::Unknown => "unknown",
         }
@@ -171,6 +175,8 @@ fn sniff(head: &[u8]) -> Container {
         Container::Matroska
     } else if avi::sniff(head) {
         Container::Avi
+    } else if asf::sniff(head) {
+        Container::Asf
     } else if transport(0) || transport(4) {
         Container::MpegTs
     } else {
@@ -202,6 +208,7 @@ pub fn read(path: &Path) -> Result<Reading, Error> {
         }
         Container::Matroska => (reading.format, reading.stream) = mkv::read(path)?,
         Container::Avi => reading.format = avi::read(path)?,
+        Container::Asf => reading.format = asf::read(path)?,
         Container::MpegTs => {}
         Container::Unknown => {
             reading.warning = Some("the file is not a container the app reads dates from".into())
@@ -788,6 +795,23 @@ mod tests {
         let full = mkv(Some(NS_2021), &[], false);
         let r = read_mkv(full[..full.len() - 70].to_vec());
         assert_eq!(values(&r).0, Some(TAKEN));
+    }
+
+    #[test]
+    fn wmv_reads_its_asf_creation_date() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("clip.wmv");
+        std::fs::write(&path, asf::tests::wmv(asf::tests::FILETIME)).unwrap();
+        let reading = read(&path).unwrap();
+        assert_eq!(reading.container, Container::Asf);
+        assert_eq!(reading.warning, None);
+        let (found, tag) = reading.creation_time().unwrap();
+        assert_eq!(
+            (found.value.as_str(), tag),
+            ("2024-05-06T07:08:09.000000Z", Tag::Format)
+        );
+        // The value is one `iso::patch` can write into the encode.
+        assert!(time::parse(&found.value).is_ok());
     }
 
     // ---- AVI fixtures ----

@@ -200,7 +200,11 @@ pub fn media_kind(path: &Path) -> Option<Kind> {
     let ext = path.extension()?.to_str()?.to_ascii_lowercase();
     match ext.as_str() {
         "png" | "jpg" | "jpeg" | "bmp" | "gif" => Some(Kind::Image),
-        "mp4" | "avi" | "mov" | "mkv" => Some(Kind::Video),
+        // What HandBrakeCLI reads. `metadata::read` finds the recording date by content:
+        // ISO BMFF (mp4 mov m4v 3gp), Matroska (mkv webm), AVI and ASF (wmv) carry one;
+        // MPEG-TS (ts m2ts mts), MPEG-PS (mpg mpeg) and FLV keep none to restore.
+        "mp4" | "mov" | "m4v" | "3gp" | "mkv" | "webm" | "avi" | "wmv" | "ts" | "m2ts" | "mts"
+        | "mpg" | "mpeg" | "flv" => Some(Kind::Video),
         _ => None,
     }
 }
@@ -471,7 +475,11 @@ mod tests {
     #[test]
     fn media_kind_follows_the_converter_extensions() {
         assert_eq!(media_kind(Path::new("a/B.PNG")), Some(Kind::Image));
-        assert_eq!(media_kind(Path::new("clip.mkv")), Some(Kind::Video));
+        for video in [
+            "clip.mkv", "a.M4V", "b.webm", "c.wmv", "d.MTS", "e.m2ts", "f.mpg",
+        ] {
+            assert_eq!(media_kind(Path::new(video)), Some(Kind::Video), "{video}");
+        }
         for other in ["notes.txt", "Thumbs.db", "README", ".png"] {
             assert_eq!(media_kind(Path::new(other)), None, "{other}");
         }
