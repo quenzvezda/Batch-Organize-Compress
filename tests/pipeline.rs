@@ -1012,7 +1012,24 @@ fn convert_reorganize_rename_matrix_matches_expected_output() {
                     matrix_config(input, output.clone(), preset, convert, reorganize, rename);
                 if convert {
                     let planned = planner::plan(config).unwrap();
-                    assert!(planned.skipped.is_empty(), "{label}");
+                    // Every file that is not media is reported, system files aside.
+                    let mut skipped: Vec<_> = planned
+                        .skipped
+                        .iter()
+                        .map(|p| p.to_string_lossy().replace(std::path::MAIN_SEPARATOR, "/"))
+                        .collect();
+                    skipped.sort();
+                    let mut expected_skipped: Vec<_> = MATRIX
+                        .iter()
+                        .filter(|f| {
+                            let path = std::path::Path::new(f);
+                            batch_mover::model::media_kind(path).is_none()
+                                && !batch_mover::model::is_system_file(path)
+                        })
+                        .map(|f| f.to_string())
+                        .collect();
+                    expected_skipped.sort();
+                    assert_eq!(skipped, expected_skipped, "{label}");
                     assert!(planned.folders.is_empty(), "{label}");
                     assert!(planned.jobs.iter().all(|j| j.kind != Kind::Copy), "{label}");
                     assert_eq!(&planned_tree(&planned), expected, "{label}");

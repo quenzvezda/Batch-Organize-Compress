@@ -21,6 +21,19 @@ directories. Before starting a batch the app asks before creating a missing Outp
 or using a non-empty Output. It checks the reviewed paths again before preparation.
 Conflicting output paths fail the plan, and publication preserves existing files.
 
+**Files that are not media.** With Convert on, a batch plans images and videos only. The
+Input inventory lists the other files (archive volumes and system files aside) with their
+types, *37 files are not image or video — left out of the batch (webp ×20, pdf ×12, txt
+×5)*, and **Move to Archived originals** moves them there after a confirmation, each to
+the same relative path (`Input/A/notes.txt` → `Archived originals/A/notes.txt`), then
+scans Input again (`input::archive_others`). Nothing is replaced: a file whose target
+exists stays in Input and the notice names it. On one volume a move is a rename; across
+volumes the file is copied, flushed and compared before the source is deleted, so an
+interruption leaves each file in one place or the other. The move runs on the engine
+thread and only without an open queue, like a scan. The files a plan leaves out are also
+logged and announced when the batch is planned (`Session::skipped`), whether or not they
+were moved.
+
 Images become JPEG and videos become MP4. The video encoder uses the first named
 preset in the selected HandBrake JSON. With Convert off, the app copies files in
 their original formats. See [Convert Off](#convert-off-copy-only).

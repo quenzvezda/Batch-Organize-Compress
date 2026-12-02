@@ -66,6 +66,10 @@ pub(super) struct Strings {
     pub inv_title: &'static str,
     pub inv_archives_banner_action: &'static str,
     pub inv_media_inside_archives: &'static str,
+    pub inv_others_action: &'static str,
+    pub inv_others_detail: &'static str,
+    pub inv_others_confirm: &'static str,
+    pub inv_others_cancel: &'static str,
     pub idle_title: &'static str,
     pub idle_desc: &'static str,
     pub missing_source_title: &'static str,
@@ -272,6 +276,10 @@ pub(super) const EN: Strings = Strings {
     inv_title: "Input Inventory",
     inv_archives_banner_action: "Extract archives",
     inv_media_inside_archives: "Media inside archives will be counted after extraction.",
+    inv_others_action: "Move to Archived originals",
+    inv_others_detail: "They stay in Input unless you move them. Nothing in Archived originals is replaced.",
+    inv_others_confirm: "Move files",
+    inv_others_cancel: "Cancel",
     idle_title: "Ready to scan source folder",
     idle_desc: "Scan Input to preview archives, album folders, and media counts before processing.",
     missing_source_title: "Source folder not found",
@@ -475,6 +483,10 @@ pub(super) const ID: Strings = Strings {
     inv_title: "Inventaris Input",
     inv_archives_banner_action: "Ekstrak arsip",
     inv_media_inside_archives: "Media di dalam arsip akan dihitung setelah diekstrak.",
+    inv_others_action: "Pindahkan ke Archived originals",
+    inv_others_detail: "File tetap di Input kecuali Anda memindahkannya. Tidak ada file di Archived originals yang ditimpa.",
+    inv_others_confirm: "Pindahkan file",
+    inv_others_cancel: "Batal",
     idle_title: "Siap memindai folder sumber",
     idle_desc: "Pindai Input untuk meninjau arsip, folder album, dan jumlah media sebelum diproses.",
     missing_source_title: "Folder sumber tidak ditemukan",
@@ -677,6 +689,30 @@ pub(super) fn archives_need_extract_banner(lang: Language, n: usize) -> String {
             if n == 1 { "" } else { "s" }
         ),
         Language::Id => format!("{n} arsip ditemukan di Input — ekstrak sebelum memulai batch."),
+    }
+}
+
+pub(super) fn others_left_out_banner(lang: Language, n: usize, types: &str) -> String {
+    match lang {
+        Language::En => format!(
+            "{n} file{} not image or video — left out of the batch ({types}).",
+            if n == 1 { " is" } else { "s are" }
+        ),
+        Language::Id => {
+            format!("{n} file bukan gambar atau video — tidak ikut diproses ({types}).")
+        }
+    }
+}
+
+pub(super) fn others_move_question(lang: Language, n: usize, archived: &str) -> String {
+    match lang {
+        Language::En => format!(
+            "Move {n} file{} from Input to {archived}? Each keeps its folder path there.",
+            if n == 1 { "" } else { "s" }
+        ),
+        Language::Id => format!(
+            "Pindahkan {n} file dari Input ke {archived}? Struktur foldernya tetap sama di sana."
+        ),
     }
 }
 

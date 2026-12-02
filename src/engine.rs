@@ -30,6 +30,12 @@ use std::{
 pub enum Command {
     Plan(Config),
     ScanInput(PathBuf),
+    /// Move the files a converting batch would leave out (`Inventory::others`) from `input`
+    /// to Archived originals, then scan Input again. Only without an open queue, like a scan.
+    ArchiveOthers {
+        input: PathBuf,
+        archived: PathBuf,
+    },
     ExtractArchives {
         config: Config,
         setup: ArchiveSetup,
@@ -86,6 +92,7 @@ impl Command {
         match self {
             Self::Plan(_) => "plan",
             Self::ScanInput(_) => "scan_input",
+            Self::ArchiveOthers { .. } => "archive_others",
             Self::ExtractArchives { .. } => "extract_archives",
             Self::StartBatch(_) => "start_batch",
             Self::ConfirmPlan { .. } => "confirm_plan",
@@ -1758,15 +1765,29 @@ impl Actor {
         Ok(())
     }
     /// Log the system files a copy-only scan left out: the count and the first paths.
+    /// Log the files the plan left out. A converting batch leaves out every file that is not
+    /// media and says so, so none is missing from the output unnoticed; a copy-only batch
+    /// leaves out system files only, which is logged.
     fn record_skipped(&self) -> Result<()> {
         let Some(s) = self.session.as_ref().filter(|s| !s.skipped.is_empty()) else {
             return Ok(());
         };
         const SHOWN: usize = 50;
         let paths: Vec<_> = s.skipped.iter().take(SHOWN).collect();
-        let data = json!({"count":s.skipped.len(),"paths":paths,"truncated":s.skipped.len()>SHOWN,
-            "names":SYSTEM_FILES});
-        self.record("INFO", "system_files_skipped", None, data)
+        if !s.config.convert {
+            let data = json!({"count":s.skipped.len(),"paths":paths,
+                "truncated":s.skipped.len()>SHOWN,"names":SYSTEM_FILES});
+            return self.record("INFO", "system_files_skipped", None, data);
+        }
+        let types = crate::input::extension_counts(&s.skipped, 5);
+        let data = json!({"count":s.skipped.len(),"paths":paths,
+            "truncated":s.skipped.len()>SHOWN,"types":types});
+        self.record("INFO", "non_media_left_out", None, data)?;
+        let _ = self.send.send(Event::Notice(match s.skipped.len() {
+            1 => format!("1 file is not an image or video and is left out of the batch ({types}). It stays in Input."),
+            n => format!("{n} files are not images or videos and are left out of the batch ({types}). They stay in Input."),
+        }));
+        Ok(())
     }
     /// Log the animated GIFs a converting scan planned as copies (jobs from `from` on), and
     /// tell the user, so no animation turns into a still JPEG unnoticed. With Convert on, a
@@ -2413,6 +2434,56 @@ impl Actor {
                 }
             }
             Command::Log { .. } | Command::Wake | Command::ScanInput(_) => {}
+            Command::ArchiveOthers { input, archived } => {
+                ensure!(
+                    self.active.is_empty()
+                        && self.session.as_ref().is_none_or(|s| matches!(
+                            s.state,
+                            BatchState::Finished | BatchState::Stopped
+                        )),
+                    "Close the current queue before moving files out of Input"
+                );
+                let result = crate::input::archive_others(&input, &archived)?;
+                const SHOWN: usize = 50;
+                let kept: Vec<_> = result
+                    .kept
+                    .iter()
+                    .take(SHOWN)
+                    .map(|(path, error)| json!({"path":path,"error":error}))
+                    .collect();
+                self.record(
+                    if result.kept.is_empty() {
+                        "INFO"
+                    } else {
+                        "WARN"
+                    },
+                    "non_media_archived",
+                    None,
+                    json!({"archived":archived,"moved":result.moved.len(),
+                        "paths":&result.moved[..result.moved.len().min(SHOWN)],
+                        "kept":kept,"kept_count":result.kept.len()}),
+                )?;
+                let mut notice = match result.moved.len() {
+                    1 => "Moved 1 file to Archived originals.".to_owned(),
+                    n => format!("Moved {n} files to Archived originals."),
+                };
+                if let Some((path, error)) = result.kept.first() {
+                    notice.push_str(&format!(
+                        " {} stayed in Input, e.g. {}: {error}",
+                        match result.kept.len() {
+                            1 => "1 file".to_owned(),
+                            n => format!("{n} files"),
+                        },
+                        path.display()
+                    ));
+                }
+                let _ = self.send.send(Event::Notice(notice));
+                let (inventory, _) = crate::input::scan(&input)?;
+                let _ = self.send.send(Event::InputScanned {
+                    inventory,
+                    prompt: false,
+                });
+            }
             Command::Shutdown => {
                 self.stop()?;
                 self.audio.take();
@@ -6375,6 +6446,64 @@ mod tests {
         ));
         assert_eq!(
             records(root.path(), "handbrake_missing_videos_failed")[0]["data"]["failed"],
+            1
+        );
+    }
+    #[test]
+    fn a_converting_plan_reports_non_media_files_and_moving_them_rescans_input() {
+        let root = tempfile::tempdir().unwrap();
+        let (mut a, events) = media_actor(root.path(), &FakeMedia::default());
+        let input = root.path().join("in");
+        fs::create_dir_all(input.join("Album")).unwrap();
+        fs::create_dir_all(root.path().join("out")).unwrap();
+        fs::write(
+            input.join("Album/still.gif"),
+            crate::image_convert::test_gif(1),
+        )
+        .unwrap();
+        fs::write(input.join("Album/notes.txt"), b"notes").unwrap();
+        fs::write(input.join("Album/Thumbs.db"), b"db").unwrap();
+        a.command(Command::Plan(config(root.path()))).unwrap();
+        settle(&mut a);
+        assert!(events.try_iter().any(|e| matches!(
+            &e,
+            Event::Notice(text) if text.starts_with("1 file is not an image or video")
+                && text.contains("txt ×1")
+        )));
+        let logged = records(root.path(), "non_media_left_out");
+        assert_eq!(logged.len(), 1);
+        assert_eq!(logged[0]["data"]["count"], 1);
+
+        // Moving is refused while that queue is open, then works once it is closed.
+        let archived = root.path().join("archived");
+        let archive_others = Command::ArchiveOthers {
+            input: input.clone(),
+            archived: archived.clone(),
+        };
+        assert!(a.command(archive_others).is_err());
+        a.command(Command::CloseQueue).unwrap();
+        settle(&mut a);
+        a.command(Command::ArchiveOthers {
+            input: input.clone(),
+            archived: archived.clone(),
+        })
+        .unwrap();
+        assert_eq!(
+            fs::read(archived.join("Album/notes.txt")).unwrap(),
+            b"notes"
+        );
+        assert!(input.join("Album/Thumbs.db").exists());
+        let events: Vec<_> = events.try_iter().collect();
+        assert!(events.iter().any(|e| matches!(
+            e,
+            Event::Notice(text) if text == "Moved 1 file to Archived originals."
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            Event::InputScanned { inventory, prompt: false } if inventory.others.is_empty()
+        )));
+        assert_eq!(
+            records(root.path(), "non_media_archived")[0]["data"]["moved"],
             1
         );
     }

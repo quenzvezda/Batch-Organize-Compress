@@ -312,6 +312,8 @@ pub struct App {
     prev_batch_state: Option<BatchState>,
     /// Whether this thread currently holds off Windows sleep (`power::keep_awake`).
     awake: bool,
+    /// The "move the other files to Archived originals" confirmation is open.
+    others_prompt: bool,
     /// Bundled presets discovered in `locations.presets` as `(PresetName, path)`.
     bundled_presets: Vec<(String, PathBuf)>,
 }
@@ -429,6 +431,7 @@ impl App {
             run_started: None,
             prev_batch_state: None,
             awake: false,
+            others_prompt: false,
             bundled_presets: discover_presets(&locations.presets),
         };
         // What the sidebar starts with is not a change. A stored override that no longer
@@ -2801,6 +2804,46 @@ impl App {
                 });
             ui.add_space(8.0);
         }
+        if self.convert && !inventory.others.is_empty() {
+            let types = input::extension_counts(&inventory.others, 4);
+            egui::Frame::new()
+                .fill(BLUE.gamma_multiply(0.08))
+                .stroke(egui::Stroke::new(1.0_f32, BLUE.gamma_multiply(0.32)))
+                .corner_radius(7)
+                .inner_margin(egui::Margin::symmetric(12, 9))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.vertical(|ui| {
+                            ui.label(
+                                RichText::new(i18n::others_left_out_banner(
+                                    self.ui_prefs.language,
+                                    inventory.others.len(),
+                                    &types,
+                                ))
+                                .size(12.5)
+                                .strong(),
+                            );
+                            ui.label(RichText::new(s.inv_others_detail).size(11.5).color(MUTED));
+                        });
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .add_enabled(
+                                    !self.archived_originals.trim().is_empty() && !self.pending,
+                                    egui::Button::new(
+                                        RichText::new(s.inv_others_action).size(12.0),
+                                    )
+                                    .min_size(Vec2::new(0.0, 28.0)),
+                                )
+                                .clicked()
+                            {
+                                self.others_prompt = true;
+                            }
+                        });
+                    });
+                });
+            ui.add_space(8.0);
+        }
 
         let row_height = ui.text_style_height(&egui::TextStyle::Body) + 6.0;
         egui::ScrollArea::vertical()
@@ -2823,6 +2866,52 @@ impl App {
             });
     }
 
+    fn others_prompt(&mut self, ctx: &egui::Context) {
+        if !self.others_prompt {
+            return;
+        }
+        let Some(count) = self.inventory().map(|inventory| inventory.others.len()) else {
+            self.others_prompt = false;
+            return;
+        };
+        let s = i18n::tr(self.ui_prefs.language);
+        let archived = self.archived_originals.trim().to_owned();
+        let mut choice = None;
+        let modal = egui::Modal::new(egui::Id::new("move_other_files"))
+            .frame(card().inner_margin(20))
+            .show(ctx, |ui| {
+                ui.set_width(440.0);
+                ui.label(
+                    RichText::new(i18n::others_move_question(
+                        self.ui_prefs.language,
+                        count,
+                        &archived,
+                    ))
+                    .size(14.0)
+                    .strong(),
+                );
+                ui.label(RichText::new(s.inv_others_detail).size(12.0).color(MUTED));
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.button(s.inv_others_cancel).clicked() {
+                        choice = Some(false);
+                    }
+                    if ui.add(primary(s.inv_others_confirm)).clicked() {
+                        choice = Some(true);
+                    }
+                });
+            });
+        if choice.is_some() || modal.should_close() {
+            self.others_prompt = false;
+        }
+        if choice == Some(true) {
+            self.remembered.commit(self.setup(), Instant::now());
+            self.send(Command::ArchiveOthers {
+                input: self.input.trim().into(),
+                archived: archived.into(),
+            });
+        }
+    }
     fn archive_prompt(&mut self, ctx: &egui::Context) {
         if !self.archive_prompt {
             return;
@@ -3318,6 +3407,7 @@ impl eframe::App for App {
         // field has them (checked before this frame's widgets take the key).
         let dialog = self.force_stop.is_some()
             || self.archive_prompt
+            || self.others_prompt
             || self.vault_add.is_some()
             || self.vault_remove.is_some()
             || self.tools.open
@@ -3336,6 +3426,7 @@ impl eframe::App for App {
         self.settings(ctx);
         self.workspace(ctx);
         self.archive_prompt(ctx);
+        self.others_prompt(ctx);
         self.force_stop_prompt(ctx);
         self.vault_prompts(ctx);
         self.tools_prompt(ctx);

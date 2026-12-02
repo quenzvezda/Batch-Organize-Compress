@@ -1,6 +1,6 @@
 use crate::{
     archive::{self, Found},
-    model::{Job, Kind, Session, media_kind},
+    model::{Job, Kind, Session, is_system_file, media_kind},
     paths, planner,
 };
 use anyhow::{Context, Result, ensure};
@@ -22,6 +22,10 @@ pub struct Inventory {
     pub video_bytes: u64,
     pub archive_sets: usize,
     pub entries: Vec<PathBuf>,
+    /// Files a converting batch leaves out, relative to Input: neither media, nor archive
+    /// volumes, nor system files (`model::SYSTEM_FILES`). A copy-only batch copies them.
+    pub others: Vec<PathBuf>,
+    pub other_bytes: u64,
 }
 
 /// Inventory is deliberately independent of output, conversion tools, and checkpoints.
@@ -36,6 +40,8 @@ pub fn scan(input: &Path) -> Result<(Inventory, Vec<Found>)> {
         video_bytes: 0,
         archive_sets: 0,
         entries: Vec::new(),
+        others: Vec::new(),
+        other_bytes: 0,
     };
     let mut archive_parents = BTreeSet::new();
     for entry in WalkDir::new(&input).follow_links(false).sort_by_file_name() {
@@ -64,7 +70,11 @@ pub fn scan(input: &Path) -> Result<(Inventory, Vec<Found>)> {
             _ if archive::format_of(path).is_some() || archive::later_volume(path).is_some() => {
                 archive_parents.insert(path.parent().context("Missing archive parent")?.to_owned());
             }
-            _ => {}
+            _ if is_system_file(path) => {}
+            _ => {
+                inventory.others.push(path.strip_prefix(&input)?.to_owned());
+                inventory.other_bytes += entry.metadata()?.len();
+            }
         }
     }
     let mut archives = Vec::new();
@@ -73,6 +83,80 @@ pub fn scan(input: &Path) -> Result<(Inventory, Vec<Found>)> {
     }
     inventory.archive_sets = archives.len();
     Ok((inventory, archives))
+}
+
+/// The extensions of `paths` by count, most common first, e.g. `webp ×20, pdf ×5, txt ×1`.
+/// Past `shown` types the rest is summed up as `and N more types`.
+pub fn extension_counts(paths: &[PathBuf], shown: usize) -> String {
+    let mut counts = std::collections::BTreeMap::<String, usize>::new();
+    for path in paths {
+        let ext = path.extension().map_or_else(
+            || "no extension".into(),
+            |e| e.to_string_lossy().to_lowercase(),
+        );
+        *counts.entry(ext).or_default() += 1;
+    }
+    let mut counts: Vec<_> = counts.into_iter().collect();
+    counts.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let mut text = counts
+        .iter()
+        .take(shown)
+        .map(|(ext, n)| format!("{ext} ×{n}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    match counts.len().saturating_sub(shown) {
+        0 => {}
+        1 => text.push_str(" and 1 more type"),
+        n => text.push_str(&format!(" and {n} more types")),
+    }
+    text
+}
+
+/// What `archive_others` did: the files moved and the ones it left in Input, with why.
+#[derive(Debug, Default)]
+pub struct MovedOthers {
+    pub moved: Vec<PathBuf>,
+    pub kept: Vec<(PathBuf, String)>,
+}
+
+/// Move the files a converting batch leaves out (`Inventory::others`, scanned again here)
+/// from Input to the same relative path below Archived originals, as extraction does with
+/// archive volumes. Nothing is replaced: a file whose target exists stays in Input. On one
+/// volume a move is a rename; across volumes the file is copied, flushed and compared before
+/// the source is deleted. Each file is independent, so an interruption leaves every file in
+/// one place or the other, never lost.
+pub fn archive_others(input: &Path, archived: &Path) -> Result<MovedOthers> {
+    let (inventory, _) = scan(input)?;
+    let input = inventory.input;
+    let archived = paths::inspect_archived_originals(archived, &input, Path::new(""))?;
+    let mut result = MovedOthers::default();
+    for relative in inventory.others {
+        let (source, target) = (input.join(&relative), archived.join(&relative));
+        match move_other(&source, &target) {
+            Ok(()) => result.moved.push(relative),
+            Err(error) => result.kept.push((relative, format!("{error:#}"))),
+        }
+    }
+    Ok(result)
+}
+
+fn move_other(source: &Path, target: &Path) -> Result<()> {
+    let parent = target.parent().context("Missing target folder")?;
+    fs::create_dir_all(parent)?;
+    missing(target)?;
+    let before = planner::fingerprint(source)?;
+    match rename_new(source, target) {
+        Ok(()) => return Ok(()),
+        // ERROR_NOT_SAME_DEVICE: Archived originals is on another drive or share.
+        Err(error) if error.raw_os_error() == Some(17) => {}
+        Err(error) => return Err(error.into()),
+    }
+    copy_original(source, target)?;
+    ensure!(
+        planner::fingerprint(target)?.0 == before.0 && planner::fingerprint(source)? == before,
+        "The file changed while it was being moved"
+    );
+    fs::remove_file(source).context("Copied, but cannot remove the file from Input")
 }
 
 pub fn default_archived_originals(input: &Path) -> PathBuf {
@@ -356,4 +440,86 @@ pub(crate) fn commit_archive(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write(path: &Path, bytes: &[u8]) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, bytes).unwrap();
+    }
+
+    #[test]
+    fn scan_lists_the_files_a_converting_batch_leaves_out() {
+        let root = tempfile::tempdir().unwrap();
+        let input = root.path().join("in");
+        write(&input.join("A/photo.jpg"), b"jpg");
+        write(&input.join("A/clip.webm"), b"webm");
+        write(&input.join("A/notes.txt"), b"notes");
+        write(&input.join("A/Thumbs.db"), b"db");
+        write(&input.join("B/scan.PDF"), b"pdf!");
+        write(&input.join("B/raw.webp"), b"webp");
+        write(&input.join("set.zip"), b"PK");
+        let (inventory, _) = scan(&input).unwrap();
+        let others: Vec<_> = inventory
+            .others
+            .iter()
+            .map(|p| display_relative(p))
+            .collect();
+        assert_eq!(others, ["A/notes.txt", "B/raw.webp", "B/scan.PDF"]);
+        assert_eq!(inventory.other_bytes, 13);
+        assert_eq!(
+            extension_counts(&inventory.others, 5),
+            "pdf ×1, txt ×1, webp ×1"
+        );
+    }
+
+    #[test]
+    fn extension_counts_orders_by_count_and_sums_up_the_rest() {
+        let paths: Vec<PathBuf> = ["a.webp", "b.WEBP", "c.pdf", "README", "d.txt", "e.heic"]
+            .into_iter()
+            .map(PathBuf::from)
+            .collect();
+        assert_eq!(
+            extension_counts(&paths, 2),
+            "webp ×2, heic ×1 and 3 more types"
+        );
+        assert_eq!(
+            extension_counts(&paths[..4], 9),
+            "webp ×2, no extension ×1, pdf ×1"
+        );
+    }
+
+    #[test]
+    fn archive_others_moves_by_relative_path_and_never_replaces() {
+        let root = tempfile::tempdir().unwrap();
+        let (input, archived) = (root.path().join("in"), root.path().join("archived"));
+        write(&input.join("A/notes.txt"), b"notes");
+        write(&input.join("A/photo.jpg"), b"jpg");
+        write(&input.join("B/sub/scan.pdf"), b"pdf");
+        write(&archived.join("B/sub/scan.pdf"), b"older");
+        let result = archive_others(&input, &archived).unwrap();
+        assert_eq!(result.moved, [PathBuf::from("A").join("notes.txt")]);
+        assert_eq!(result.kept.len(), 1);
+        assert!(
+            result.kept[0].1.contains("already exists"),
+            "{:?}",
+            result.kept
+        );
+        assert_eq!(fs::read(archived.join("A/notes.txt")).unwrap(), b"notes");
+        assert!(!input.join("A/notes.txt").exists());
+        assert!(input.join("A/photo.jpg").exists(), "media stays in Input");
+        assert_eq!(fs::read(input.join("B/sub/scan.pdf")).unwrap(), b"pdf");
+        assert_eq!(fs::read(archived.join("B/sub/scan.pdf")).unwrap(), b"older");
+        // Archived originals inside Input is refused before anything moves.
+        assert!(archive_others(&input, &input.join("A")).is_err());
+        assert!(input.join("B/sub/scan.pdf").exists());
+    }
+
+    fn display_relative(path: &Path) -> String {
+        path.to_string_lossy()
+            .replace(std::path::MAIN_SEPARATOR, "/")
+    }
 }

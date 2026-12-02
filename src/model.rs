@@ -327,8 +327,9 @@ pub struct Session {
     /// entry once it exists. Absent from older sessions; always empty when converting.
     #[serde(default)]
     pub folders: Vec<PathBuf>,
-    /// System files (`SYSTEM_FILES`) a copy-only scan left out, relative to the input.
-    /// Absent from older sessions; always empty when converting.
+    /// Files a scan left out, relative to the input: the system files (`SYSTEM_FILES`) of a
+    /// copy-only batch, or the files that are not media (system files aside) of a
+    /// converting one. They stay where they are. Absent from older sessions.
     #[serde(default)]
     pub skipped: Vec<PathBuf>,
     /// True from an Auto-extract scan until every archive job is extracted or failed and

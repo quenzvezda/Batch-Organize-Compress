@@ -189,8 +189,16 @@ ID, `count`, the first 50 `paths` relative to the source, `truncated` and the ma
 `names`. Filter with `-Event 'folder_*' -Json` or `-Event 'system_files_*' -Json`.
 A scan with Convert on that found animated GIFs logs `animated_gifs_copied` with `count`,
 the first 50 `paths` and `truncated`: they are copied unchanged instead of converted (see
-[GIF conversion](gif-conversion.md)). An archive extracted again after the batch started
-logs its own record for its files.
+[GIF conversion](gif-conversion.md)). A scan with Convert on logs `non_media_left_out`
+(`count`, the first 50 `paths`, `truncated`, and `types`, e.g. `webp ×20, pdf ×5`) for the
+files that are neither images nor videos (system files aside) and shows the same count as a
+notice. **Move to Archived originals** in the Input inventory logs `non_media_archived`
+(`archived`, `moved`, the first 50 moved `paths`, and `kept`/`kept_count` for files that
+stayed in Input, each with its `error`), at WARN when any stayed. An archive extracted
+again after the batch started logs its own record for its files.
+
+The UI logs `keep_awake` (`on`, and `error` when Windows refused) whenever it starts or
+stops holding off system sleep for a running batch.
 
 **Extract archives** checks 7-Zip and logs `archive_tool_checked` (`path`, `formats`,
 `error`). After the extraction session exists, `archive_discovered` is logged per

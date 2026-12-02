@@ -301,7 +301,8 @@ fn plan_sources(
     let mut files = Vec::new();
     // Every input folder below the root, relative to it. Only copy-only batches use them.
     let mut directories = Vec::new();
-    // System files a copy leaves out, relative to the input.
+    // Files left out, relative to the input: system files of a copy, or every file that is
+    // not media (system files aside) when converting.
     let mut skipped = Vec::new();
     for (root, prefix, archive) in sources {
         if archive.is_some() {
@@ -334,7 +335,12 @@ fn plan_sources(
                     Kind::Copy
                 }
                 Some(kind) => kind,
-                None => continue,
+                // Not media: left out of a converting batch, and reported (`Session::skipped`).
+                None if is_system_file(entry.path()) => continue,
+                None => {
+                    skipped.push(relative);
+                    continue;
+                }
             };
             files.push((entry.into_path(), relative, kind, *archive));
         }
@@ -875,11 +881,12 @@ mod tests {
         let s = plan(c.clone()).unwrap();
         assert_eq!(outputs(&s), ["Album/Album 1.txt", "Album/Album 2.png"]);
         assert!(s.folders.is_empty());
-        // Converting is unchanged: system files are not media and never planned.
+        // Converting plans media only; the other files are reported as left out, system
+        // files aside, since nobody expects those in the output.
         c.convert = true;
         let s = plan(c).unwrap();
         assert_eq!(outputs(&s), ["Album/Album 1.jpg"]);
-        assert!(s.skipped.is_empty());
+        assert_eq!(s.skipped, [PathBuf::from("Album").join("a.txt")]);
     }
     #[test]
     fn reorganize_keeps_original_extensions_and_extensionless_names() {
