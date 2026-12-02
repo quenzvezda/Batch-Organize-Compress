@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## [0.2.3](https://github.com/quenzvezda/Batch-Organize-Compress/releases/tag/v0.2.3) — 2026-12-02
 
 - Drop a folder from Explorer on the window to use it as Input or Output (prototype: the whole window is the drop target, and dropped files are not moved yet).
 - A JPEG that needs no resize is published as it is when converting it would not make it smaller, instead of losing quality to a second encode that is as large or larger. `conversion_staged` logs `kept_original` and `encoded_bytes`.
