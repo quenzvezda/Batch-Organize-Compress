@@ -23,7 +23,7 @@ fs2 = "0.4"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 # Image conversion (docs/image-conversion.md). zune-jpeg is decoded directly and pinned with
 # zune-core: image_convert.rs works around a CMYK bug of exactly this version.
-image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "gif", "bmp"] }
+image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "gif", "bmp", "webp"] }
 zune-jpeg = "=0.5.15"
 zune-core = "=0.5.3"
 fast_image_resize = { version = "6.2.0", default-features = false, features = ["std"] }

@@ -460,7 +460,7 @@ mod tests {
         write(&input.join("A/notes.txt"), b"notes");
         write(&input.join("A/Thumbs.db"), b"db");
         write(&input.join("B/scan.PDF"), b"pdf!");
-        write(&input.join("B/raw.webp"), b"webp");
+        write(&input.join("B/raw.heic"), b"heic");
         write(&input.join("set.zip"), b"PK");
         let (inventory, _) = scan(&input).unwrap();
         let others: Vec<_> = inventory
@@ -468,11 +468,11 @@ mod tests {
             .iter()
             .map(|p| display_relative(p))
             .collect();
-        assert_eq!(others, ["A/notes.txt", "B/raw.webp", "B/scan.PDF"]);
+        assert_eq!(others, ["A/notes.txt", "B/raw.heic", "B/scan.PDF"]);
         assert_eq!(inventory.other_bytes, 13);
         assert_eq!(
             extension_counts(&inventory.others, 5),
-            "pdf ×1, txt ×1, webp ×1"
+            "heic ×1, pdf ×1, txt ×1"
         );
     }
 

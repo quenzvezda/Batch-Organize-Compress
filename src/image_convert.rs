@@ -31,6 +31,10 @@ pub const STOPPED: &str = "The image conversion was stopped";
 /// GIF under another extension, or one that changed after the scan, gets here.
 pub const ANIMATED_GIF: &str = "This is an animated GIF: converting it to JPEG would keep only its first frame. Animated GIFs named .gif are copied unchanged; rename it to .gif and scan again";
 
+/// The error for an animated WebP, as `ANIMATED_GIF` for GIFs: a scan plans a `.webp` like
+/// it as a copy (`is_animated_webp`).
+pub const ANIMATED_WEBP: &str = "This is an animated WebP: converting it to JPEG would keep only its first frame. Animated WebPs named .webp are copied unchanged; rename it to .webp and scan again";
+
 /// The decoder that read the source.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -157,7 +161,7 @@ pub struct Header {
     pub bytes_per_pixel: u32,
 }
 
-/// Read the dimensions from the header of a JPEG, PNG, GIF or BMP: a few hundred bytes, or
+/// Read the dimensions from the header of a JPEG, PNG, GIF, BMP or WebP: a few hundred bytes, or
 /// for a JPEG its segment headers up to the frame header (EXIF and other segments are
 /// skipped with a seek, not read). Used to estimate a conversion's memory before it starts.
 pub fn probe(path: &Path) -> Result<Header> {
@@ -187,6 +191,29 @@ pub fn probe(path: &Path) -> Result<Header> {
         return Ok(Header {
             width: u32::from(u16::from_le_bytes([start[6], start[7]])),
             height: u32::from(u16::from_le_bytes([start[8], start[9]])),
+            bytes_per_pixel: 4,
+        });
+    }
+    if start.len() >= 30 && start.starts_with(b"RIFF") && &start[8..12] == b"WEBP" {
+        let le24 = |b: &[u8]| u32::from_le_bytes([b[0], b[1], b[2], 0]);
+        let (width, height) = match &start[12..16] {
+            // Extended: the canvas size minus one, 24 bits each.
+            b"VP8X" => (le24(&start[24..]) + 1, le24(&start[27..]) + 1),
+            // Lossy: after the 3-byte frame tag and the 9D 01 2A start code, 14 bits each.
+            b"VP8 " => (
+                u32::from(u16::from_le_bytes([start[26], start[27]]) & 0x3FFF),
+                u32::from(u16::from_le_bytes([start[28], start[29]]) & 0x3FFF),
+            ),
+            // Lossless: after the 0x2F signature, 14 bits each of the size minus one.
+            b"VP8L" => {
+                let bits = le32(&start[21..]);
+                ((bits & 0x3FFF) + 1, ((bits >> 14) & 0x3FFF) + 1)
+            }
+            _ => bail!("cannot identify image file '{}'", path.display()),
+        };
+        return Ok(Header {
+            width,
+            height,
             bytes_per_pixel: 4,
         });
     }
@@ -282,10 +309,11 @@ fn decode(data: &[u8], path: &Path) -> Result<Decoded> {
     match image::guess_format(data).map_err(|_| unidentified())? {
         ImageFormat::Jpeg => jpeg::decode(data),
         ImageFormat::Gif if animated_gif(data) => bail!(ANIMATED_GIF),
-        format @ (ImageFormat::Png | ImageFormat::Gif | ImageFormat::Bmp) => {
+        ImageFormat::WebP if animated_webp(data) => bail!(ANIMATED_WEBP),
+        format @ (ImageFormat::Png | ImageFormat::Gif | ImageFormat::Bmp | ImageFormat::WebP) => {
             decode_other(data, format)
         }
-        // Formats outside the accepted extensions (TIFF, WebP, …) are not built in.
+        // Formats outside the accepted extensions (TIFF, AVIF, …) are not built in.
         _ => Err(unidentified()),
     }
 }
@@ -296,6 +324,26 @@ fn decode(data: &[u8], path: &Path) -> Result<Decoded> {
 /// before a second frame is not animated; converting it reports any error as before.
 pub fn is_animated_gif(path: &Path) -> bool {
     File::open(path).is_ok_and(animated_gif)
+}
+
+/// True when the file at `path` is, by its content, a WebP whose extended header (`VP8X`)
+/// sets the animation flag. Only the first 21 bytes are read. Simple (`VP8 `/`VP8L`) WebPs
+/// are always still; a file that cannot be read or is not a WebP is not animated.
+pub fn is_animated_webp(path: &Path) -> bool {
+    use std::io::Read;
+    let mut head = [0u8; 21];
+    File::open(path)
+        .is_ok_and(|mut file| file.read_exact(&mut head).is_ok() && animated_webp(&head))
+}
+
+/// `is_animated_webp` on the first bytes: `RIFF`, size, `WEBP`, then a `VP8X` chunk whose
+/// flags byte has bit 1 (Animation) set.
+fn animated_webp(data: &[u8]) -> bool {
+    data.len() > 20
+        && data.starts_with(b"RIFF")
+        && &data[8..12] == b"WEBP"
+        && &data[12..16] == b"VP8X"
+        && data[20] & 0x02 != 0
 }
 
 /// `is_animated_gif` on a reader: stops at the second frame.
@@ -989,6 +1037,97 @@ mod tests {
         );
         assert_eq!(estimate >> 20, 208);
     }
+    /// A WebP header alone: `RIFF`, `WEBP`, then `chunk` with `body`. Enough for `probe`
+    /// and the animation check, not for decoding.
+    fn webp_header(chunk: &[u8; 4], body: &[u8]) -> Vec<u8> {
+        let mut out = b"RIFF".to_vec();
+        out.extend_from_slice(&((body.len() + 12) as u32).to_le_bytes());
+        out.extend_from_slice(b"WEBP");
+        out.extend_from_slice(chunk);
+        out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        out.extend_from_slice(body);
+        out
+    }
+    fn vp8x(flags: u8, width: u32, height: u32) -> Vec<u8> {
+        let mut body = vec![flags, 0, 0, 0];
+        body.extend_from_slice(&(width - 1).to_le_bytes()[..3]);
+        body.extend_from_slice(&(height - 1).to_le_bytes()[..3]);
+        webp_header(b"VP8X", &body)
+    }
+
+    #[test]
+    fn a_webp_converts_to_jpeg_and_its_header_is_probed() {
+        let root = tempfile::tempdir().unwrap();
+        let rgba = RgbaImage::from_fn(40, 20, |x, _| {
+            Rgba(if x < 20 {
+                [10, 200, 30, 255]
+            } else {
+                [220, 20, 140, 0]
+            })
+        });
+        let mut bytes = Vec::new();
+        image::codecs::webp::WebPEncoder::new_lossless(&mut bytes)
+            .encode(rgba.as_raw(), 40, 20, image::ExtendedColorType::Rgba8)
+            .unwrap();
+        let path = root.path().join("photo.webp");
+        fs::write(&path, &bytes).unwrap();
+        assert!(!is_animated_webp(&path));
+        assert_eq!(
+            probe(&path).unwrap(),
+            Header {
+                width: 40,
+                height: 20,
+                bytes_per_pixel: 4
+            }
+        );
+        let (outcome, output) = run(&path, MAX).unwrap();
+        assert_eq!((outcome.width, outcome.height), (40, 20));
+        let jpeg = decoded(&output);
+        let near = |a: &Rgb<u8>, b: [u8; 3]| a.0.iter().zip(b).all(|(x, y)| x.abs_diff(y) < 12);
+        assert!(near(jpeg.get_pixel(5, 10), [10, 200, 30]));
+        // Transparency is dropped as for PNG: the colour under it stays.
+        assert!(near(jpeg.get_pixel(35, 10), [220, 20, 140]));
+
+        // Extended (VP8X) and lossy (VP8) headers.
+        let extended = root.path().join("extended.webp");
+        fs::write(&extended, vp8x(0x10, 3000, 2000)).unwrap();
+        assert_eq!(
+            (
+                probe(&extended).unwrap().width,
+                probe(&extended).unwrap().height
+            ),
+            (3000, 2000)
+        );
+        let mut frame = vec![0x50, 0x2B, 0x01, 0x9D, 0x01, 0x2A];
+        frame.extend_from_slice(&(640u16 | 0x4000).to_le_bytes()); // Upscale bits ignored.
+        frame.extend_from_slice(&480u16.to_le_bytes());
+        let lossy = root.path().join("lossy.webp");
+        fs::write(&lossy, webp_header(b"VP8 ", &frame)).unwrap();
+        assert_eq!(
+            (probe(&lossy).unwrap().width, probe(&lossy).unwrap().height),
+            (640, 480)
+        );
+    }
+
+    #[test]
+    fn an_animated_webp_is_detected_and_not_flattened() {
+        let root = tempfile::tempdir().unwrap();
+        let animated = root.path().join("moving.webp");
+        fs::write(&animated, vp8x(0x02 | 0x10, 24, 16)).unwrap();
+        assert!(is_animated_webp(&animated));
+        assert_eq!(run(&animated, MAX).unwrap_err().to_string(), ANIMATED_WEBP);
+        // By content: the same file named .png is refused too.
+        let renamed = root.path().join("moving.png");
+        fs::copy(&animated, &renamed).unwrap();
+        assert_eq!(run(&renamed, MAX).unwrap_err().to_string(), ANIMATED_WEBP);
+        let still = root.path().join("still.webp");
+        fs::write(&still, vp8x(0x10, 24, 16)).unwrap();
+        assert!(!is_animated_webp(&still));
+        assert!(!is_animated_webp(&root.path().join("missing.webp")));
+        fs::write(root.path().join("short.webp"), b"RIFF").unwrap();
+        assert!(!is_animated_webp(&root.path().join("short.webp")));
+    }
+
     #[test]
     fn an_animated_gif_is_detected_and_not_flattened() {
         let root = tempfile::tempdir().unwrap();

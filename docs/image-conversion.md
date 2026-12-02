@@ -76,7 +76,8 @@ result is `Send`, so it can run on any thread.
 2. **Decode**, identifying the format by content, as Pillow does (a JPEG named `.png`
    converts). JPEG through zune-jpeg directly, or through jpeg-decoder for the layouts
    zune-jpeg gets wrong (see [JPEG decoders and layouts](#jpeg-decoders-and-layouts)),
-   PNG/GIF/BMP through `image`. Above
+   PNG/GIF/BMP/WebP through `image` (WebP lossy and lossless by the pure-Rust
+   `image-webp`, with its EXIF chunk). Above
    178,956,970 pixels (twice Pillow's `MAX_IMAGE_PIXELS`) the image is refused from its
    header, with Pillow's decompression-bomb message.
 3. **Convert to RGB as Pillow does**: alpha dropped (an RGBA buffer is kept as it is; its
@@ -84,7 +85,9 @@ result is `Send`, so it can run on any thread.
    entries, 16-bit RGB(A) by its high byte, CMYK/YCCK converted by zune-jpeg (or by
    Pillow's `cmyk2rgb` after jpeg-decoder), a still GIF's one frame. An animated GIF is
    refused, since a JPEG would keep only its first frame; a scan copies `.gif` files like
-   it unchanged (see [gif-conversion.md](gif-conversion.md)). Pixels stay four bytes wide
+   it unchanged (see [gif-conversion.md](gif-conversion.md)). An animated WebP (its `VP8X`
+   header sets the Animation flag) is refused and copied by a scan the same way
+   (`ANIMATED_WEBP`, `is_animated_webp`). Pixels stay four bytes wide
    (RGBX) to the end.
 4. **Resize** with Pillow 10.3 `thumbnail` semantics: its size rounding, `reduce()` by the
    integer factor that keeps at least twice the target (Reduce.c's fixed-point rounding),
@@ -128,7 +131,7 @@ optimization, or by `jpegtran -scans`) is decoded by jpeg-decoder instead; see
 ### Errors
 
 Messages follow Pillow's where there is one: `cannot identify image file '<path>'` (not
-an image, empty, or a format other than JPEG, PNG, GIF or BMP), `image file is truncated
+an image, empty, or a format other than JPEG, PNG, GIF, BMP or WebP), `image file is truncated
 (<detail>)`, `broken data stream when reading image file (<detail>)`, the
 decompression-bomb message, `EXIF data is too long`. An animated GIF fails with
 `image_convert::ANIMATED_GIF` (no Pillow equivalent: Pillow converted its first frame). A JPEG that neither decoder reads
@@ -145,8 +148,10 @@ decoder fails that image only ("The image decoder failed unexpectedly: …").
   size and SSIM differ (+189 %, SSIM 0.30).
 - **Animated GIFs** are not converted (Pillow kept the first frame): see
   [gif-conversion.md](gif-conversion.md).
-- Formats are limited to the accepted extensions' formats: a TIFF or WebP renamed to
-  `.png` fails, which Pillow would have converted.
+- Formats are limited to the accepted extensions' formats: a TIFF renamed to `.png`
+  fails, which Pillow would have converted.
+- **WebP** was not accepted by the Pillow worker's extension list. It converts like PNG:
+  transparency is dropped and the colour under transparent pixels stays.
 - Arithmetic-coded JPEGs fail ("unsupported JPEG (arithmetic coding)"); Pillow converts
   them. 12-bit JPEGs fail in both.
 - With several EXIF APP1 segments the last one before the image data is kept; Pillow
@@ -203,7 +208,7 @@ cannot write"), and it had no RGB → RGBA mapping, so RGB JPEGs (Adobe transfor
 component IDs `R`,`G`,`B`) failed. CMYK, YCCK and RGB now get a decoder set up for RGB
 output from the start, widened to four bytes.
 
-`conversion_staged` logs `decoder`: `zune`, `jpeg-decoder` or `image` (PNG, GIF, BMP).
+`conversion_staged` logs `decoder`: `zune`, `jpeg-decoder` or `image` (PNG, GIF, BMP, WebP).
 
 ### Verification
 
@@ -267,7 +272,7 @@ Without `rayon`, jpeg-decoder starts its own thread per component for images wid
 
 | Crate | Version | Use |
 | --- | --- | --- |
-| `image` | 0.25.10, default features off; `jpeg`, `png`, `gif`, `bmp` | PNG/GIF/BMP decoding, format detection |
+| `image` | 0.25.10, default features off; `jpeg`, `png`, `gif`, `bmp`, `webp` | PNG/GIF/BMP/WebP decoding (WebP through `image-webp`, MIT OR Apache-2.0), format detection |
 | `zune-jpeg` / `zune-core` | `=0.5.15` / `=0.5.3` | JPEG decoding, strict then lenient. Pinned: the converter works around its CMYK→RGBA bug (3-byte pixels in a 4-byte stride) by decoding CMYK as RGB |
 | `fast_image_resize` | 6.2.0, `std` only | Catmull-Rom convolution |
 | `jpeg-encoder` | 0.7.1 with `simd` | JPEG encoding |

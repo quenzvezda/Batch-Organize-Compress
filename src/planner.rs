@@ -1,4 +1,9 @@
-use crate::{archive, image_convert::is_animated_gif, model::*, paths, workspace};
+use crate::{
+    archive,
+    image_convert::{is_animated_gif, is_animated_webp},
+    model::*,
+    paths, workspace,
+};
 use anyhow::{Context, Result, bail, ensure};
 use std::{
     cmp::Ordering,
@@ -76,6 +81,12 @@ fn suffix(name: &str) -> &str {
 fn is_gif(path: &Path) -> bool {
     path.extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case("gif"))
+}
+
+/// True for a `.webp` name, in any case.
+fn is_webp(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("webp"))
 }
 
 /// Plan a batch from `config`. With Auto-extract on and archives directly in the source,
@@ -333,6 +344,10 @@ fn plan_sources(
                 // unchanged and keeps its `.gif` (docs/gif-conversion.md). Only `.gif` names
                 // are read; the converter refuses an animated GIF under another extension.
                 Some(Kind::Image) if is_gif(entry.path()) && is_animated_gif(entry.path()) => {
+                    Kind::Copy
+                }
+                // Likewise an animated WebP (its VP8X header says so).
+                Some(Kind::Image) if is_webp(entry.path()) && is_animated_webp(entry.path()) => {
                     Kind::Copy
                 }
                 Some(kind) => kind,
@@ -907,6 +922,33 @@ mod tests {
         let mut planned = outputs(&s);
         planned.sort();
         assert_eq!(planned, ["Album/._1.gz", "Album/Sub_1", "Album/Sub_2"]);
+    }
+    #[test]
+    fn animated_webps_are_copied_with_their_extension_while_still_ones_convert() {
+        let root = tempfile::tempdir().unwrap();
+        let c = config(root.path());
+        let album = c.input.join("Album");
+        fs::create_dir_all(&album).unwrap();
+        // RIFF, WEBP, then a VP8X chunk whose flags byte says Animation (0x02) or not.
+        let header = |flags: u8| {
+            let mut bytes = b"RIFF".to_vec();
+            bytes.extend_from_slice(&22u32.to_le_bytes());
+            bytes.extend_from_slice(b"WEBPVP8X");
+            bytes.extend_from_slice(&10u32.to_le_bytes());
+            bytes.extend_from_slice(&[flags, 0, 0, 0, 1, 0, 0, 1, 0, 0]);
+            bytes
+        };
+        fs::write(album.join("moving.WEBP"), header(0x12)).unwrap();
+        fs::write(album.join("still.webp"), header(0x10)).unwrap();
+        let s = plan(c).unwrap();
+        let planned: Vec<_> = s.jobs.iter().map(|j| j.kind).zip(outputs(&s)).collect();
+        assert_eq!(
+            planned,
+            [
+                (Kind::Copy, "Album/moving.WEBP".into()),
+                (Kind::Image, "Album/still.jpg".into())
+            ]
+        );
     }
     #[test]
     fn animated_gifs_are_copied_with_their_extension_while_still_ones_convert() {

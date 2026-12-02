@@ -187,7 +187,7 @@ recording date. When it left system files out (`desktop.ini`, `Thumbs.db`,
 `ehthumbs.db`, `.DS_Store`, any case), it logs `system_files_skipped` with the new batch
 ID, `count`, the first 50 `paths` relative to the source, `truncated` and the matched
 `names`. Filter with `-Event 'folder_*' -Json` or `-Event 'system_files_*' -Json`.
-A scan with Convert on that found animated GIFs logs `animated_gifs_copied` with `count`,
+A scan with Convert on that found animated GIFs or WebPs logs `animated_gifs_copied` (the name predates WebP) with `count`,
 the first 50 `paths` and `truncated`: they are copied unchanged instead of converted (see
 [GIF conversion](gif-conversion.md)). A scan with Convert on logs `non_media_left_out`
 (`count`, the first 50 `paths`, `truncated`, and `types`, e.g. `webp ×20, pdf ×5`) for the

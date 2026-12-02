@@ -199,7 +199,7 @@ pub fn is_system_file(path: &Path) -> bool {
 pub fn media_kind(path: &Path) -> Option<Kind> {
     let ext = path.extension()?.to_str()?.to_ascii_lowercase();
     match ext.as_str() {
-        "png" | "jpg" | "jpeg" | "bmp" | "gif" => Some(Kind::Image),
+        "png" | "jpg" | "jpeg" | "bmp" | "gif" | "webp" => Some(Kind::Image),
         // What HandBrakeCLI reads. `metadata::read` finds the recording date by content:
         // ISO BMFF (mp4 mov m4v 3gp), Matroska (mkv webm), AVI and ASF (wmv) carry one;
         // MPEG-TS (ts m2ts mts), MPEG-PS (mpg mpeg) and FLV keep none to restore.

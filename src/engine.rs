@@ -1810,9 +1810,16 @@ impl Actor {
         let data = json!({"count":paths.len(),"paths":&paths[..paths.len().min(SHOWN)],
             "truncated":paths.len()>SHOWN});
         self.record("INFO", "animated_gifs_copied", None, data)?;
-        let _ = self.send.send(Event::Notice(match paths.len() {
-            1 => "1 animated GIF will be copied unchanged: converting it to JPEG would keep only its first frame.".into(),
-            n => format!("{n} animated GIFs will be copied unchanged: converting them to JPEG would keep only their first frame."),
+        // The event keeps its name; animated WebPs are among its paths.
+        let gifs = paths.iter().all(|p| {
+            p.extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("gif"))
+        });
+        let _ = self.send.send(Event::Notice(match (paths.len(), gifs) {
+            (1, true) => "1 animated GIF will be copied unchanged: converting it to JPEG would keep only its first frame.".into(),
+            (n, true) => format!("{n} animated GIFs will be copied unchanged: converting them to JPEG would keep only their first frame."),
+            (1, false) => "1 animated image will be copied unchanged: converting it to JPEG would keep only its first frame.".into(),
+            (n, false) => format!("{n} animated images (GIF or WebP) will be copied unchanged: converting them to JPEG would keep only their first frame."),
         }));
         Ok(())
     }
