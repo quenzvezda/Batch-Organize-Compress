@@ -33,6 +33,9 @@ pub struct Inventory {
     /// volumes, nor system files (`model::SYSTEM_FILES`). A copy-only batch copies them.
     pub others: Vec<PathBuf>,
     pub other_bytes: u64,
+    /// The archive sets found (`archive::discover` of each folder holding a volume), so the
+    /// inventory can list one by its first volume (`Command::ListArchives`).
+    pub archives: Vec<Found>,
 }
 
 /// What an inventory entry is, for the Input inventory's tree and icons.
@@ -81,6 +84,7 @@ pub fn scan(input: &Path) -> Result<(Inventory, Vec<Found>)> {
         sizes: Vec::new(),
         others: Vec::new(),
         other_bytes: 0,
+        archives: Vec::new(),
     };
     let mut archive_parents = BTreeSet::new();
     for entry in WalkDir::new(&input).follow_links(false).sort_by_file_name() {
@@ -133,6 +137,7 @@ pub fn scan(input: &Path) -> Result<(Inventory, Vec<Found>)> {
         archives.extend(archive::discover(&parent)?);
     }
     inventory.archive_sets = archives.len();
+    inventory.archives = archives.clone();
     Ok((inventory, archives))
 }
 

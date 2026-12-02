@@ -17,6 +17,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    sync::atomic::AtomicBool,
     time::Duration,
 };
 
@@ -25,7 +26,8 @@ pub const EXTENSIONS: &[&str] = &[
     ".zip", ".rar", ".7z", ".tar", ".tar.gz", ".tar.bz2", ".tar.xz",
 ];
 
-/// Listing and the tool check are short runs on the engine thread.
+/// Listing and the tool check are short runs: before an extraction on the engine thread, for
+/// the inventory on a thread of their own (`contents::Running`).
 const LIST_TIMEOUT: Duration = Duration::from_secs(120);
 const CHECK_TIMEOUT: Duration = Duration::from_secs(60);
 /// An extraction that writes no output for this long is stopped: a safety net in case 7-Zip
@@ -566,6 +568,18 @@ impl Failure {
     }
 }
 
+/// One entry of a `7z l -slt` listing: a file or a folder inside the archive.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Entry {
+    /// As 7-Zip prints it, relative to the archive's root (`sub\photo.jpg` on Windows).
+    pub path: String,
+    /// The unpacked size; 0 for a folder.
+    pub size: u64,
+    pub is_dir: bool,
+    /// Its data is encrypted (`Encrypted = +`).
+    pub encrypted: bool,
+}
+
 /// What `7z l -slt` says about the entries.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Listing {
@@ -576,6 +590,8 @@ pub struct Listing {
     pub encrypted: bool,
     /// Entries that are symbolic links, junctions or hard links.
     pub links: Vec<String>,
+    /// Every entry with a path, folders included, in the order 7-Zip lists them.
+    pub entries: Vec<Entry>,
 }
 
 /// Read a `7z l -slt` result. A failed listing is classified like a failed extraction; an
@@ -618,14 +634,26 @@ pub fn read_listing(output: &Captured) -> std::result::Result<Listing, Failure> 
         if link {
             listing.links.push((*path).to_owned());
         }
-        if get("Encrypted") == "+" {
+        let encrypted = get("Encrypted") == "+";
+        if encrypted {
             listing.encrypted = true;
         }
         let folder = get("Folder") == "+" || windows.contains('D');
+        let size = if folder {
+            0
+        } else {
+            get("Size").parse::<u64>().unwrap_or(0)
+        };
         if !folder {
             listing.files += 1;
-            listing.bytes += get("Size").parse::<u64>().unwrap_or(0);
+            listing.bytes += size;
         }
+        listing.entries.push(Entry {
+            path: (*path).to_owned(),
+            size,
+            is_dir: folder,
+            encrypted,
+        });
     }
     Ok(listing)
 }
@@ -908,6 +936,22 @@ pub trait Archiver: Send {
     fn list(&mut self, tool: &Path, archive: &Path, password: Option<&Secret>) -> Result<Captured>;
     /// Start the extraction with `extract.args()` (and `upstream_args()` in a pipe).
     fn extract(&mut self, tool: &Path, extract: &Extract) -> Result<Conversion>;
+    /// A lister for the Input inventory's archive contents, which runs on a thread of the
+    /// engine's (`contents::Running`) while this archiver stays with the engine.
+    fn lister(&self) -> Box<dyn Lister>;
+}
+
+/// Lists an archive on a thread of its own, for the Input inventory's archive contents.
+pub trait Lister: Send {
+    /// `7z l -slt` of `archive`, as `Archiver::list` runs it. When `stop` is set, the
+    /// process is killed and the run ends with an error.
+    fn list(
+        &mut self,
+        tool: &Path,
+        archive: &Path,
+        password: Option<&Secret>,
+        stop: &AtomicBool,
+    ) -> Result<Captured>;
 }
 
 /// A stored zip holding `probe.txt` = `batch-mover`, extracted by the scan-time tool check.
@@ -973,12 +1017,10 @@ impl Archiver for SevenZip {
         Ok(())
     }
     fn list(&mut self, tool: &Path, archive: &Path, password: Option<&Secret>) -> Result<Captured> {
-        let input = password.map(Secret::input);
-        worker::capture(
-            Command::new(tool).args(list_args(archive, password)),
-            input.as_deref(),
-            LIST_TIMEOUT,
-        )
+        Lister::list(self, tool, archive, password, &AtomicBool::new(false))
+    }
+    fn lister(&self) -> Box<dyn Lister> {
+        Box::new(SevenZip)
     }
     fn extract(&mut self, tool: &Path, extract: &Extract) -> Result<Conversion> {
         let launched = if let Some(upstream) = extract.upstream_args() {
@@ -992,6 +1034,24 @@ impl Archiver for SevenZip {
             Conversion::start(Command::new(tool).args(extract.args()).stdin(Stdio::null()))
         };
         launched.with_context(|| format!("Cannot launch {}", tool.display()))
+    }
+}
+
+impl Lister for SevenZip {
+    fn list(
+        &mut self,
+        tool: &Path,
+        archive: &Path,
+        password: Option<&Secret>,
+        stop: &AtomicBool,
+    ) -> Result<Captured> {
+        let input = password.map(Secret::input);
+        worker::capture_until(
+            Command::new(tool).args(list_args(archive, password)),
+            input.as_deref(),
+            LIST_TIMEOUT,
+            stop,
+        )
     }
 }
 
@@ -1255,14 +1315,11 @@ mod tests {
     fn listing_counts_files_and_finds_encryption_and_links() {
         let listing = read_listing(&captured(0, LISTED_ZIP, "")).unwrap();
         assert_eq!(
-            listing,
-            Listing {
-                files: 2,
-                bytes: 12,
-                encrypted: true,
-                links: vec![]
-            }
+            (listing.files, listing.bytes, listing.encrypted),
+            (2, 12, true)
         );
+        assert!(listing.links.is_empty());
+        assert_eq!(listing.entries.len(), 3);
         // A tar symlink, a zip symlink (Unix mode), a RAR junction and a tar hard link.
         let links = "----------\nPath = good.txt\nFolder = -\nSize = 1\nMode = -rw-r--r--\nSymbolic Link = \nHard Link = \n\nPath = link_out\nFolder = -\nSize = 13\nMode = lrw-r--r--\nSymbolic Link = ../../outside\n\nPath = zl\nFolder = -\nSize = 10\nAttributes =  lrwxrwxrwx\n\nPath = junc\nFolder = +\nSize = 0\nAttributes = DL\nCharacteristics = Dir Time:M Link:WinJunction:D\nSymbolic Link = /??/C:/Windows/Temp\n\nPath = hard\nFolder = -\nSize = 0\nHard Link = good.txt\n\n";
         let listing = read_listing(&captured(0, links, "")).unwrap();
@@ -1276,6 +1333,45 @@ mod tests {
         ))
         .unwrap_err();
         assert_eq!(failed.class, ArchiveFailure::PasswordRequired);
+    }
+    #[test]
+    fn listing_entries_keep_folders_sizes_encryption_and_utf8_names() {
+        let entry = |path: &str, size, is_dir, encrypted| Entry {
+            path: path.into(),
+            size,
+            is_dir,
+            encrypted,
+        };
+        let listing = read_listing(&captured(0, LISTED_ZIP, "")).unwrap();
+        assert_eq!(
+            listing.entries,
+            [
+                entry("a.txt", 6, false, true),
+                entry("sub", 0, true, false),
+                entry("sub\\女巫.txt", 6, false, true),
+            ]
+        );
+        // A folder known only by its attributes (RAR), a size that is not a number, a
+        // folder's size never counted, names with spaces and of other scripts, and a block
+        // without a path (the archive's own block) left out.
+        let text = "Path = x.rar\nType = Rar5\n\n----------\nPath = Album 1\nSize = 4096\nAttributes = D...\n\nPath = Album 1\\写真 01.JPG\nFolder = -\nSize = 3145728\nEncrypted = -\n\nPath = Album 1\\clip.mp4\nFolder = -\nSize = ?\n\nType = Rar5\n\n";
+        let listing = read_listing(&captured(0, text, "")).unwrap();
+        assert_eq!(
+            listing.entries,
+            [
+                entry("Album 1", 0, true, false),
+                entry("Album 1\\写真 01.JPG", 3_145_728, false, false),
+                entry("Album 1\\clip.mp4", 0, false, false),
+            ]
+        );
+        assert_eq!((listing.files, listing.bytes), (2, 3_145_728));
+        // Nothing after the dashes: an empty archive.
+        assert!(
+            read_listing(&captured(0, "Path = e.7z\n", ""))
+                .unwrap()
+                .entries
+                .is_empty()
+        );
     }
     #[test]
     fn failures_are_classified_from_the_verified_7zip_messages() {

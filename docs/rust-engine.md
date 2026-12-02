@@ -19,7 +19,11 @@ some), and opens on a click to its subfolders and files, indented in the same ro
 file row shows its size. The scan records each entry's kind and size
 (`input::Inventory::kinds` and `sizes`, read with the directory listing), the GUI builds the
 tree once per scan, folders start closed, and only the rows in view are drawn, so an Input
-of many thousands of files scrolls as smoothly as a short one.
+of many thousands of files scrolls as smoothly as a short one. An archive set's row (its
+first volume) has a chevron too: opening it lists what the archive holds, without
+extracting anything, and **List all archives** on the amber banner lists every set in turn
+(see [Listing archive contents](#listing-archive-contents)). Scanning never lists an archive
+by itself.
 **Extract archives** is a separate, resumable session that extracts files into
 Input and moves successfully handled volumes to Archived originals. **Start batch**
 validates the conversion or copy plan and starts the queue.
@@ -842,6 +846,71 @@ stdin. The vault is a local JSON file with a `passwords` array, stored by defaul
 under [the application data folder](#data-locations). Use **Archive passwords**
 to add or remove entries, then retry failed archives. An unreadable vault is
 reported without disclosing its contents.
+
+### Listing archive contents
+
+The Input inventory can show what an archive set holds before it is extracted, from 7-Zip's
+technical listing (`7z l -slt`: each entry's path, size, folder flag and encryption,
+`archive::read_listing`). Opening an archive row sends `Command::ListArchives` with that
+set's first volume; **List all archives**, on the amber banner left of **Extract archives**,
+sends every set the scan found (`Inventory::archives`) that is not listed yet. Nothing is
+listed during a scan.
+
+**One archive at a time, off the engine thread.** The engine keeps the archives in a queue
+and lists one on a short-lived thread of its own (`contents::Running`), as the mover moves
+files: the thread wakes the loop when it ends, and every tick sends `Event::ArchiveListing`
+(the archive, the attempt of all attempts, the archives waiting) when that changed. 7-Zip
+runs there with `worker::capture_until`, so a stop kills the process at once. Each archive
+ends in `Event::ArchiveListed` with its `contents::ArchiveContents` (the entries, files,
+images and videos by name, their unpacked bytes and the unpacked bytes of all files) or an
+`archive::Failure`.
+
+**Passwords as extraction tries them.** Each archive is listed with `archive::Attempts`:
+without a password (an explicit empty `-p`), then each vault password, read from the vault
+for that archive and written to 7-Zip's stdin as a `Secret`, while the listing fails as
+Password required, which happens only when the headers are encrypted. An archive whose
+entries alone are encrypted lists without a password, and its encrypted entries carry a lock
+in the tree. When a password lists encrypted headers it is the right one: the engine keeps
+it in memory for that archive (path, size, modified time) in the same place extraction keeps
+the password that worked (`Actor::remembered`), so a later **Extract archives** starts with
+it and repeats no attempt. A password is never logged, shown, sent in an event or cached.
+
+**What is not listed.** A compressed tar (`.tar.gz`, `.tar.bz2`, `.tar.xz`) would only show
+the inner tar (`Format::lists_entries`); its row says so and does not open. A later volume of
+a set is listed with the first volume and does not open either; its row names the set's first
+volume. A set whose first volume is missing says so in its row.
+
+**Cache.** Results stay in the engine's memory per archive with the size and modified time
+it had: the contents, and a damaged archive, which fails the same way until it changes.
+Closing and opening a row asks again and is answered from the cache at once, without 7-Zip.
+A failure that a change elsewhere can fix (Password required, 7-Zip not set up, other
+errors) is not cached, so opening the row again after adding a password lists it again. A
+new scan keeps the entries whose archive is still in Input unchanged, drops the others, and
+sends the kept results after `Event::InputScanned`, since the GUI builds a new tree. Nothing
+of it is checkpointed.
+
+**Gating and stopping.** `ListArchives` is refused (each archive answered as Stopped, with an
+error notice) while a queue is open (a session that is not Finished or Stopped, jobs in
+flight, or a plan waiting for an answer) and while files move. **Stop** on the banner sends
+`Command::StopListing`; a scan, Plan, Start batch, Extract archives, Restore queue, Resume,
+Retry failed and closing the window stop the listing the same way: 7-Zip is killed, the
+archives waiting are dropped, and each is answered as Stopped, so their rows can be opened
+again. Neither command counts in `Event::Handled`, so the inventory stays usable meanwhile.
+
+**In the tree.** While an archive waits its row says *Waiting*; while 7-Zip lists it,
+*Listing… (attempt 2 of 7)* with a spinner. Once listed, the row shows *48 images · 2 videos
+· 311.0 MB unpacked* and opens to the archive's folders and files in the same row style as
+Input's (icons by kind, sizes right-aligned, subfolders that open, only the rows in view
+drawn). The subtree is built once when the listing arrives (folders that appear only in paths
+are made, linear in the entries), so an archive of tens of thousands of entries scrolls like
+the rest. A failure shows in the row instead: *Password required* with **Manage passwords**
+(the Archives settings), *Corrupt or unsupported*, *7-Zip not set up* (opens the tool
+setup), or *Could not be listed* with the message on hover. The header's Images/Videos badge
+then gains *(+N in archives)* and the size beside it the unpacked size of those images and
+videos, counting listed archives only. While List all runs the banner shows *Listing 12/30
+archives* and **Stop**; afterwards it says how many archives need a password, if any.
+
+Each listing logs `archive_listed` (see [diagnostics](debugging.md)).
 
 See the [workspace lifecycle](temporary-workspace.md) for recovery details.
 Older saved queues can still use the combined extraction and batch flow. See

@@ -256,6 +256,16 @@ reads the vault once; when the file exists but cannot be read it logs
 contents, `archives` counting those archives) and shows a notice, and the scan goes on. A
 missing vault is an empty one and logs nothing.
 
+Listing an archive's contents in the Input inventory (its row opened, or **List all
+archives**) logs one `archive_listed` per archive: `archive`, `attempt` of `attempts` (the
+attempt that ended it and all planned, the no-password attempt included; both 0 when 7-Zip
+did not run: a compressed tar, a missing first volume, an archive that changed since the
+scan), `headers_encrypted`, `remembered` (the password that listed encrypted headers is kept
+in memory for that archive's extraction), and either `entries`, `files`, `bytes` (unpacked,
+all files), `images` and `videos` with `class` null, or `class` and `error`. Failures are
+WARN; `Stopped` (Stop, a new scan, a queue opened or the window closed) is INFO. An archive
+answered from the cache logs nothing again, and no record names a password.
+
 With **Keep original modified time** on, `output_published` has
 `keep_modified_time: true`. `modified_time_failed` (WARN) means that output was still
 published, with its conversion time instead of the source's.

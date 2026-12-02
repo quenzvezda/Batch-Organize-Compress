@@ -1,5 +1,6 @@
 use crate::{
     archive::{self, Archiver, Failure},
+    contents::{self, ArchiveContents},
     diagnostics::Log,
     metadata::{self, Media, Problem},
     model::*,
@@ -65,6 +66,21 @@ pub enum Command {
         items: Vec<PathBuf>,
         input: PathBuf,
     },
+    /// List what these archives hold without extracting them (`contents`): the first volume
+    /// of each set, one archive at a time on a thread of the engine's, with the password
+    /// attempts of extraction (`sevenzip` and the `vault` of the setup). Answered by
+    /// `Event::ArchiveListing` while one is listed and `Event::ArchiveListed` for each; one
+    /// listed before and unchanged since (path, size, modified time) is answered from the
+    /// cache at once. Refused while a queue is open or files move. Not counted by
+    /// `Event::Handled`, so the GUI does not wait for it.
+    ListArchives {
+        archives: Vec<PathBuf>,
+        sevenzip: PathBuf,
+        vault: PathBuf,
+    },
+    /// Stop the running listing (7-Zip is killed) and drop the archives waiting for theirs;
+    /// each is answered as `ArchiveFailure::Stopped`. Not counted by `Event::Handled`.
+    StopListing,
     ExtractArchives {
         config: Config,
         setup: ArchiveSetup,
@@ -129,6 +145,8 @@ impl Command {
             Self::StopMove => "stop_move",
             Self::InspectDrop { .. } => "inspect_drop",
             Self::MoveIntoInput { .. } => "move_into_input",
+            Self::ListArchives { .. } => "list_archives",
+            Self::StopListing => "stop_listing",
             Self::ExtractArchives { .. } => "extract_archives",
             Self::StartBatch(_) => "start_batch",
             Self::ConfirmPlan { .. } => "confirm_plan",
@@ -225,7 +243,24 @@ pub enum Event {
         kept: usize,
         stopped: bool,
     },
-    /// The engine has handled this many commands (every command but `Log` and `Wake`), in
+    /// The archive being listed (`Command::ListArchives`): its attempt, 1 for the first, of
+    /// `total` (none, then each vault password), and the archives waiting behind it. Sent
+    /// when a listing starts and whenever this changes.
+    ArchiveListing {
+        archive: PathBuf,
+        attempt: usize,
+        total: usize,
+        queued: usize,
+    },
+    /// What an archive holds, or why it was not listed: `Stopped` when the listing was
+    /// stopped or refused before it ran, `Other` with `contents::INNER_TAR` for a compressed
+    /// tar. Also sent after each scan for the archives whose cached result is still valid.
+    ArchiveListed {
+        archive: PathBuf,
+        result: std::result::Result<Arc<ArchiveContents>, Failure>,
+    },
+    /// The engine has handled this many commands (every command but `Log`, `Wake`,
+    /// `ListArchives` and `StopListing`), in
     /// the order they were sent, whether they succeeded or not. Sent after the command's
     /// snapshot or error, so the GUI knows its click was answered.
     Handled(u64),
@@ -394,6 +429,7 @@ impl Engine {
                 remembered: HashMap::new(),
                 moving: None,
                 dropping: None,
+                listing: Listings::default(),
                 waited: None,
                 stats: LoopStats::default(),
             }
@@ -589,6 +625,50 @@ struct Actor {
     moving: Option<Moving>,
     /// The last drop inspected (`Command::InspectDrop`), until `MoveIntoInput` takes it.
     dropping: Option<PendingDrop>,
+    /// The inventory's archive listings (`Command::ListArchives`), polled by `collect`.
+    listing: Listings,
+}
+
+/// The archives of `Command::ListArchives`: those waiting, the one on its thread, and the
+/// results of earlier ones.
+#[derive(Default)]
+struct Listings {
+    queue: VecDeque<PathBuf>,
+    /// The archive being listed, with the size and modified time it had when it started.
+    running: Option<(contents::Running, (u64, u128))>,
+    /// The progress last sent: archive, attempt, attempts, archives waiting.
+    sent: Option<(PathBuf, usize, usize, usize)>,
+    /// 7-Zip and the vault of the latest request.
+    tool: PathBuf,
+    vault: PathBuf,
+    /// Results by archive, with the size and modified time it had: the contents, and a
+    /// damaged archive, which fails the same way until it changes. Memory only; a new scan
+    /// keeps the archives that did not change.
+    cache: HashMap<PathBuf, ((u64, u128), ListResult)>,
+}
+type ListResult = std::result::Result<Arc<ArchiveContents>, Failure>;
+/// The attempts of one listing, for `archive_listed`; all zero when nothing was run.
+#[derive(Default)]
+struct Attempted {
+    /// The attempt that ended it, of `attempts`.
+    attempt: usize,
+    attempts: usize,
+    headers_encrypted: bool,
+    /// The password that listed it is remembered for its extraction.
+    remembered: bool,
+}
+impl Listings {
+    #[cfg(test)]
+    fn busy(&self) -> bool {
+        self.running.is_some() || !self.queue.is_empty()
+    }
+    fn holds(&self, archive: &Path) -> bool {
+        self.queue.iter().any(|a| a == archive)
+            || self
+                .running
+                .as_ref()
+                .is_some_and(|(r, _)| r.archive() == archive)
+    }
 }
 
 /// Dropped items being inspected, then waiting for the move that the GUI confirms.
@@ -1122,10 +1202,7 @@ impl Actor {
             config.auto_extract = false;
             let (inventory, _) = crate::input::scan(&config.input)?;
             if inventory.archive_sets > 0 {
-                let _ = self.send.send(Event::InputScanned {
-                    inventory,
-                    prompt: false,
-                });
+                self.scanned(inventory, false)?;
                 anyhow::bail!("Input contains archives. Extract them before starting the batch.");
             }
         }
@@ -1215,10 +1292,7 @@ impl Actor {
         );
         let (inventory, found) = crate::input::scan(&config.input)?;
         if found.is_empty() {
-            let _ = self.send.send(Event::InputScanned {
-                inventory,
-                prompt: false,
-            });
+            self.scanned(inventory, false)?;
             return Ok(());
         }
         let review = paths::inspect_extraction(&config)?;
@@ -1866,10 +1940,7 @@ impl Actor {
             self.save()?;
             self.publish();
             let (inventory, _) = crate::input::scan(&input)?;
-            let _ = self.send.send(Event::InputScanned {
-                inventory,
-                prompt: false,
-            });
+            self.scanned(inventory, false)?;
             return Ok(());
         }
         let config = s.config.clone();
@@ -1882,10 +1953,7 @@ impl Actor {
         self.publish();
         let (inventory, _) = crate::input::scan(&config.input)?;
         let clean = inventory.archive_sets == 0;
-        let _ = self.send.send(Event::InputScanned {
-            inventory,
-            prompt: false,
-        });
+        self.scanned(inventory, false)?;
         if auto_start && clean {
             if config.output.as_os_str().is_empty() {
                 let _ = self.send.send(Event::Notice(
@@ -2465,6 +2533,19 @@ impl Actor {
             self.stats.wakes += 1;
             return Ok(false); // `run` ticks right after every command.
         }
+        if let Command::ListArchives {
+            archives,
+            sevenzip,
+            vault,
+        } = command
+        {
+            self.list_archives(archives, sevenzip, vault)?;
+            return Ok(false);
+        }
+        if let Command::StopListing = command {
+            self.stop_listing()?;
+            return Ok(false);
+        }
         if let Some(moving) = &self.moving
             && waits_for_move(&command)
         {
@@ -2474,6 +2555,21 @@ impl Actor {
                 mover::Purpose::IntoInput { .. } =>
                     "Wait until the files have been moved into Input.",
             });
+        }
+        // A scan builds a new tree, and an open queue or a closing window lists nothing.
+        if matches!(
+            command,
+            Command::ScanInput(_)
+                | Command::Plan(_)
+                | Command::StartBatch(_)
+                | Command::ExtractArchives { .. }
+                | Command::Start(_)
+                | Command::Resume
+                | Command::RetryFailed
+                | Command::RetryFailedJobs(_)
+                | Command::Shutdown
+        ) {
+            self.stop_listing()?;
         }
         if let Command::ScanInput(input) = &command {
             ensure!(
@@ -2485,10 +2581,7 @@ impl Actor {
                 "Close the current queue before scanning Input"
             );
             let (inventory, _) = crate::input::scan(input)?;
-            let _ = self.send.send(Event::InputScanned {
-                inventory,
-                prompt: true,
-            });
+            self.scanned(inventory, true)?;
             return Ok(false);
         }
         let command_name = command.name();
@@ -2601,7 +2694,11 @@ impl Actor {
                     let _ = self.send.send(Event::PlanCancelled);
                 }
             }
-            Command::Log { .. } | Command::Wake | Command::ScanInput(_) => {}
+            Command::Log { .. }
+            | Command::Wake
+            | Command::ScanInput(_)
+            | Command::ListArchives { .. }
+            | Command::StopListing => {}
             Command::ArchiveOthers {
                 input,
                 archived,
@@ -2794,10 +2891,7 @@ impl Actor {
                 self.save()?;
                 if let Some(input) = refresh {
                     let (inventory, _) = crate::input::scan(&input)?;
-                    let _ = self.send.send(Event::InputScanned {
-                        inventory,
-                        prompt: false,
-                    });
+                    self.scanned(inventory, false)?;
                 }
             }
         }
@@ -3167,10 +3261,7 @@ impl Actor {
         let _ = self.send.send(Event::Notice(notice));
         if queue.is_none() {
             let (inventory, _) = crate::input::scan(&input)?;
-            let _ = self.send.send(Event::InputScanned {
-                inventory,
-                prompt: false,
-            });
+            self.scanned(inventory, false)?;
         }
         Ok(())
     }
@@ -3235,16 +3326,285 @@ impl Actor {
         }
         let _ = self.send.send(Event::Notice(notice));
         let (inventory, _) = crate::input::scan(input)?;
-        let _ = self.send.send(Event::InputScanned {
-            inventory,
-            prompt: false,
-        });
+        self.scanned(inventory, false)?;
         Ok(())
+    }
+    /// Send a scan of Input. The listing in progress stops and the archives waiting are
+    /// dropped, since the GUI builds a new tree; the cache keeps the archives of this scan
+    /// that did not change (path, size, modified time), and their results follow the scan.
+    fn scanned(&mut self, inventory: crate::input::Inventory, prompt: bool) -> Result<()> {
+        self.stop_listing()?;
+        let current: HashSet<&PathBuf> = inventory.archives.iter().map(|f| &f.path).collect();
+        self.listing.cache.retain(|archive, (key, _)| {
+            current.contains(&archive) && planner::fingerprint(archive).ok() == Some(*key)
+        });
+        let mut cached: Vec<(PathBuf, ListResult)> = self
+            .listing
+            .cache
+            .iter()
+            .map(|(archive, (_, result))| (archive.clone(), result.clone()))
+            .collect();
+        cached.sort_by(|a, b| a.0.cmp(&b.0));
+        let _ = self.send.send(Event::InputScanned { inventory, prompt });
+        for (archive, result) in cached {
+            let _ = self.send.send(Event::ArchiveListed { archive, result });
+        }
+        Ok(())
+    }
+    /// Queue the archives of `Command::ListArchives`, or answer them at once: from the cache,
+    /// or with why they cannot be listed (a compressed tar, a missing first volume).
+    fn list_archives(
+        &mut self,
+        archives: Vec<PathBuf>,
+        sevenzip: PathBuf,
+        vault: PathBuf,
+    ) -> Result<()> {
+        let refused = if self.moving.is_some() {
+            Some("Wait until the files have been moved before listing archives.")
+        } else if !(self.active.is_empty()
+            && self.pending_plan.is_none()
+            && self.pending_tools.is_none()
+            && self
+                .session
+                .as_ref()
+                .is_none_or(|s| matches!(s.state, BatchState::Finished | BatchState::Stopped)))
+        {
+            Some("Close the current queue before listing archives.")
+        } else {
+            None
+        };
+        if let Some(reason) = refused {
+            for archive in archives {
+                let result = Err(Failure::new(ArchiveFailure::Stopped, reason));
+                let _ = self.send.send(Event::ArchiveListed { archive, result });
+            }
+            let _ = self.send.send(Event::Error(reason.to_owned()));
+            return Ok(());
+        }
+        self.listing.tool = sevenzip;
+        self.listing.vault = vault;
+        for archive in archives {
+            if self.listing.holds(&archive) {
+                continue;
+            }
+            let answer = match archive::format_of(&archive) {
+                None => Some(Err(Failure::new(
+                    ArchiveFailure::Other,
+                    "This file is not an archive that can be listed.",
+                ))),
+                Some(format) if !format.lists_entries() => Some(Err(Failure::new(
+                    ArchiveFailure::Other,
+                    contents::INNER_TAR,
+                ))),
+                Some(_) => match archive::later_volume(&archive) {
+                    Some(first) => Some(Err(Failure::new(
+                        ArchiveFailure::Corrupt,
+                        format!(
+                            "The first volume {first} of this multi-volume archive is missing."
+                        ),
+                    ))),
+                    None => match planner::fingerprint(&archive) {
+                        Err(_) => Some(Err(Failure::new(
+                            ArchiveFailure::Other,
+                            "The archive changed or disappeared since the scan. Scan again.",
+                        ))),
+                        Ok(key) => self
+                            .listing
+                            .cache
+                            .get(&archive)
+                            .filter(|(cached, _)| *cached == key)
+                            .map(|(_, result)| result.clone()),
+                    },
+                },
+            };
+            match answer {
+                // From the cache: logged when it was listed.
+                Some(Ok(contents)) => {
+                    let result = Ok(contents);
+                    let _ = self.send.send(Event::ArchiveListed { archive, result });
+                }
+                Some(Err(failure)) => {
+                    let result = Err(failure);
+                    self.record_listed(&archive, Attempted::default(), &result)?;
+                    let _ = self.send.send(Event::ArchiveListed { archive, result });
+                }
+                None => self.listing.queue.push_back(archive),
+            }
+        }
+        self.next_listing()
+    }
+    /// Start listing the next archive waiting, unless one is listed. The vault is read for
+    /// each archive, so a password added meanwhile is tried; a password that opened this
+    /// archive before goes first.
+    fn next_listing(&mut self) -> Result<()> {
+        while self.listing.running.is_none() {
+            let Some(archive) = self.listing.queue.pop_front() else {
+                self.listing.sent = None;
+                return Ok(());
+            };
+            let (format, key) = match (archive::format_of(&archive), planner::fingerprint(&archive))
+            {
+                (Some(format), Ok(key)) => (format, key),
+                _ => {
+                    let result = Err(Failure::new(
+                        ArchiveFailure::Other,
+                        "The archive changed or disappeared since the scan. Scan again.",
+                    ));
+                    self.record_listed(&archive, Attempted::default(), &result)?;
+                    let _ = self.send.send(Event::ArchiveListed { archive, result });
+                    continue;
+                }
+            };
+            let (vault, vault_error) = match vault::load(&self.listing.vault) {
+                Ok(passwords) => (passwords, None),
+                Err(error) => (Vec::new(), Some(format!("{error:#}"))),
+            };
+            let remembered = self.remembered.get(&(archive.clone(), key.0, key.1));
+            let request = contents::Request {
+                archive: archive.clone(),
+                tool: self.listing.tool.clone(),
+                attempts: archive::Attempts::new(format, &vault, remembered),
+                vault: vault.len(),
+                vault_error,
+            };
+            match contents::Running::start(self.archiver.lister(), request, self.wake.clone()) {
+                Ok(running) => self.listing.running = Some((running, key)),
+                Err(error) => {
+                    let result = Err(Failure::new(ArchiveFailure::Other, format!("{error:#}")));
+                    self.record_listed(&archive, Attempted::default(), &result)?;
+                    let _ = self.send.send(Event::ArchiveListed { archive, result });
+                }
+            }
+        }
+        self.send_listing_progress();
+        Ok(())
+    }
+    /// Send the running listing's attempt and the archives waiting, when they changed.
+    fn send_listing_progress(&mut self) {
+        let Some((running, _)) = &self.listing.running else {
+            return;
+        };
+        let (attempt, total) = running.attempt();
+        let queued = self.listing.queue.len();
+        if self.listing.sent.as_ref().is_some_and(|sent| {
+            sent.0 == running.archive() && (sent.1, sent.2, sent.3) == (attempt, total, queued)
+        }) {
+            return;
+        }
+        let archive = running.archive().to_owned();
+        self.listing.sent = Some((archive.clone(), attempt, total, queued));
+        let _ = self.send.send(Event::ArchiveListing {
+            archive,
+            attempt,
+            total,
+            queued,
+        });
+    }
+    /// Send the running listing's progress; once its thread has ended, report it and start
+    /// the next archive.
+    fn collect_listing(&mut self) -> Result<()> {
+        match &self.listing.running {
+            None => return Ok(()),
+            Some((running, _)) if !running.finished() => {
+                self.send_listing_progress();
+                return Ok(());
+            }
+            Some(_) => {}
+        }
+        self.finish_listing()?;
+        self.next_listing()
+    }
+    /// Wait for the running listing's thread, then remember the password that listed
+    /// encrypted headers (extraction tries it first), cache the result, log it
+    /// (`archive_listed`) and send it.
+    fn finish_listing(&mut self) -> Result<()> {
+        let Some((running, key)) = self.listing.running.take() else {
+            return Ok(());
+        };
+        let archive = running.archive().to_owned();
+        let listed = running.join().unwrap_or_else(|error| contents::Listed {
+            result: Err(Failure::new(ArchiveFailure::Other, format!("{error:#}"))),
+            attempts: 0,
+            total: 0,
+            headers_encrypted: false,
+            password: None,
+        });
+        let contents::Listed {
+            result,
+            attempts,
+            total,
+            headers_encrypted,
+            password,
+        } = listed;
+        let remembered = password.is_some();
+        if let Some(password) = password {
+            self.remembered
+                .insert((archive.clone(), key.0, key.1), password);
+        }
+        let result: ListResult = result.map(Arc::new);
+        let attempted = Attempted {
+            attempt: attempts,
+            attempts: total,
+            headers_encrypted,
+            remembered,
+        };
+        self.record_listed(&archive, attempted, &result)?;
+        if result
+            .as_ref()
+            .err()
+            .is_none_or(|f| f.class == ArchiveFailure::Corrupt)
+        {
+            self.listing
+                .cache
+                .insert(archive.clone(), (key, result.clone()));
+        }
+        let _ = self.send.send(Event::ArchiveListed { archive, result });
+        Ok(())
+    }
+    /// Stop the running listing, killing 7-Zip, and drop the archives waiting: each is
+    /// answered as Stopped (the running one with its result, should it have ended first).
+    fn stop_listing(&mut self) -> Result<()> {
+        if let Some((running, _)) = &self.listing.running {
+            running.stop();
+            self.finish_listing()?;
+        }
+        for archive in std::mem::take(&mut self.listing.queue) {
+            let result = Err(Failure::new(ArchiveFailure::Stopped, contents::STOPPED));
+            let _ = self.send.send(Event::ArchiveListed { archive, result });
+        }
+        self.listing.sent = None;
+        Ok(())
+    }
+    /// `archive_listed`: the attempt that ended it of all planned ("attempt k of N"), what it
+    /// holds, or the failure's class and message. Never a password.
+    fn record_listed(&self, archive: &Path, tried: Attempted, result: &ListResult) -> Result<()> {
+        let mut data = json!({"archive":archive,"attempt":tried.attempt,"attempts":tried.attempts,
+            "headers_encrypted":tried.headers_encrypted,"remembered":tried.remembered,
+            "class":null});
+        match result {
+            Ok(contents) => {
+                data["entries"] = json!(contents.entries.len());
+                data["files"] = json!(contents.files);
+                data["bytes"] = json!(contents.unpacked);
+                data["images"] = json!(contents.images);
+                data["videos"] = json!(contents.videos);
+            }
+            Err(failure) => {
+                data["class"] = json!(failure.class);
+                data["error"] = json!(failure.message);
+            }
+        }
+        let level = match result {
+            Err(failure) if failure.class != ArchiveFailure::Stopped => "WARN",
+            _ => "INFO",
+        };
+        self.record(level, "archive_listed", None, data)
     }
     /// Collect the jobs in flight that ended, and send the progress of the others.
     fn collect(&mut self) -> Result<()> {
         self.collect_move()?;
         self.collect_inspection()?;
+        self.collect_listing()?;
         let mut ended = Vec::new();
         let mut extracting = None;
         let mut at = 0;
@@ -3793,6 +4153,11 @@ impl Actor {
                     if matches!(command, Command::Log { .. } | Command::Wake) {
                         continue;
                     }
+                    // Not counted, as in the loop below.
+                    if matches!(command, Command::ListArchives { .. } | Command::StopListing) {
+                        let _ = self.send.send(Event::Error(message.clone()));
+                        continue;
+                    }
                     let _ = self.send.send(Event::Error(message.clone()));
                     self.handled += 1;
                     let _ = self.send.send(Event::Handled(self.handled));
@@ -3840,7 +4205,10 @@ impl Actor {
                     self.stats.wakes += 1;
                     continue;
                 }
-                let counted = !matches!(command, Command::Log { .. });
+                let counted = !matches!(
+                    command,
+                    Command::Log { .. } | Command::ListArchives { .. } | Command::StopListing
+                );
                 self.waited = Some(sent.elapsed());
                 let close = match self.command(command) {
                     Ok(close) => close,
@@ -4253,6 +4621,7 @@ mod tests {
             remembered: HashMap::new(),
             moving: None,
             dropping: None,
+            listing: Listings::default(),
             waited: None,
             stats: LoopStats::default(),
         };
@@ -5063,6 +5432,7 @@ mod tests {
             a.tick().unwrap();
             let busy = !a.active.is_empty()
                 || a.moving.is_some()
+                || a.listing.busy()
                 || a.session.as_ref().is_some_and(|s| {
                     matches!(
                         s.state,
@@ -6067,6 +6437,8 @@ mod tests {
         unpack: Arc<Mutex<std::collections::HashMap<String, Unpack>>>,
         args: Arc<Mutex<Vec<Vec<String>>>>,
         secrets: Arc<Mutex<std::collections::HashMap<String, (&'static str, bool)>>>,
+        /// Archives whose listing on the lister's thread runs until it is stopped.
+        hang: Arc<Mutex<HashSet<String>>>,
     }
     impl FakeArchiver {
         /// Each call, with the password it was given (tests only: never logged).
@@ -6152,6 +6524,9 @@ mod tests {
                 },
             ))
         }
+        fn lister(&self) -> Box<dyn archive::Lister> {
+            Box::new(self.clone())
+        }
         fn extract(
             &mut self,
             _: &std::path::Path,
@@ -6203,6 +6578,26 @@ mod tests {
                     }
                 },
             )
+        }
+    }
+    /// The inventory's listings answer like `Archiver::list`, but on the lister's thread, and
+    /// an archive in `hang` waits there until it is stopped.
+    impl archive::Lister for FakeArchiver {
+        fn list(
+            &mut self,
+            tool: &std::path::Path,
+            archive: &std::path::Path,
+            password: Option<&archive::Secret>,
+            stop: &AtomicBool,
+        ) -> Result<crate::worker::Captured> {
+            if self.hang.lock().unwrap().contains(&filename(archive)) {
+                self.call("list", &filename(archive), password);
+                while !stop.load(Ordering::Relaxed) {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                anyhow::bail!("7z.exe was stopped");
+            }
+            Archiver::list(self, tool, archive, password)
         }
     }
     /// An actor with a log, the fake 7-Zip and the fake date reader and patch.
@@ -9568,5 +9963,417 @@ mod tests {
         );
         b.session = None;
         assert!(b.command(Command::SetParallel(Parallel::Auto)).is_err());
+    }
+
+    /// Scan Input (`archive_config` files) and return the archive sets found, by file name.
+    fn scanned_archives(
+        a: &mut Actor,
+        events: &Receiver<Event>,
+        root: &std::path::Path,
+    ) -> HashMap<String, PathBuf> {
+        a.command(Command::ScanInput(root.join("in"))).unwrap();
+        let inventory = events
+            .try_iter()
+            .find_map(|e| match e {
+                Event::InputScanned { inventory, .. } => Some(inventory),
+                _ => None,
+            })
+            .unwrap();
+        inventory
+            .archives
+            .iter()
+            .map(|f| (filename(&f.path), f.path.clone()))
+            .collect()
+    }
+    fn list(root: &std::path::Path, archives: &[&PathBuf]) -> Command {
+        Command::ListArchives {
+            archives: archives.iter().map(|p| (*p).clone()).collect(),
+            sevenzip: "7z".into(),
+            vault: root.join("vault.json"),
+        }
+    }
+    /// The `ArchiveListed` events by archive file name, and the progress sent meanwhile.
+    type Listed = Vec<(String, std::result::Result<Arc<ArchiveContents>, Failure>)>;
+    fn listing_events(events: &Receiver<Event>) -> (Listed, Vec<(String, usize, usize, usize)>) {
+        let (mut listed, mut progress) = (Vec::new(), Vec::new());
+        for event in events.try_iter() {
+            match event {
+                Event::ArchiveListed { archive, result } => {
+                    listed.push((filename(&archive), result))
+                }
+                Event::ArchiveListing {
+                    archive,
+                    attempt,
+                    total,
+                    queued,
+                } => progress.push((filename(&archive), attempt, total, queued)),
+                _ => {}
+            }
+        }
+        (listed, progress)
+    }
+    fn list_calls(fake: &FakeArchiver, name: &str) -> usize {
+        fake.calls()
+            .iter()
+            .filter(|c| c.starts_with(&format!("list {name}")))
+            .count()
+    }
+    const ALBUM_LISTING: &str = "Path = album.zip\nType = zip\n\n----------\nPath = Album\nFolder = +\nSize = 0\n\nPath = Album\\a.jpg\nFolder = -\nSize = 100\n\nPath = Album\\b.PNG\nFolder = -\nSize = 200\n\nPath = Album\\clip.mp4\nFolder = -\nSize = 1000\n\nPath = notes.txt\nFolder = -\nSize = 5\n\n";
+
+    #[test]
+    fn expanding_an_archive_lists_it_counts_its_media_and_answers_again_from_the_cache() {
+        let root = tempfile::tempdir().unwrap();
+        let fake = FakeArchiver::default();
+        fake.listing("album.zip", 0, ALBUM_LISTING, "");
+        let (mut a, events) = archive_actor(root.path(), &fake);
+        archive_config(root.path(), &["album.zip", "photo.jpg"]);
+        let found = scanned_archives(&mut a, &events, root.path());
+        let album = &found["album.zip"];
+        // Scanning lists nothing by itself.
+        assert_eq!(list_calls(&fake, "album.zip"), 0);
+        a.command(list(root.path(), &[album])).unwrap();
+        settle(&mut a);
+        let (listed, progress) = listing_events(&events);
+        assert_eq!(progress, [("album.zip".to_owned(), 1, 1, 0)]);
+        let [(name, Ok(contents))] = &listed[..] else {
+            panic!("{listed:?}");
+        };
+        assert_eq!(name, "album.zip");
+        assert_eq!(
+            (
+                contents.entries.len(),
+                contents.files,
+                contents.images,
+                contents.videos,
+                contents.bytes,
+                contents.unpacked
+            ),
+            (5, 4, 2, 1, 1300, 1305)
+        );
+        assert!(contents.entries[0].is_dir);
+        assert_eq!(contents.entries[2].path, "Album\\b.PNG");
+        let record = &records(root.path(), "archive_listed")[0];
+        assert_eq!(record["level"], "INFO");
+        let d = &record["data"];
+        assert_eq!(
+            (
+                &d["attempt"],
+                &d["attempts"],
+                &d["entries"],
+                &d["files"],
+                &d["bytes"],
+                &d["class"],
+                &d["headers_encrypted"]
+            ),
+            (
+                &json!(1),
+                &json!(1),
+                &json!(5),
+                &json!(4),
+                &json!(1305),
+                &serde_json::Value::Null,
+                &json!(false)
+            )
+        );
+        // Opened again: from the cache, without 7-Zip and without a second record.
+        a.command(list(root.path(), &[album])).unwrap();
+        settle(&mut a);
+        let (listed, progress) = listing_events(&events);
+        assert!(progress.is_empty());
+        assert!(matches!(&listed[..], [(_, Ok(again))] if Arc::ptr_eq(again, contents)));
+        assert_eq!(list_calls(&fake, "album.zip"), 1);
+        assert_eq!(records(root.path(), "archive_listed").len(), 1);
+    }
+
+    #[test]
+    fn encrypted_headers_are_listed_with_a_vault_password_that_extraction_then_tries_first() {
+        let root = tempfile::tempdir().unwrap();
+        let fake = FakeArchiver::default();
+        fake.encrypt("headers.7z", "pw-right", true);
+        write_vault(root.path(), &["pw-wrong", "pw-right"]);
+        let (mut a, events) = archive_actor(root.path(), &fake);
+        let config = archive_config(root.path(), &["headers.7z"]);
+        let found = scanned_archives(&mut a, &events, root.path());
+        a.command(list(root.path(), &[&found["headers.7z"]]))
+            .unwrap();
+        settle(&mut a);
+        let (listed, _) = listing_events(&events);
+        let [(_, Ok(contents))] = &listed[..] else {
+            panic!("{listed:?}");
+        };
+        assert!(contents.entries[0].encrypted);
+        assert_eq!(
+            fake.calls(),
+            [
+                "list headers.7z",
+                "list headers.7z with pw-wrong",
+                "list headers.7z with pw-right"
+            ]
+        );
+        let d = &records(root.path(), "archive_listed")[0]["data"];
+        assert_eq!(
+            (
+                &d["attempt"],
+                &d["attempts"],
+                &d["headers_encrypted"],
+                &d["remembered"]
+            ),
+            (&json!(3), &json!(3), &json!(true), &json!(true))
+        );
+        // Extraction starts with the password that listed it: no attempt is repeated.
+        let archived = root.path().join("archived-originals");
+        a.command(Command::ExtractArchives {
+            config,
+            setup: ArchiveSetup {
+                archived_originals: archived,
+                start_after_extract: false,
+            },
+        })
+        .unwrap();
+        run_until_settled(&mut a);
+        let calls: Vec<_> = fake
+            .calls()
+            .into_iter()
+            .filter(|c| !c.starts_with("check"))
+            .collect();
+        assert_eq!(
+            calls[3..],
+            [
+                "list headers.7z with pw-right",
+                "extract headers.7z with pw-right"
+            ]
+        );
+        let finished = &records(root.path(), "archive_extraction_finished")[0]["data"];
+        assert_eq!(
+            (&finished["attempt"], &finished["attempts"]),
+            (&json!(1), &json!(3))
+        );
+        assert!(!written(&a, root.path()).contains("pw-"));
+    }
+
+    #[test]
+    fn without_the_password_an_encrypted_archive_fails_as_password_required() {
+        let root = tempfile::tempdir().unwrap();
+        let fake = FakeArchiver::default();
+        fake.encrypt("headers.rar", "pw-right", true);
+        write_vault(root.path(), &["pw-one"]);
+        let (mut a, events) = archive_actor(root.path(), &fake);
+        archive_config(root.path(), &["headers.rar"]);
+        let found = scanned_archives(&mut a, &events, root.path());
+        a.command(list(root.path(), &[&found["headers.rar"]]))
+            .unwrap();
+        settle(&mut a);
+        let (listed, _) = listing_events(&events);
+        let [(_, Err(failure))] = &listed[..] else {
+            panic!("{listed:?}");
+        };
+        assert_eq!(failure.class, ArchiveFailure::PasswordRequired);
+        assert!(
+            failure
+                .message
+                .contains("the one vault password did not work")
+        );
+        let record = &records(root.path(), "archive_listed")[0];
+        assert_eq!(record["level"], "WARN");
+        assert_eq!(record["data"]["class"], json!("PasswordRequired"));
+        assert_eq!(record["data"]["attempt"], json!(2));
+        // Not cached: once the password is in the vault, opening the row again lists it.
+        write_vault(root.path(), &["pw-one", "pw-right"]);
+        a.command(list(root.path(), &[&found["headers.rar"]]))
+            .unwrap();
+        settle(&mut a);
+        let (listed, _) = listing_events(&events);
+        assert!(matches!(&listed[..], [(_, Ok(_))]), "{listed:?}");
+        let logged: String = records(root.path(), "archive_listed")
+            .iter()
+            .map(|r| r.to_string())
+            .collect();
+        assert!(!logged.contains("pw-"), "{logged}");
+    }
+
+    #[test]
+    fn list_all_runs_one_archive_at_a_time_and_stop_leaves_the_rest_unlisted() {
+        let root = tempfile::tempdir().unwrap();
+        let fake = FakeArchiver::default();
+        let (mut a, events) = archive_actor(root.path(), &fake);
+        archive_config(root.path(), &["a.zip", "b.zip", "c.zip"]);
+        let found = scanned_archives(&mut a, &events, root.path());
+        let all = [&found["a.zip"], &found["b.zip"], &found["c.zip"]];
+        a.command(list(root.path(), &all)).unwrap();
+        settle(&mut a);
+        let (listed, progress) = listing_events(&events);
+        let names: Vec<_> = listed
+            .iter()
+            .map(|(n, r)| (n.as_str(), r.is_ok()))
+            .collect();
+        assert_eq!(names, [("a.zip", true), ("b.zip", true), ("c.zip", true)]);
+        let shown: Vec<_> = progress.iter().map(|p| (p.0.as_str(), p.3)).collect();
+        assert_eq!(shown, [("a.zip", 2), ("b.zip", 1), ("c.zip", 0)]);
+
+        // Again after a change, with the first one hanging in 7-Zip: the others wait.
+        for name in ["a.zip", "b.zip", "c.zip"] {
+            fs::write(root.path().join("in").join(name), b"changed since").unwrap();
+        }
+        let found = scanned_archives(&mut a, &events, root.path());
+        fake.hang.lock().unwrap().insert("a.zip".into());
+        let all = [&found["a.zip"], &found["b.zip"], &found["c.zip"]];
+        a.command(list(root.path(), &all)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while list_calls(&fake, "a.zip") < 2 {
+            assert!(Instant::now() < deadline, "the listing did not start");
+            thread::sleep(Duration::from_millis(5));
+        }
+        a.tick().unwrap();
+        assert!(a.listing.busy());
+        assert_eq!(a.listing.queue.len(), 2);
+        // The same archives again are not queued twice.
+        a.command(list(root.path(), &all)).unwrap();
+        assert_eq!(a.listing.queue.len(), 2);
+        a.command(Command::StopListing).unwrap();
+        assert!(!a.listing.busy());
+        let (listed, _) = listing_events(&events);
+        let stopped: Vec<_> = listed
+            .iter()
+            .map(|(n, r)| (n.as_str(), r.as_ref().err().map(|f| f.class)))
+            .collect();
+        assert_eq!(
+            stopped,
+            [
+                ("a.zip", Some(ArchiveFailure::Stopped)),
+                ("b.zip", Some(ArchiveFailure::Stopped)),
+                ("c.zip", Some(ArchiveFailure::Stopped)),
+            ]
+        );
+        assert_eq!(
+            (list_calls(&fake, "b.zip"), list_calls(&fake, "c.zip")),
+            (1, 1)
+        );
+        let last = records(root.path(), "archive_listed").pop().unwrap();
+        assert_eq!(last["data"]["class"], json!("Stopped"));
+        assert_eq!(last["level"], "INFO");
+    }
+
+    #[test]
+    fn a_scan_or_a_queue_stops_the_listing_and_an_open_queue_refuses_one() {
+        let root = tempfile::tempdir().unwrap();
+        let fake = FakeArchiver::default();
+        fake.hang.lock().unwrap().insert("a.zip".into());
+        let (mut a, events) = archive_actor(root.path(), &fake);
+        archive_config(root.path(), &["a.zip", "b.zip"]);
+        let found = scanned_archives(&mut a, &events, root.path());
+        a.command(list(root.path(), &[&found["a.zip"], &found["b.zip"]]))
+            .unwrap();
+        // A new scan kills the listing and drops the archive waiting.
+        a.command(Command::ScanInput(root.path().join("in")))
+            .unwrap();
+        assert!(!a.listing.busy());
+        let (listed, _) = listing_events(&events);
+        assert_eq!(listed.len(), 2);
+        assert!(listed.iter().all(|(_, r)| {
+            r.as_ref()
+                .is_err_and(|f| f.class == ArchiveFailure::Stopped)
+        }));
+        // A Ready queue refuses a listing, which runs nothing.
+        fs::create_dir(root.path().join("queue")).unwrap();
+        a.session = Some(planned(&root.path().join("queue")));
+        assert_eq!(session(&a).state, BatchState::Ready);
+        a.command(list(root.path(), &[&found["b.zip"]])).unwrap();
+        let events: Vec<_> = events.try_iter().collect();
+        assert!(events.iter().any(|e| matches!(
+            e,
+            Event::Error(text) if text.contains("Close the current queue before listing archives")
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            Event::ArchiveListed { result: Err(f), .. } if f.class == ArchiveFailure::Stopped
+        )));
+        assert!(!a.listing.busy());
+        assert_eq!(list_calls(&fake, "b.zip"), 0);
+    }
+
+    #[test]
+    fn a_rescan_keeps_the_cached_result_of_an_unchanged_archive_only() {
+        let root = tempfile::tempdir().unwrap();
+        let fake = FakeArchiver::default();
+        let (mut a, events) = archive_actor(root.path(), &fake);
+        archive_config(root.path(), &["kept.zip", "changed.zip"]);
+        let found = scanned_archives(&mut a, &events, root.path());
+        a.command(list(
+            root.path(),
+            &[&found["kept.zip"], &found["changed.zip"]],
+        ))
+        .unwrap();
+        settle(&mut a);
+        let _ = listing_events(&events);
+        fs::write(root.path().join("in/changed.zip"), b"a longer archive now").unwrap();
+        a.command(Command::ScanInput(root.path().join("in")))
+            .unwrap();
+        let events_after: Vec<_> = events.try_iter().collect();
+        // The scan first, then the result that is still valid.
+        assert!(matches!(events_after[0], Event::InputScanned { .. }));
+        let resent: Vec<_> = events_after
+            .iter()
+            .filter_map(|e| match e {
+                Event::ArchiveListed {
+                    archive,
+                    result: Ok(_),
+                } => Some(filename(archive)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(resent, ["kept.zip"]);
+        a.command(list(
+            root.path(),
+            &[&found["kept.zip"], &found["changed.zip"]],
+        ))
+        .unwrap();
+        settle(&mut a);
+        assert_eq!(
+            (
+                list_calls(&fake, "kept.zip"),
+                list_calls(&fake, "changed.zip")
+            ),
+            (1, 2)
+        );
+    }
+
+    #[test]
+    fn a_compressed_tar_is_reported_as_not_listable_without_running_7zip() {
+        let root = tempfile::tempdir().unwrap();
+        let fake = FakeArchiver::default();
+        let (mut a, events) = archive_actor(root.path(), &fake);
+        archive_config(root.path(), &["photos.tar.gz", "set.part2.rar"]);
+        let found = scanned_archives(&mut a, &events, root.path());
+        a.command(list(
+            root.path(),
+            &[&found["photos.tar.gz"], &found["set.part2.rar"]],
+        ))
+        .unwrap();
+        settle(&mut a);
+        let (listed, _) = listing_events(&events);
+        let failures: Vec<_> = listed
+            .iter()
+            .map(|(n, r)| {
+                let f = r.as_ref().unwrap_err();
+                (n.as_str(), f.class, f.message.clone())
+            })
+            .collect();
+        assert_eq!(
+            failures,
+            [
+                (
+                    "photos.tar.gz",
+                    ArchiveFailure::Other,
+                    contents::INNER_TAR.to_owned()
+                ),
+                (
+                    "set.part2.rar",
+                    ArchiveFailure::Corrupt,
+                    "The first volume set.part1.rar of this multi-volume archive is missing."
+                        .to_owned()
+                ),
+            ]
+        );
+        assert!(fake.calls().iter().all(|c| !c.starts_with("list")));
     }
 }

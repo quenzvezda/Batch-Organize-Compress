@@ -413,6 +413,17 @@ pub fn capture(
     input: Option<&[u8]>,
     timeout: std::time::Duration,
 ) -> Result<Captured> {
+    capture_until(command, input, timeout, &AtomicBool::new(false))
+}
+
+/// `capture` that also ends when `stop` is set: the process is killed and reaped, and the
+/// run is reported as an error, as for a timeout.
+pub fn capture_until(
+    command: &mut Command,
+    input: Option<&[u8]>,
+    timeout: std::time::Duration,
+    stop: &AtomicBool,
+) -> Result<Captured> {
     command
         .stdin(if input.is_some() {
             Stdio::piped()
@@ -445,6 +456,11 @@ pub fn capture(
     let status = loop {
         if let Some(status) = child.try_wait()? {
             break status;
+        }
+        if stop.load(Ordering::Relaxed) {
+            let _ = child.kill();
+            let _ = child.wait();
+            anyhow::bail!("{program} was stopped");
         }
         if started.elapsed() > timeout {
             let _ = child.kill();

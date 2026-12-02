@@ -119,6 +119,14 @@ fn decode_png(bytes: &[u8]) -> Option<image::RgbaImage> {
 /// Windows `/t` above 0 implies `/f`, so this warning is shown wherever shutdown is offered.
 const FORCE_CLOSE_WARNING: &str = "Windows force-closes other open apps when the delay ends, so unsaved work in them can be lost.";
 
+/// A button of the inventory's archive banner.
+#[derive(Clone, Copy)]
+enum BannerClick {
+    Extract,
+    ListAll,
+    StopListing,
+}
+
 /// Which list **Move to Archived originals** was clicked for: the Input inventory (the
 /// engine scans Input again) or the files the open queue left out (`Session::skipped`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -768,6 +776,21 @@ impl App {
         self.inventory = None;
         self.send(Command::ScanInput(self.config().input));
     }
+    /// Ask the engine to list these archives of the inventory. Not through `send`: nothing
+    /// waits for it (`Event::Handled` does not count it), so the inventory stays usable.
+    fn list_archives(&mut self, archives: Vec<PathBuf>) {
+        if archives.is_empty() {
+            return;
+        }
+        let command = Command::ListArchives {
+            archives,
+            sevenzip: self.sevenzip.trim().into(),
+            vault: self.vault.trim().into(),
+        };
+        if let Err(error) = self.engine.commands.send(command) {
+            self.notice = Some((error.to_string(), true));
+        }
+    }
     fn extract_archives(&mut self) {
         self.remembered.commit(self.setup(), Instant::now());
         self.send(Command::ExtractArchives {
@@ -981,9 +1004,19 @@ impl App {
                 Event::MoveFinished { .. } => self.moving = None,
                 Event::InputScanned { inventory, prompt } => {
                     self.archive_prompt = prompt && inventory.archive_sets > 0;
-                    // Built once per scan; its folders start closed.
+                    // Built once per scan; its folders start closed. Archives listed before
+                    // and unchanged follow as `ArchiveListed`.
                     self.inventory_tree = inventory_tree::Tree::new(&inventory);
                     self.inventory = Some((self.input.trim().to_owned(), Arc::new(inventory)));
+                }
+                Event::ArchiveListing {
+                    archive,
+                    attempt,
+                    total,
+                    ..
+                } => self.inventory_tree.listing(&archive, attempt, total),
+                Event::ArchiveListed { archive, result } => {
+                    self.inventory_tree.listed(&archive, &result);
                 }
                 Event::Snapshot(batch) => {
                     if self.batch.as_ref().is_none_or(|s| s.id != batch.id) {
@@ -2592,6 +2625,7 @@ impl App {
                 let (queued, completed, failed_count, progress) =
                     self.batch_counts_and_progress(extracting);
                 let failed_total = self.batch.as_ref().map_or(0, Session::failed);
+                let in_archives = self.inventory_tree.in_archives();
 
                 ui.spacing_mut().item_spacing = Vec2::ZERO;
 
@@ -2617,16 +2651,41 @@ impl App {
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
+                                        let lang = self.ui_prefs.language;
+                                        // What the listed archives hold, beside Input's own.
+                                        let (more_bytes, more_media) = in_archives
+                                            .map(|a| {
+                                                (
+                                                    format!(
+                                                        " {}",
+                                                        i18n::in_archives(
+                                                            lang,
+                                                            &archive::size(a.bytes)
+                                                        )
+                                                    ),
+                                                    format!(
+                                                        " {}",
+                                                        i18n::in_archives(
+                                                            lang,
+                                                            &(a.images + a.videos).to_string()
+                                                        )
+                                                    ),
+                                                )
+                                            })
+                                            .unwrap_or_default();
                                         let total_bytes = inv.image_bytes + inv.video_bytes;
                                         ui.label(
-                                            RichText::new(archive::size(total_bytes))
-                                                .size(12.0)
-                                                .color(MUTED),
+                                            RichText::new(format!(
+                                                "{}{more_bytes}",
+                                                archive::size(total_bytes)
+                                            ))
+                                            .size(12.0)
+                                            .color(MUTED),
                                         );
                                         badge(
                                             ui,
                                             &format!(
-                                                "{} {} · {} {}",
+                                                "{} {} · {} {}{more_media}",
                                                 inv.images, s.tab_images, inv.videos, s.tab_videos
                                             ),
                                             BLUE,
@@ -2979,22 +3038,42 @@ impl App {
                 .inner_margin(egui::Margin::symmetric(12, 9))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
+                    let lang = self.ui_prefs.language;
+                    let list_all = self.inventory_tree.list_all();
+                    let running = list_all.is_some_and(|l| l.running);
+                    // While List all runs its progress, after it what failed; otherwise the
+                    // usual hint.
+                    let detail = match list_all {
+                        Some(l) if l.running => i18n::listing_all(lang, l.done, l.total),
+                        Some(l) => i18n::listing_failed(lang, l.need_password, l.failed)
+                            .unwrap_or_else(|| s.inv_media_inside_archives.to_owned()),
+                        None => s.inv_media_inside_archives.to_owned(),
+                    };
+                    let failed = list_all.is_some_and(|l| !l.running && l.done > 0)
+                        && detail != s.inv_media_inside_archives;
+                    let mut clicked = None;
                     ui.horizontal(|ui| {
                         ui.vertical(|ui| {
                             ui.label(
                                 RichText::new(i18n::archives_need_extract_banner(
-                                    self.ui_prefs.language,
+                                    lang,
                                     inventory.archive_sets,
                                 ))
                                 .size(12.5)
                                 .strong()
                                 .color(AMBER),
                             );
-                            ui.label(
-                                RichText::new(s.inv_media_inside_archives)
-                                    .size(11.5)
-                                    .color(MUTED),
-                            );
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                if running {
+                                    spinner(ui, true);
+                                }
+                                ui.label(RichText::new(&detail).size(11.5).color(if failed {
+                                    AMBER
+                                } else {
+                                    MUTED
+                                }));
+                            });
                         });
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui
@@ -3011,10 +3090,49 @@ impl App {
                                 )
                                 .clicked()
                             {
-                                self.extract_archives();
+                                clicked = Some(BannerClick::Extract);
+                            }
+                            if running {
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new(s.inv_listing_stop).size(12.0),
+                                        )
+                                        .min_size(Vec2::new(0.0, 28.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    clicked = Some(BannerClick::StopListing);
+                                }
+                            } else if self.inventory_tree.has_sets() {
+                                let enabled = !self.busy() && self.inventory_tree.can_list_all();
+                                if ui
+                                    .add_enabled(
+                                        enabled,
+                                        egui::Button::new(RichText::new(s.inv_list_all).size(12.0))
+                                            .min_size(Vec2::new(0.0, 28.0)),
+                                    )
+                                    .on_hover_text(s.inv_list_all_tip)
+                                    .clicked()
+                                {
+                                    clicked = Some(BannerClick::ListAll);
+                                }
                             }
                         });
                     });
+                    match clicked {
+                        Some(BannerClick::Extract) => self.extract_archives(),
+                        Some(BannerClick::ListAll) => {
+                            let archives = self.inventory_tree.start_list_all();
+                            self.list_archives(archives);
+                        }
+                        Some(BannerClick::StopListing) => {
+                            if let Err(error) = self.engine.commands.send(Command::StopListing) {
+                                self.notice = Some((error.to_string(), true));
+                            }
+                        }
+                        None => {}
+                    }
                 });
             ui.add_space(8.0);
         }
@@ -3023,7 +3141,20 @@ impl App {
             self.others_banner(ui, inventory.others.len(), &types, OthersFrom::Inventory);
             ui.add_space(8.0);
         }
-        inventory_tree::show(ui, &mut self.inventory_tree, self.ui_prefs.language);
+        let can_list = !self.busy();
+        match inventory_tree::show(
+            ui,
+            &mut self.inventory_tree,
+            self.ui_prefs.language,
+            can_list,
+        ) {
+            Some(inventory_tree::Action::List(archive)) => self.list_archives(vec![archive]),
+            Some(inventory_tree::Action::ManagePasswords) => self
+                .settings_modal
+                .open_tab(settings_modal::SettingsTab::Archives),
+            Some(inventory_tree::Action::SetUpTools) => self.open_tools("archive_listing"),
+            None => {}
+        }
     }
 
     /// The files a converting batch leaves out, by count and type, with **Move to Archived

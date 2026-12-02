@@ -70,6 +70,17 @@ pub(super) struct Strings {
     pub inv_others_detail: &'static str,
     pub inv_others_confirm: &'static str,
     pub inv_others_cancel: &'static str,
+    pub inv_list_all: &'static str,
+    pub inv_list_all_tip: &'static str,
+    pub inv_listing_stop: &'static str,
+    pub arc_waiting: &'static str,
+    pub arc_password_required: &'static str,
+    pub arc_manage_passwords: &'static str,
+    pub arc_corrupt: &'static str,
+    pub arc_tool_missing: &'static str,
+    pub arc_not_listed: &'static str,
+    pub arc_inner_tar: &'static str,
+    pub arc_encrypted_tip: &'static str,
     pub move_title: &'static str,
     pub move_stop: &'static str,
     pub move_stopping: &'static str,
@@ -311,6 +322,17 @@ pub(super) const EN: Strings = Strings {
     inv_others_detail: "They stay in Input unless you move them. Nothing in Archived originals is replaced.",
     inv_others_confirm: "Move files",
     inv_others_cancel: "Cancel",
+    inv_list_all: "List all archives",
+    inv_list_all_tip: "Show what each archive holds without extracting it. 7-Zip lists one archive at a time; encrypted archives try the vault passwords.",
+    inv_listing_stop: "Stop",
+    arc_waiting: "Waiting",
+    arc_password_required: "Password required",
+    arc_manage_passwords: "Manage passwords",
+    arc_corrupt: "Corrupt or unsupported",
+    arc_tool_missing: "7-Zip not set up",
+    arc_not_listed: "Could not be listed",
+    arc_inner_tar: "Holds a .tar — its files appear after extraction",
+    arc_encrypted_tip: "Encrypted in the archive",
     move_title: "Moving files to Archived originals",
     move_stop: "Stop",
     move_stopping: "Stopping…",
@@ -549,6 +571,17 @@ pub(super) const ID: Strings = Strings {
     inv_others_detail: "File tetap di Input kecuali Anda memindahkannya. Tidak ada file di Archived originals yang ditimpa.",
     inv_others_confirm: "Pindahkan file",
     inv_others_cancel: "Batal",
+    inv_list_all: "Lihat isi semua arsip",
+    inv_list_all_tip: "Tampilkan isi tiap arsip tanpa mengekstraknya. 7-Zip membaca satu arsip demi satu; arsip terenkripsi dicoba dengan password di vault.",
+    inv_listing_stop: "Hentikan",
+    arc_waiting: "Menunggu",
+    arc_password_required: "Perlu password",
+    arc_manage_passwords: "Kelola password",
+    arc_corrupt: "Rusak atau tidak didukung",
+    arc_tool_missing: "7-Zip belum disiapkan",
+    arc_not_listed: "Isinya tidak bisa dibaca",
+    arc_inner_tar: "Berisi .tar — isinya tampil setelah diekstrak",
+    arc_encrypted_tip: "Terenkripsi di dalam arsip",
     move_title: "Memindahkan file ke Archived originals",
     move_stop: "Hentikan",
     move_stopping: "Menghentikan…",
@@ -921,6 +954,91 @@ pub(super) fn folder_counts(
     parts.join(" · ")
 }
 
+/// `Listing… (attempt 2 of 7)` on an archive's row while 7-Zip lists it; the attempt only
+/// when there are several (none first, then each vault password).
+pub(super) fn archive_listing(lang: Language, attempt: usize, total: usize) -> String {
+    match (lang, total > 1) {
+        (Language::En, true) => format!("Listing… (attempt {attempt} of {total})"),
+        (Language::En, false) => "Listing…".into(),
+        (Language::Id, true) => format!("Membaca isi… (percobaan {attempt} dari {total})"),
+        (Language::Id, false) => "Membaca isi…".into(),
+    }
+}
+
+/// What a listed archive holds: `48 images · 2 videos · 311.0 MB unpacked`.
+pub(super) fn archive_summary(
+    lang: Language,
+    images: usize,
+    videos: usize,
+    unpacked: u64,
+) -> String {
+    let size = batch_mover::archive::size(unpacked);
+    match lang {
+        Language::En => format!(
+            "{images} image{} · {videos} video{} · {size} unpacked",
+            if images == 1 { "" } else { "s" },
+            if videos == 1 { "" } else { "s" }
+        ),
+        Language::Id => format!("{images} gambar · {videos} video · {size} setelah diekstrak"),
+    }
+}
+
+/// `(+50 in archives)` beside the inventory's counts and size, for the listed archives.
+pub(super) fn in_archives(lang: Language, what: &str) -> String {
+    match lang {
+        Language::En => format!("(+{what} in archives)"),
+        Language::Id => format!("(+{what} dalam arsip)"),
+    }
+}
+
+/// `Listing 12/30 archives` while List all archives runs.
+pub(super) fn listing_all(lang: Language, done: usize, total: usize) -> String {
+    match lang {
+        Language::En => format!(
+            "Listing {done}/{total} archive{}",
+            if total == 1 { "" } else { "s" }
+        ),
+        Language::Id => format!("Membaca isi {done}/{total} arsip"),
+    }
+}
+
+/// After List all archives: how many need a password and how many failed otherwise;
+/// `None` when all were listed.
+pub(super) fn listing_failed(lang: Language, password: usize, other: usize) -> Option<String> {
+    let password = match (lang, password) {
+        (_, 0) => None,
+        (Language::En, 1) => Some("1 archive needs a password".to_owned()),
+        (Language::En, n) => Some(format!("{n} archives need a password")),
+        (Language::Id, n) => Some(format!("{n} arsip perlu password")),
+    };
+    let other = match (lang, other, password.is_some()) {
+        (_, 0, _) => None,
+        (Language::En, n, true) => Some(format!("{n} could not be listed")),
+        (Language::En, 1, false) => Some("1 archive could not be listed".to_owned()),
+        (Language::En, n, false) => Some(format!("{n} archives could not be listed")),
+        (Language::Id, n, true) => Some(format!("{n} tidak bisa dibaca")),
+        (Language::Id, n, false) => Some(format!("{n} arsip tidak bisa dibaca")),
+    };
+    let parts: Vec<String> = password.into_iter().chain(other).collect();
+    (!parts.is_empty()).then(|| parts.join(" · "))
+}
+
+/// A later volume's row: listed with the set's first volume.
+pub(super) fn archive_volume_of(lang: Language, first: &str) -> String {
+    match lang {
+        Language::En => format!("Volume of {first}"),
+        Language::Id => format!("Volume dari {first}"),
+    }
+}
+
+/// The row of a set whose first volume is missing.
+pub(super) fn archive_first_missing(lang: Language, first: &str) -> String {
+    match lang {
+        Language::En => format!("First volume {first} is missing"),
+        Language::Id => format!("Volume pertama {first} tidak ada"),
+    }
+}
+
 /// The rest of a list shown in part.
 pub(super) fn and_more(lang: Language, n: usize) -> String {
     match lang {
@@ -1014,6 +1132,47 @@ mod tests {
         );
         assert_eq!(folder_counts(Language::En, 0, 0, 0, 0, 0), "empty");
         assert_eq!(folder_counts(Language::Id, 0, 0, 0, 0, 0), "kosong");
+    }
+
+    #[test]
+    fn archive_listing_texts_name_the_attempt_the_contents_and_the_failures() {
+        assert_eq!(
+            archive_listing(Language::En, 2, 7),
+            "Listing… (attempt 2 of 7)"
+        );
+        assert_eq!(archive_listing(Language::En, 1, 1), "Listing…");
+        assert_eq!(
+            archive_listing(Language::Id, 2, 7),
+            "Membaca isi… (percobaan 2 dari 7)"
+        );
+        assert_eq!(
+            archive_summary(Language::En, 48, 2, 311_000_000),
+            "48 images · 2 videos · 311.0 MB unpacked"
+        );
+        assert_eq!(
+            archive_summary(Language::En, 1, 1, 5),
+            "1 image · 1 video · 5 bytes unpacked"
+        );
+        assert_eq!(
+            archive_summary(Language::Id, 3, 0, 2_000),
+            "3 gambar · 0 video · 2.0 KB setelah diekstrak"
+        );
+        assert_eq!(in_archives(Language::En, "50"), "(+50 in archives)");
+        assert_eq!(listing_all(Language::En, 12, 30), "Listing 12/30 archives");
+        assert_eq!(listing_all(Language::Id, 0, 1), "Membaca isi 0/1 arsip");
+        assert_eq!(listing_failed(Language::En, 0, 0), None);
+        assert_eq!(
+            listing_failed(Language::En, 3, 1).unwrap(),
+            "3 archives need a password · 1 could not be listed"
+        );
+        assert_eq!(
+            listing_failed(Language::En, 1, 0).unwrap(),
+            "1 archive needs a password"
+        );
+        assert_eq!(
+            listing_failed(Language::Id, 0, 2).unwrap(),
+            "2 arsip tidak bisa dibaca"
+        );
     }
 
     #[test]

@@ -1196,6 +1196,9 @@ impl Archiver for PythonArchiver {
             stderr: String::new(),
         })
     }
+    fn lister(&self) -> Box<dyn archive::Lister> {
+        Box::new(PythonArchiver)
+    }
     fn extract(&mut self, _: &Path, extract: &archive::Extract) -> anyhow::Result<Conversion> {
         Conversion::start(
             Process::new("python")
@@ -1207,6 +1210,19 @@ impl Archiver for PythonArchiver {
                 .arg(extract.target)
                 .stdin(std::process::Stdio::null()),
         )
+    }
+}
+
+/// The inventory's listings, which these tests do not use.
+impl archive::Lister for PythonArchiver {
+    fn list(
+        &mut self,
+        tool: &Path,
+        archive: &Path,
+        password: Option<&archive::Secret>,
+        _: &std::sync::atomic::AtomicBool,
+    ) -> anyhow::Result<Captured> {
+        Archiver::list(self, tool, archive, password)
     }
 }
 
