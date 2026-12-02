@@ -31,13 +31,17 @@ use std::{
 pub enum Command {
     Plan(Config),
     ScanInput(PathBuf),
-    /// Move the files a converting batch would leave out (`Inventory::others`) from `input`
-    /// to Archived originals, then scan Input again. Only without an open queue, like a scan.
-    /// The files move on a thread of the engine's (`mover::Mover`): the command returns once
-    /// the move has started, `Event::MoveProgress` reports it, `Event::MoveFinished` ends it.
+    /// Move the files a converting batch leaves out to Archived originals: with `from_queue`
+    /// those the loaded queue left out (`Session::skipped`, in its Input), else those a new
+    /// scan of `input` finds (`Inventory::others`), which is scanned again afterwards. Not
+    /// while a job runs: only without a queue or with one that is Ready, Finished or Stopped
+    /// (the files are no jobs, so the plan does not change). The files move on a thread of
+    /// the engine's (`mover::Mover`): the command returns once the move has started,
+    /// `Event::MoveProgress` reports it, `Event::MoveFinished` ends it.
     ArchiveOthers {
         input: PathBuf,
         archived: PathBuf,
+        from_queue: bool,
     },
     /// Move no further file of the running `ArchiveOthers`. The file in progress is finished;
     /// the others stay in Input and are reported as kept (`mover::STOPPED`).
@@ -548,6 +552,9 @@ struct Actor {
 struct Moving {
     mover: Mover,
     sent: Option<mover::Progress>,
+    /// The session whose `skipped` files are moved (`ArchiveOthers::from_queue`); they leave
+    /// its list once moved. `None`: files of a scan, and Input is scanned again.
+    queue: Option<uuid::Uuid>,
 }
 
 fn move_progress(progress: &mover::Progress) -> Event {
@@ -2508,17 +2515,32 @@ impl Actor {
                 }
             }
             Command::Log { .. } | Command::Wake | Command::ScanInput(_) => {}
-            Command::ArchiveOthers { input, archived } => {
+            Command::ArchiveOthers {
+                input,
+                archived,
+                from_queue,
+            } => {
                 ensure!(
                     self.active.is_empty()
                         && self.session.as_ref().is_none_or(|s| matches!(
                             s.state,
-                            BatchState::Finished | BatchState::Stopped
+                            BatchState::Ready | BatchState::Finished | BatchState::Stopped
                         )),
                     "Close the current queue before moving files out of Input"
                 );
-                let moves = crate::input::others_to_archive(&input, &archived)?;
-                self.start_move(moves)?;
+                let (moves, queue) = match &self.session {
+                    Some(s) if from_queue => (
+                        crate::input::moves_to_archived(
+                            &s.config.input,
+                            &archived,
+                            &s.config.output,
+                            s.skipped_in_input(),
+                        )?,
+                        Some(s.id),
+                    ),
+                    _ => (crate::input::others_to_archive(&input, &archived)?, None),
+                };
+                self.start_move(moves, queue)?;
             }
             Command::StopMove => {
                 if let Some(moving) = &self.moving {
@@ -2806,12 +2828,13 @@ impl Actor {
     }
     /// Start moving `moves` on the mover's thread and report its first progress at once, so
     /// the GUI shows the move before the first file is done.
-    fn start_move(&mut self, moves: crate::input::Moves) -> Result<()> {
+    fn start_move(&mut self, moves: crate::input::Moves, queue: Option<uuid::Uuid>) -> Result<()> {
         self.record(
             "INFO",
             "non_media_move_started",
             None,
-            json!({"input":moves.input,"archived":moves.archived,"files":moves.files.len()}),
+            json!({"input":moves.input,"archived":moves.archived,"files":moves.files.len(),
+                "source":if queue.is_some() {"queue"} else {"scan"}}),
         )?;
         let mover = Mover::start(moves, self.wake.clone())?;
         let progress = mover.progress();
@@ -2819,6 +2842,7 @@ impl Actor {
         self.moving = Some(Moving {
             mover,
             sent: Some(progress),
+            queue,
         });
         Ok(())
     }
@@ -2839,9 +2863,10 @@ impl Actor {
         Ok(())
     }
     /// Wait for the move's thread, log what it did (`non_media_archived`), tell the GUI
-    /// (`MoveFinished`, then the notice) and scan Input again.
+    /// (`MoveFinished`, then the notice) and scan Input again, or, for the files of a queue,
+    /// take the moved ones off its `skipped` list and checkpoint that.
     fn finish_move(&mut self) -> Result<()> {
-        let Some(Moving { mover, .. }) = self.moving.take() else {
+        let Some(Moving { mover, queue, .. }) = self.moving.take() else {
             return Ok(());
         };
         let (input, archived) = (mover.input().to_owned(), mover.archived().to_owned());
@@ -2870,6 +2895,12 @@ impl Actor {
             kept: result.kept.len(),
             stopped: result.stopped,
         });
+        if let Some(s) = self.session.as_mut().filter(|s| Some(s.id) == queue) {
+            let moved: HashSet<&PathBuf> = result.moved.iter().collect();
+            s.skipped.retain(|path| !moved.contains(path));
+            self.save()?;
+            self.publish();
+        }
         let mut notice = match (result.stopped, result.moved.len()) {
             (false, 1) => "Moved 1 file to Archived originals.".to_owned(),
             (false, n) => format!("Moved {n} files to Archived originals."),
@@ -2893,11 +2924,13 @@ impl Actor {
             ));
         }
         let _ = self.send.send(Event::Notice(notice));
-        let (inventory, _) = crate::input::scan(&input)?;
-        let _ = self.send.send(Event::InputScanned {
-            inventory,
-            prompt: false,
-        });
+        if queue.is_none() {
+            let (inventory, _) = crate::input::scan(&input)?;
+            let _ = self.send.send(Event::InputScanned {
+                inventory,
+                prompt: false,
+            });
+        }
         Ok(())
     }
     /// Collect the jobs in flight that ended, and send the progress of the others.
@@ -6622,18 +6655,21 @@ mod tests {
         assert_eq!(logged.len(), 1);
         assert_eq!(logged[0]["data"]["count"], 1);
 
-        // Moving is refused while that queue is open, then works once it is closed.
+        // Moving is refused while that queue is paused, then works once it is closed.
         let archived = root.path().join("archived");
         let archive_others = Command::ArchiveOthers {
             input: input.clone(),
             archived: archived.clone(),
+            from_queue: false,
         };
+        a.session.as_mut().unwrap().state = BatchState::Paused;
         assert!(a.command(archive_others).is_err());
         a.command(Command::CloseQueue).unwrap();
         settle(&mut a);
         a.command(Command::ArchiveOthers {
             input: input.clone(),
             archived: archived.clone(),
+            from_queue: false,
         })
         .unwrap();
         // The command only starts the move; the engine collects it on a later tick.
@@ -6709,6 +6745,7 @@ mod tests {
         a.command(Command::ArchiveOthers {
             input: input.clone(),
             archived: archived.clone(),
+            from_queue: false,
         })
         .unwrap();
         // Scanning, planning, starting and a second move wait for this one.
@@ -6719,6 +6756,7 @@ mod tests {
             Command::ArchiveOthers {
                 input: input.clone(),
                 archived: archived.clone(),
+                from_queue: false,
             },
             Command::Resume,
         ];
@@ -6790,6 +6828,7 @@ mod tests {
         a.command(Command::ArchiveOthers {
             input: input.clone(),
             archived: archived.clone(),
+            from_queue: false,
         })
         .unwrap();
         a.command(Command::StopMove).unwrap();
@@ -6821,6 +6860,82 @@ mod tests {
         assert!(logged["kept"].as_array().unwrap().len() <= 50);
         // Stop without a move changes nothing.
         a.command(Command::StopMove).unwrap();
+    }
+    #[test]
+    fn a_ready_queue_moves_the_files_it_left_out_and_checkpoints_the_shorter_list() {
+        let root = tempfile::tempdir().unwrap();
+        let (mut a, events) = media_actor(root.path(), &FakeMedia::default());
+        let (input, archived) = other_files(root.path(), 3);
+        fs::write(
+            input.join("Docs/photo.gif"),
+            crate::image_convert::test_gif(1),
+        )
+        .unwrap();
+        fs::create_dir_all(root.path().join("out")).unwrap();
+        fs::create_dir_all(archived.join("Docs")).unwrap();
+        fs::write(archived.join("Docs/note 002.txt"), b"older").unwrap();
+        a.command(Command::Plan(config(root.path()))).unwrap();
+        settle(&mut a);
+        let s = a.session.as_ref().unwrap();
+        assert_eq!(
+            (s.state, s.jobs.len(), s.skipped.len()),
+            (BatchState::Ready, 1, 3)
+        );
+        // A file added to Input since the plan is not the queue's: it stays.
+        fs::write(input.join("Docs/later.txt"), b"later").unwrap();
+        let _ = events.try_iter().count();
+        a.command(Command::ArchiveOthers {
+            // Ignored: the queue's own Input is used.
+            input: root.path().join("elsewhere"),
+            archived: archived.clone(),
+            from_queue: true,
+        })
+        .unwrap();
+        settle(&mut a);
+        let s = a.session.as_ref().unwrap();
+        assert_eq!(s.state, BatchState::Ready, "the plan is unchanged");
+        assert_eq!(s.jobs.len(), 1);
+        assert_eq!(s.skipped, [PathBuf::from("Docs").join("note 002.txt")]);
+        assert_eq!(session::load(&a.checkpoint).unwrap().skipped, s.skipped);
+        assert!(archived.join("Docs/note 000.txt").is_file());
+        assert!(archived.join("Docs/note 001.txt").is_file());
+        assert_eq!(
+            fs::read(archived.join("Docs/note 002.txt")).unwrap(),
+            b"older"
+        );
+        assert!(input.join("Docs/later.txt").exists());
+        assert!(input.join("Docs/photo.gif").exists());
+        let events: Vec<_> = events.try_iter().collect();
+        assert!(events.iter().any(|e| matches!(
+            e,
+            Event::MoveFinished {
+                moved: 2,
+                kept: 1,
+                stopped: false
+            }
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            Event::Snapshot(s) if s.skipped.len() == 1
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            Event::Notice(text) if text.starts_with("Moved 2 files to Archived originals.")
+        )));
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, Event::InputScanned { .. })),
+            "the queue stays on screen"
+        );
+        assert_eq!(
+            records(root.path(), "non_media_move_started")[0]["data"]["source"],
+            "queue"
+        );
+        // The queue can start as planned.
+        a.command(Command::Resume).unwrap();
+        settle(&mut a);
+        assert_eq!(a.session.as_ref().unwrap().state, BatchState::Finished);
     }
     #[test]
     fn an_animated_gif_is_copied_unchanged_with_a_notice_and_a_log() {

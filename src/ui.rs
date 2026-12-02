@@ -118,6 +118,14 @@ fn decode_png(bytes: &[u8]) -> Option<image::RgbaImage> {
 /// Windows `/t` above 0 implies `/f`, so this warning is shown wherever shutdown is offered.
 const FORCE_CLOSE_WARNING: &str = "Windows force-closes other open apps when the delay ends, so unsaved work in them can be lost.";
 
+/// Which list **Move to Archived originals** was clicked for: the Input inventory (the
+/// engine scans Input again) or the files the open queue left out (`Session::skipped`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OthersFrom {
+    Inventory,
+    Queue,
+}
+
 /// The move to Archived originals in progress, from the engine's `Event::MoveProgress`.
 #[derive(Debug, Clone, PartialEq)]
 struct MoveCard {
@@ -338,8 +346,8 @@ pub struct App {
     prev_batch_state: Option<BatchState>,
     /// Whether this thread currently holds off Windows sleep (`power::keep_awake`).
     awake: bool,
-    /// The "move the other files to Archived originals" confirmation is open.
-    others_prompt: bool,
+    /// The "move the other files to Archived originals" confirmation is open, for this list.
+    others_prompt: Option<OthersFrom>,
     /// Files are being moved to Archived originals (`Command::ArchiveOthers`), until
     /// `Event::MoveFinished`. Scanning, starting and editing the setup wait for it.
     moving: Option<MoveCard>,
@@ -462,7 +470,7 @@ impl App {
             run_started: None,
             prev_batch_state: None,
             awake: false,
-            others_prompt: false,
+            others_prompt: None,
             moving: None,
             dropped: None,
             bundled_presets: discover_presets(&locations.presets),
@@ -2890,42 +2898,7 @@ impl App {
             ui.add_space(8.0);
         } else if self.convert && !inventory.others.is_empty() {
             let types = input::extension_counts(&inventory.others, 4);
-            egui::Frame::new()
-                .fill(BLUE.gamma_multiply(0.08))
-                .stroke(egui::Stroke::new(1.0_f32, BLUE.gamma_multiply(0.32)))
-                .corner_radius(7)
-                .inner_margin(egui::Margin::symmetric(12, 9))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.horizontal(|ui| {
-                        ui.vertical(|ui| {
-                            ui.label(
-                                RichText::new(i18n::others_left_out_banner(
-                                    self.ui_prefs.language,
-                                    inventory.others.len(),
-                                    &types,
-                                ))
-                                .size(12.5)
-                                .strong(),
-                            );
-                            ui.label(RichText::new(s.inv_others_detail).size(11.5).color(MUTED));
-                        });
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui
-                                .add_enabled(
-                                    !self.archived_originals.trim().is_empty() && !self.busy(),
-                                    egui::Button::new(
-                                        RichText::new(s.inv_others_action).size(12.0),
-                                    )
-                                    .min_size(Vec2::new(0.0, 28.0)),
-                                )
-                                .clicked()
-                            {
-                                self.others_prompt = true;
-                            }
-                        });
-                    });
-                });
+            self.others_banner(ui, inventory.others.len(), &types, OthersFrom::Inventory);
             ui.add_space(8.0);
         }
 
@@ -2948,6 +2921,63 @@ impl App {
                         });
                 }
             });
+    }
+
+    /// The files a converting batch leaves out, by count and type, with **Move to Archived
+    /// originals**, which asks first (`others_prompt`).
+    fn others_banner(&mut self, ui: &mut egui::Ui, count: usize, types: &str, from: OthersFrom) {
+        let s = i18n::tr(self.ui_prefs.language);
+        egui::Frame::new()
+            .fill(BLUE.gamma_multiply(0.08))
+            .stroke(egui::Stroke::new(1.0_f32, BLUE.gamma_multiply(0.32)))
+            .corner_radius(7)
+            .inner_margin(egui::Margin::symmetric(12, 9))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.label(
+                            RichText::new(i18n::others_left_out_banner(
+                                self.ui_prefs.language,
+                                count,
+                                types,
+                            ))
+                            .size(12.5)
+                            .strong(),
+                        );
+                        ui.label(RichText::new(s.inv_others_detail).size(11.5).color(MUTED));
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add_enabled(
+                                !self.archived_originals.trim().is_empty() && !self.busy(),
+                                egui::Button::new(RichText::new(s.inv_others_action).size(12.0))
+                                    .min_size(Vec2::new(0.0, 28.0)),
+                            )
+                            .clicked()
+                        {
+                            self.others_prompt = Some(from);
+                        }
+                    });
+                });
+            });
+    }
+
+    /// The files the open queue left out (`Session::skipped`, those in Input), when they can
+    /// still be moved: a converting queue that is Ready, Finished or Stopped with nothing
+    /// running. Planning only reports them in a notice, so this keeps the Move button within
+    /// reach once the queue has replaced the Input inventory.
+    fn queue_others(&self) -> Option<Vec<PathBuf>> {
+        let batch = self.batch.as_ref()?;
+        let state = self.shown_state()?;
+        let movable = batch.config.convert
+            && matches!(
+                state,
+                BatchState::Ready | BatchState::Finished | BatchState::Stopped
+            )
+            && self.running_jobs().is_empty();
+        let files = movable.then(|| batch.skipped_in_input())?;
+        (!files.is_empty()).then_some(files)
     }
 
     /// The move to Archived originals in progress, in place of the banner that started it:
@@ -3117,11 +3147,15 @@ impl App {
     }
 
     fn others_prompt(&mut self, ctx: &egui::Context) {
-        if !self.others_prompt {
+        let Some(from) = self.others_prompt else {
             return;
-        }
-        let Some(count) = self.inventory().map(|inventory| inventory.others.len()) else {
-            self.others_prompt = false;
+        };
+        let count = match from {
+            OthersFrom::Inventory => self.inventory().map(|inventory| inventory.others.len()),
+            OthersFrom::Queue => self.queue_others().map(|files| files.len()),
+        };
+        let Some(count) = count else {
+            self.others_prompt = None;
             return;
         };
         let s = i18n::tr(self.ui_prefs.language);
@@ -3152,13 +3186,14 @@ impl App {
                 });
             });
         if choice.is_some() || modal.should_close() {
-            self.others_prompt = false;
+            self.others_prompt = None;
         }
         if choice == Some(true) {
             self.remembered.commit(self.setup(), Instant::now());
             self.send(Command::ArchiveOthers {
                 input: self.input.trim().into(),
                 archived: archived.into(),
+                from_queue: from == OthersFrom::Queue,
             });
         }
     }
@@ -3299,6 +3334,20 @@ impl App {
     }
     /// The overview of the groups, or the files of the open group.
     fn queue(&mut self, ui: &mut egui::Ui) {
+        // In the overview, not inside a group: the files the queue left out, or their move.
+        let overview = self
+            .nav
+            .current()
+            .and_then(|key| self.overview.find(key))
+            .is_none();
+        if overview && self.moving.is_some() {
+            self.move_card(ui);
+            ui.add_space(8.0);
+        } else if let Some(files) = overview.then(|| self.queue_others()).flatten() {
+            let types = input::extension_counts(&files, 4);
+            self.others_banner(ui, files.len(), &types, OthersFrom::Queue);
+            ui.add_space(8.0);
+        }
         let s = i18n::tr(self.ui_prefs.language);
         let live = &self.progress;
         let spinning = self.spinning();
@@ -3657,7 +3706,7 @@ impl eframe::App for App {
         // field has them (checked before this frame's widgets take the key).
         let dialog = self.force_stop.is_some()
             || self.archive_prompt
-            || self.others_prompt
+            || self.others_prompt.is_some()
             || self.dropped.is_some()
             || self.vault_add.is_some()
             || self.vault_remove.is_some()

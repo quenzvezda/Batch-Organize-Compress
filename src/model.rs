@@ -411,6 +411,21 @@ impl Session {
     pub fn archives(&self) -> impl Iterator<Item = &Job> {
         self.jobs.iter().filter(|j| j.kind == Kind::Archive)
     }
+    /// The files of `skipped` that lie in Input, relative to it: those of an archive
+    /// extracted into the batch's workspace (below its folder name, `planner::plan_files`)
+    /// are left out. These are the ones the queue can move to Archived originals.
+    pub fn skipped_in_input(&self) -> Vec<PathBuf> {
+        let extracted: Vec<&Path> = self
+            .archives()
+            .filter(|j| j.state == JobState::Completed)
+            .filter_map(|j| j.output.strip_prefix(&self.config.output).ok())
+            .collect();
+        self.skipped
+            .iter()
+            .filter(|path| !extracted.iter().any(|folder| path.starts_with(folder)))
+            .cloned()
+            .collect()
+    }
     /// True while no file has been converted, copied or attempted, so the files can be
     /// planned again from scratch. Retry failed then re-extracts the failed archives and plans
     /// the whole queue anew; later, an archive extracted again only appends its own files.
@@ -570,6 +585,29 @@ mod tests {
         for name in ["desktop.ini.bak", "my thumbs.db", "DS_Store", "photo.png"] {
             assert!(!is_system_file(Path::new(name)), "{name}");
         }
+    }
+    #[test]
+    fn skipped_files_of_an_extracted_archive_are_not_in_input() {
+        let mut session: Session = serde_json::from_value(serde_json::json!({
+            "version":2,"id":uuid::Uuid::nil(),"state":"Ready",
+            "jobs":[{"id":uuid::Uuid::nil(),"input":"C:/in/set.zip","output":"C:/out/set",
+                "staging":"C:/temp/set","kind":"Archive","state":"Completed",
+                "source_size":1,"source_modified":2}],
+            "skipped":["A/notes.txt","set/readme.txt","settings.txt"],
+            "config":{"input":"C:/in","output":"C:/out","handbrake":"",
+                "preset":"","quality":85,"resolution":[2000,2000],"reorganize":false,"rename":false}}))
+        .unwrap();
+        let in_input = |s: &Session| -> Vec<String> {
+            s.skipped_in_input()
+                .iter()
+                .map(|p| p.to_string_lossy().replace('\\', "/"))
+                .collect()
+        };
+        // `settings.txt` only starts with the folder's name.
+        assert_eq!(in_input(&session), ["A/notes.txt", "settings.txt"]);
+        // Not extracted (yet): nothing of it is planned, so nothing is left out.
+        session.jobs[0].state = JobState::Pending;
+        assert_eq!(in_input(&session).len(), 3);
     }
     #[test]
     fn sessions_without_archive_fields_load_without_extraction() {

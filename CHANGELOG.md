@@ -4,6 +4,7 @@
 
 - A `.ts` file is a video only when it starts like an MPEG transport stream (sync byte 0x47 at offsets 0 and 188). A TypeScript `.ts` file is listed with the other non-media files in the Input inventory and left out of a converting batch (`non_media_left_out`) instead of failing as a HandBrake job. `m2ts` and `mts` are still recognized by their extension.
 - **Move to Archived originals** no longer freezes the window: the files move on a thread of the engine's while a card shows the file being moved, *3/120 files · 1.2 GB of 4.8 GB*, an overall bar and **Stop**. Stop finishes the file in progress and leaves the rest in Input (reported as kept, `Stopped`). Scanning, planning, starting and a second move wait until the move ends. `non_media_move_started` logs the start; `non_media_archived` now also logs `stopped`.
+- **Move to Archived originals** is also offered once a batch is planned: the queue overview shows the files the plan left out (Ready, Finished or Stopped, nothing running) with the same button and confirmation. It moves exactly those files, the plan stays as it is, and the moved files leave the queue's list in the checkpoint. `non_media_move_started` logs `source` (`scan` or `queue`).
 
 ## [0.2.3](https://github.com/quenzvezda/Batch-Organize-Compress/releases/tag/v0.2.3) — 2026-12-02
 

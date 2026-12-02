@@ -193,7 +193,8 @@ the first 50 `paths` and `truncated`: they are copied unchanged instead of conve
 (`count`, the first 50 `paths`, `truncated`, and `types`, e.g. `webp ×20, pdf ×5`) for the
 files that are neither images nor videos (system files aside) and shows the same count as a
 notice. **Move to Archived originals** in the Input inventory logs
-`non_media_move_started` (`input`, `archived`, `files`) when its thread starts, then
+`non_media_move_started` (`input`, `archived`, `files`, and `source`: `scan` from the Input
+inventory, `queue` for the files a plan left out) when its thread starts, then
 `non_media_archived` when it ends (`archived`, `moved`, the first 50 moved `paths`,
 `kept`/`kept_count` for files that stayed in Input, each with its `error`, and `stopped`
 when **Stop** ended it early; its files not attempted have the error `Stopped`), at WARN

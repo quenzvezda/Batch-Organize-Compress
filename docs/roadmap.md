@@ -7,7 +7,7 @@ Last reviewed 2026-12-02. Shipped in 0.2.3: keep the PC awake, more video format
 WMV recording dates, reporting and archiving non-media files, the size summary, WebP,
 keeping the source JPEG when re-encoding does not shrink it, and dropping a folder to set
 Input or Output. Since then (unreleased): `Move to Archived originals` runs on a worker
-thread with progress and Stop.
+thread with progress and Stop, and stays available in the queue once the batch is planned.
 
 | # | Feature | Effort | Status |
 | --- | --- | --- | --- |

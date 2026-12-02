@@ -35,10 +35,10 @@ they were moved.
 
 **The move runs on a thread of the engine's** (`mover::Mover`), so a large move across
 drives blocks neither other commands nor snapshots. `Command::ArchiveOthers` is accepted
-only without an open queue (no job in flight, no session or a Finished or Stopped one) and
-without another move; it scans Input, builds the moves (`input::others_to_archive`, which
-checks Archived originals with `paths::inspect_archived_originals` before anything moves),
-starts the thread and returns. The thread reads the sizes, then moves one file after the
+with no job in flight, no other move, and no session or one that is Ready, Finished or
+Stopped; it scans Input, builds the moves (`input::others_to_archive`, which checks Archived
+originals with `paths::inspect_archived_originals` before anything moves), starts the
+thread and returns. The thread reads the sizes, then moves one file after the
 other. Every engine tick (at most 50 ms apart, and at once when the thread ends and wakes the
 loop) sends `Event::MoveProgress` with the files handled of the total, their bytes plus what
 is copied of the current file, and that file's path, but only when something changed. When
@@ -58,6 +58,20 @@ The GUI shows the move in place of the banner that started it: the file being mo
 full path on hover), *3/120 files · 1.2 GB of 4.8 GB*, an overall bar (by bytes) and
 **Stop**. The status line says the same; scanning, starting and the setup wait until
 `MoveFinished`.
+
+**After planning.** Once a plan exists the queue replaces the Input inventory, so its
+overview (not inside a group) shows the same banner and **Move to Archived originals** for
+the files the plan left out, while the queue is Ready, Finished or Stopped, nothing runs,
+Convert is on and some are left. That list is `Session::skipped` minus the files of an
+archive extracted into the batch's workspace, which are not in Input
+(`Session::skipped_in_input`). The GUI sends `ArchiveOthers` with `from_queue`, and the engine
+moves exactly that list from the session's Input (Output is checked too, so Archived
+originals cannot lie inside it) instead of scanning: a file added to Input since the plan
+is not the queue's and stays. The skipped files are no jobs, so a Ready plan stays as it is
+and can start afterwards. When the move ends the moved files leave `Session::skipped`, the
+checkpoint is written and a snapshot sent; the notice follows, without a new scan of Input,
+so the queue stays on screen. The inventory's own banner still sends a scan-based move, also
+while a finished queue is loaded, because that inventory may be of another Input.
 
 **Media by extension, `.ts` by content.** A file is an image or a video by its extension
 (`model::media_kind`), with one exception: `.ts` is also the extension of TypeScript source,
