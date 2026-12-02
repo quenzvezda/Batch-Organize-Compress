@@ -7,6 +7,8 @@
 //! [`convert`] is a plain function: no global state, owned inputs and a `Send` result, so it
 //! can run on any worker thread. It checks `cancel` between its steps (read, decode, resize,
 //! encode, write); a step itself is not interrupted.
+#[cfg(feature = "heic")]
+mod heic;
 mod huffman;
 mod jpeg;
 
@@ -46,6 +48,9 @@ pub enum Decoder {
     JpegDecoder,
     /// The `image` crate, for PNG, GIF, BMP and WebP.
     Image,
+    /// heifer, for HEIC/HEIF (the experimental `heic` build feature, docs/heic.md).
+    #[cfg(feature = "heic")]
+    Heifer,
 }
 
 /// What the converter encodes.
@@ -271,6 +276,10 @@ pub fn probe(path: &Path) -> Result<Header> {
     let mut start = [0u8; 30];
     let n = file.read(&mut start)?;
     let start = &start[..n];
+    #[cfg(feature = "heic")]
+    if heic::is_heif(start) {
+        return heic::probe(file);
+    }
     let be32 = |b: &[u8]| u32::from_be_bytes([b[0], b[1], b[2], b[3]]);
     let le32 = |b: &[u8]| u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
     if start.len() >= 26 && start.starts_with(b"\x89PNG\r\n\x1a\n") && &start[12..16] == b"IHDR" {
@@ -413,6 +422,10 @@ fn decode(data: &[u8], path: &Path) -> Result<Decoded> {
     use image::ImageFormat;
     // Like Pillow, identify by content, not by extension: a JPEG named `.png` converts.
     let unidentified = || anyhow!("cannot identify image file '{}'", path.display());
+    #[cfg(feature = "heic")]
+    if heic::is_heif(data) {
+        return heic::decode(data);
+    }
     match image::guess_format(data).map_err(|_| unidentified())? {
         ImageFormat::Jpeg => jpeg::decode(data),
         ImageFormat::Gif if animated_gif(data) => bail!(ANIMATED_GIF),

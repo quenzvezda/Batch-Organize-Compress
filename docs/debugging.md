@@ -83,8 +83,9 @@ their `job_started` has `kind` `Image` and null `converter_pid` and `executable`
 kept), `alpha` (true when that transparency is used) and an `image` object: `format`
 (the source's container and decoded layout, e.g. `Jpeg/YCbCr`, `Png/Rgba8`, `Jpeg/CMYK`),
 `decoder` (`zune` for JPEG, `jpeg-decoder`
-for the JPEG layouts zune-jpeg gets wrong, such as components in separate scans, and
-`image` for PNG, GIF, BMP and WebP; see
+for the JPEG layouts zune-jpeg gets wrong, such as components in separate scans,
+`image` for PNG, GIF, BMP and WebP, and `heifer` for HEIC/HEIF in builds with the `heic`
+feature ([heic.md](heic.md)); see
 [image-conversion.md](image-conversion.md#jpeg-decoders-and-layouts)), `extension` (of the
 published file: `jpg`, `webp`, or a kept source's `png`/`webp`; `output` already carries
 it), `source_width`/`source_height`,

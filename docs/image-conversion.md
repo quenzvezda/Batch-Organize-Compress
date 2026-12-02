@@ -79,7 +79,8 @@ result is `Send`, so it can run on any thread.
    converts). JPEG through zune-jpeg directly, or through jpeg-decoder for the layouts
    zune-jpeg gets wrong (see [JPEG decoders and layouts](#jpeg-decoders-and-layouts)),
    PNG/GIF/BMP/WebP through `image` (WebP lossy and lossless by the pure-Rust
-   `image-webp`, with its EXIF chunk). Above
+   `image-webp`, with its EXIF chunk). HEIC/HEIF through heifer only in builds with the
+   experimental `heic` feature (see [heic.md](heic.md)). Above
    178,956,970 pixels (twice Pillow's `MAX_IMAGE_PIXELS`) the image is refused from its
    header, with Pillow's decompression-bomb message.
 3. **Convert to RGB as Pillow does, keeping alpha aside**: grey replicated, palette colours

@@ -14,24 +14,26 @@ can be moved into Input.
 
 | # | Feature | Effort | Status |
 | --- | --- | --- | --- |
-| 1 | HEIC images | Large | Needs research |
+| 1 | HEIC images | Medium (remaining) | Experimental (`heic` build feature) |
 | 2 | Drop on a specific field instead of the whole window | Small–medium | Open |
 
-## 1. HEIC images — Needs research
+## 1. HEIC images — Experimental
 
 HEIC is an image format (an HEIF container holding HEVC-compressed images, the default
-photo format of iPhones), not video. HandBrake does not read it and no mature pure-Rust
-HEVC decoder exists. Options known so far:
+photo format of iPhones), not video. Researched in [heic.md](heic.md): the pure-Rust
+decoder heifer (MIT OR Apache-2.0, no C, Rust 1.88) decodes real iPhone, Samsung, Sony and
+Xiaomi photos within 47–51 dB of Windows' own decoder, grids, rotation and 10-bit included,
+for +0.83 MiB of executable. libheif/libde265 (C, LGPL) and WIC (needs Store extensions)
+were rejected.
 
-- Bundle libheif + libde265: works offline everywhere, but adds native libraries under
-  LGPL and HEVC patent questions to the installer.
-- Windows WIC: no bundled code, but needs Microsoft's HEIF Image Extensions and HEVC Video
-  Extensions (a paid Store add-on on many PCs), so it works on some PCs and not others.
-- Leave HEIC to `Move to Archived originals` or a copy, as today.
+It is built only with `cargo build --features heic` (off by default): `.heic` and `.heif`
+then convert to JPEG like other images, upright, with EXIF Orientation 1, colours converted
+to sRGB; sequences are refused. Without the feature nothing changes.
 
-Research to do: licences and binary size of libheif/libde265 builds for Windows x64, how
-reliably WIC decodes HEIC with and without the extensions, and how iPhone HEIC features
-(grids of tiles, depth maps, Live Photo pairs with a `.mov`) affect each option.
+Before it is switched on: more real-device samples (recent iPhones, HDR, Android), the cost
+of the Display P3 → sRGB conversion (half of a 12 MP decode), EXIF blocks above 64 KB, 200 MP
+photos above the pixel limit, copying sequences unchanged, a CI job with the feature, and the
+HEVC patent question (see [heic.md](heic.md#before-shipping)).
 
 ## 2. Drop on a specific field — Open
 

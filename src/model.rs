@@ -200,6 +200,9 @@ pub fn media_kind(path: &Path) -> Option<Kind> {
     let ext = path.extension()?.to_str()?.to_ascii_lowercase();
     match ext.as_str() {
         "png" | "jpg" | "jpeg" | "bmp" | "gif" | "webp" => Some(Kind::Image),
+        // Only in builds with the experimental `heic` feature (docs/heic.md).
+        #[cfg(feature = "heic")]
+        "heic" | "heif" => Some(Kind::Image),
         // What HandBrakeCLI reads. `metadata::read` finds the recording date by content:
         // ISO BMFF (mp4 mov m4v 3gp), Matroska (mkv webm), AVI and ASF (wmv) carry one;
         // MPEG-TS (ts m2ts mts), MPEG-PS (mpg mpeg) and FLV keep none to restore.
@@ -544,6 +547,10 @@ mod tests {
         }
         for other in ["notes.txt", "Thumbs.db", "README", ".png"] {
             assert_eq!(media_kind(Path::new(other)), None, "{other}");
+        }
+        let heic = cfg!(feature = "heic").then_some(Kind::Image);
+        for photo in ["IMG_0001.HEIC", "b.heif"] {
+            assert_eq!(media_kind(Path::new(photo)), heic, "{photo}");
         }
     }
     #[test]

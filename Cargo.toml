@@ -34,12 +34,19 @@ jpeg-decoder = { version = "0.3.2", default-features = false }
 # Counts a GIF's frames without decoding them, so animated GIFs are copied instead of
 # flattened (docs/gif-conversion.md). The same crate `image` already uses.
 gif = { version = "0.14.2", default-features = false, features = ["std"] }
+# HEIC/HEIF decoding, experimental and off by default (docs/heic.md): pure Rust, decoder only
+# (no encoder, no AVIF). Build with `--features heic`.
+heifer = { version = "0.10.2", default-features = false, optional = true }
 # First-run setup downloads the pinned HandBrakeCLI (src/download.rs): HTTPS through
 # rustls with the ring provider and the webpki root store (no OpenSSL, no gzip), SHA-256
 # before anything is extracted, and a pure-Rust inflate for the zip.
 ureq = { version = "3.5", default-features = false, features = ["rustls"] }
 sha2 = "0.11"
 zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+
+[features]
+# Converts HEIC/HEIF photos to JPEG like other images (docs/heic.md). Experimental.
+heic = ["dep:heifer"]
 
 [target.'cfg(windows)'.dependencies]
 winreg = "0.56"
@@ -52,3 +59,5 @@ winresource = "0.1.34"
 [dev-dependencies]
 # Writes the palette, tRNS and eXIf fixtures of the image conversion tests.
 png = "0.18"
+# Writes the HEIC fixtures of the `heic` feature's tests (grid, 10-bit, EXIF, sequence).
+heifer = { version = "0.10.2", default-features = false, features = ["encoder"] }

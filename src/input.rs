@@ -678,7 +678,8 @@ mod tests {
         write(&input.join("A/notes.txt"), b"notes");
         write(&input.join("A/Thumbs.db"), b"db");
         write(&input.join("B/scan.PDF"), b"pdf!");
-        write(&input.join("B/raw.heic"), b"heic");
+        // Not `.heic`, which is an image in builds with the `heic` feature.
+        write(&input.join("B/raw.dng"), b"dng!");
         write(&input.join("set.zip"), b"PK");
         // TypeScript is not a video; an MPEG transport stream with the same extension is.
         write(&input.join("B/app.ts"), b"let x = 1;");
@@ -693,13 +694,13 @@ mod tests {
             .collect();
         assert_eq!(
             others,
-            ["A/notes.txt", "B/app.ts", "B/raw.heic", "B/scan.PDF"]
+            ["A/notes.txt", "B/app.ts", "B/raw.dng", "B/scan.PDF"]
         );
         assert_eq!(inventory.other_bytes, 23);
         assert_eq!(inventory.videos, 2);
         assert_eq!(
             extension_counts(&inventory.others, 5),
-            "heic ×1, pdf ×1, ts ×1, txt ×1"
+            "dng ×1, pdf ×1, ts ×1, txt ×1"
         );
     }
 
