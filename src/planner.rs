@@ -389,6 +389,8 @@ fn plan_sources(
     for (_, relative, kind, _) in &files {
         let mut relative = relative.clone();
         match kind {
+            // An image whose transparency is used becomes `.webp` once converted; only
+            // decoding shows that (engine `set_output_extension`).
             Kind::Image => relative.set_extension("jpg"),
             Kind::Video => relative.set_extension("mp4"),
             Kind::Copy | Kind::Archive => true, // Published unchanged, with its own extension.

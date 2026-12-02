@@ -2062,6 +2062,13 @@ impl Actor {
             }
             Ok(())
         });
+        // An image that keeps its transparency is published as a WebP (or as its own PNG or
+        // WebP), not under the `.jpg` the planner gave it.
+        let result = result.and_then(|()| match process.image_outcome() {
+            Some(outcome) => set_output_extension(s, index, outcome.extension),
+            None => Ok(()),
+        });
+        let job = &mut s.jobs[index];
         let restore = result.is_ok() && job.kind == Kind::Video && job.creation_time.is_some();
         job.state = match result {
             Ok(()) => JobState::Staged,
@@ -2085,6 +2092,8 @@ impl Actor {
             // Sizes and the time of each step of an image converted in the app.
             if let Some(outcome) = process.image_outcome() {
                 data["image"] = json!(outcome);
+                data["format"] = json!(outcome.output_format);
+                data["alpha"] = json!(outcome.alpha);
             }
             self.record(
                 if failed { "ERROR" } else { "INFO" },
@@ -3756,6 +3765,34 @@ fn prepare_job(job: &Job) -> Result<bool> {
     Ok(false)
 }
 
+/// Give the output of the image job at `index` the extension its staged file needs
+/// (`image_convert::Outcome::extension`). The planner names every image `.jpg`, since only
+/// decoding shows whether its transparency is used. The new name is checked as the plan
+/// checked the old one: against the outputs of the session's other jobs (case-insensitive,
+/// as Windows compares names) and against what the output folder holds now. A clash fails
+/// this job only; publication still links without overwriting anything.
+fn set_output_extension(s: &mut Session, index: usize, extension: &str) -> Result<()> {
+    let planned = &s.jobs[index].output;
+    if planned
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case(extension))
+    {
+        return Ok(());
+    }
+    let output = planned.with_extension(extension);
+    let name = output.to_string_lossy().to_lowercase();
+    ensure!(
+        !s.jobs.iter().enumerate().any(|(other, job)| other != index
+            && job.kind != Kind::Archive
+            && job.output.to_string_lossy().to_lowercase() == name),
+        "Output name collision: {} keeps its transparency as .{extension}, but another file is published under that name. Rename one of them and scan again.",
+        paths::display(&output)
+    );
+    paths::check_destination(&s.config.output, &output)?;
+    s.jobs[index].output = output;
+    Ok(())
+}
+
 /// Give the staged file the source's modified time. Publishing hard-links the same file,
 /// so the output carries that time from its first appearance.
 fn keep_modified_time(job: &Job) -> Result<()> {
@@ -5260,9 +5297,161 @@ mod tests {
         assert_eq!(image["source_width"], 300);
         assert_eq!(image["format"], "Png/Rgb8");
         assert_eq!(image["decoder"], "image");
+        assert_eq!(image["extension"], "jpg");
+        assert_eq!(
+            (&staged[0]["data"]["format"], &staged[0]["data"]["alpha"]),
+            (&json!("jpeg"), &json!(false))
+        );
         for step in ["read_ms", "decode_ms", "resize_ms", "encode_ms", "write_ms"] {
             assert!(image[step].as_f64().is_some(), "{step}");
         }
+    }
+    /// `Album/a.png` (300×200, transparent on its right half) and `Album/b.png` (opaque),
+    /// planned with Rename at 100 px, so both are resized and `a` is always a WebP encode.
+    fn transparent_album(root: &std::path::Path) -> Config {
+        let album = root.join("in").join("Album");
+        fs::create_dir_all(&album).unwrap();
+        fs::create_dir_all(root.join("out")).unwrap();
+        image::RgbaImage::from_fn(300, 200, |x, _| {
+            image::Rgba(if x < 150 {
+                [200, 40, 40, 255]
+            } else {
+                [0, 0, 0, 0]
+            })
+        })
+        .save(album.join("a.png"))
+        .unwrap();
+        image::RgbImage::from_fn(300, 200, |x, y| image::Rgb([x as u8, y as u8, 80]))
+            .save(album.join("b.png"))
+            .unwrap();
+        Config {
+            resolution: [100, 100],
+            rename: true,
+            ..config(root)
+        }
+    }
+    #[test]
+    fn a_planned_jpg_with_transparency_is_published_as_webp() {
+        let root = tempfile::tempdir().unwrap();
+        let (mut a, _events) = media_actor(root.path(), &FakeMedia::default());
+        a.command(Command::Plan(transparent_album(root.path())))
+            .unwrap();
+        let out = session(&a).config.output.join("Album");
+        let planned: Vec<_> = session(&a).jobs.iter().map(|j| j.output.clone()).collect();
+        assert_eq!(planned, [out.join("Album 1.jpg"), out.join("Album 2.jpg")]);
+        a.command(Command::Resume).unwrap();
+        settle(&mut a);
+        let s = session(&a);
+        assert_eq!(
+            (s.state, s.completed(), s.failed()),
+            (BatchState::Finished, 2, 0)
+        );
+        // The transparent image keeps its number and changes only its extension.
+        let outputs: Vec<_> = s.jobs.iter().map(|j| j.output.clone()).collect();
+        assert_eq!(outputs, [out.join("Album 1.webp"), out.join("Album 2.jpg")]);
+        assert!(!out.join("Album 1.jpg").exists());
+        let webp = fs::read(out.join("Album 1.webp")).unwrap();
+        assert_eq!(
+            image::guess_format(&webp).unwrap(),
+            image::ImageFormat::WebP
+        );
+        let decoded = image::load_from_memory(&webp).unwrap().into_rgba8();
+        assert_eq!(decoded.dimensions(), (100, 67));
+        assert_eq!(decoded.get_pixel(5, 30), &image::Rgba([200, 40, 40, 255]));
+        assert_eq!(decoded.get_pixel(95, 30)[3], 0);
+        // Sizes come from the published files.
+        let published: Vec<u64> = s
+            .jobs
+            .iter()
+            .map(|j| fs::metadata(&j.output).unwrap().len())
+            .collect();
+        let sizes: Vec<u64> = s.jobs.iter().map(|j| j.output_size.unwrap()).collect();
+        assert_eq!(sizes, published);
+        assert_eq!(s.sizes().unwrap().output, published.iter().sum::<u64>());
+        let staged = records(root.path(), "conversion_staged");
+        let logged: Vec<_> = staged
+            .iter()
+            .map(|r| {
+                let data = &r["data"];
+                (
+                    data["format"].clone(),
+                    data["alpha"].clone(),
+                    data["image"]["extension"].clone(),
+                    data["output"].as_str().unwrap().to_owned(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            logged,
+            [
+                (
+                    json!("webp"),
+                    json!(true),
+                    json!("webp"),
+                    out.join("Album 1.webp").to_string_lossy().into_owned()
+                ),
+                (
+                    json!("jpeg"),
+                    json!(false),
+                    json!("jpg"),
+                    out.join("Album 2.jpg").to_string_lossy().into_owned()
+                ),
+            ]
+        );
+        // The group preview lists both extensions.
+        let overview = crate::groups::Overview::new(s);
+        assert_eq!(overview.groups[0].preview, "→ Album 1..2 (.webp, .jpg)");
+    }
+    #[test]
+    fn a_taken_webp_name_fails_only_the_transparent_image() {
+        let root = tempfile::tempdir().unwrap();
+        let (mut a, _events) = media_actor(root.path(), &FakeMedia::default());
+        a.command(Command::Plan(transparent_album(root.path())))
+            .unwrap();
+        // Arrives after the scan; the plan checked only the `.jpg` names anyway.
+        let taken = session(&a).config.output.join("Album").join("Album 1.webp");
+        fs::create_dir_all(taken.parent().unwrap()).unwrap();
+        fs::write(&taken, b"existing").unwrap();
+        a.command(Command::Resume).unwrap();
+        settle(&mut a);
+        let s = session(&a);
+        assert_eq!(
+            (s.state, s.completed(), s.failed()),
+            (BatchState::Finished, 1, 1)
+        );
+        let message = failure_message(&s.jobs[0]);
+        assert!(message.contains("already exists"), "{message}");
+        assert!(s.jobs[0].output.ends_with("Album 1.jpg"));
+        assert!(!s.jobs[0].staging.exists());
+        assert_eq!(fs::read(&taken).unwrap(), b"existing");
+        assert!(!taken.with_extension("jpg").exists());
+        assert!(s.jobs[1].output.is_file());
+        assert_eq!(records(root.path(), "conversion_failed").len(), 1);
+
+        // Without Rename, an animated WebP copy can hold the name the image would take.
+        let other = tempfile::tempdir().unwrap();
+        let (mut a, _events) = media_actor(other.path(), &FakeMedia::default());
+        let config = transparent_album(other.path());
+        let album = config.input.join("Album");
+        fs::remove_file(album.join("b.png")).unwrap();
+        let mut animated = b"RIFF\x16\0\0\0WEBPVP8X\x0a\0\0\0".to_vec();
+        animated.extend_from_slice(&[0x12, 0, 0, 0, 23, 0, 0, 15, 0, 0]);
+        fs::write(album.join("a.webp"), &animated).unwrap();
+        a.command(Command::Plan(Config {
+            rename: false,
+            ..config
+        }))
+        .unwrap();
+        a.command(Command::Resume).unwrap();
+        settle(&mut a);
+        let s = session(&a);
+        assert_eq!((s.completed(), s.failed()), (1, 1));
+        let image = s.jobs.iter().find(|j| j.kind == Kind::Image).unwrap();
+        let message = failure_message(image);
+        assert!(message.contains("Output name collision"), "{message}");
+        let out = s.config.output.join("Album");
+        assert_eq!(fs::read(out.join("a.webp")).unwrap(), animated);
+        assert!(!out.join("a.jpg").exists());
     }
     #[test]
     fn pause_waits_for_an_image_and_force_stop_requeues_it() {

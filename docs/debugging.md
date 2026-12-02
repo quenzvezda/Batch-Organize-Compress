@@ -79,16 +79,23 @@ waiting for the disk again.
 
 Images are converted inside the app on a worker thread (no Python or other process), so
 their `job_started` has `kind` `Image` and null `converter_pid` and `executable`.
-`conversion_staged` carries an `image` object: `format` (container and decoded layout,
-e.g. `Jpeg/YCbCr`, `Png/Rgba8`, `Jpeg/CMYK`), `decoder` (`zune` for JPEG, `jpeg-decoder`
+`conversion_staged` carries `format` (`jpeg`, or `webp` for an image whose transparency is
+kept), `alpha` (true when that transparency is used) and an `image` object: `format`
+(the source's container and decoded layout, e.g. `Jpeg/YCbCr`, `Png/Rgba8`, `Jpeg/CMYK`),
+`decoder` (`zune` for JPEG, `jpeg-decoder`
 for the JPEG layouts zune-jpeg gets wrong, such as components in separate scans, and
-`image` for PNG, GIF and BMP; see
-[image-conversion.md](image-conversion.md#jpeg-decoders-and-layouts)), `source_width`/`source_height`,
-`width`/`height`, `bytes`, `exif_bytes`, `huffman_optimized` (false means the standard
+`image` for PNG, GIF, BMP and WebP; see
+[image-conversion.md](image-conversion.md#jpeg-decoders-and-layouts)), `extension` (of the
+published file: `jpg`, `webp`, or a kept source's `png`/`webp`; `output` already carries
+it), `source_width`/`source_height`,
+`width`/`height`, `bytes`, `kept_original`, `encoded_bytes`, `exif_bytes`, `huffman_optimized` (false means the standard
 Huffman tables were kept; expected never), and the step times `read_ms`, `decode_ms`,
 `resize_ms`, `encode_ms` and `write_ms`. A failed image logs `conversion_failed` with the
 message in `state` (e.g. `cannot identify image file '…'`, `image file is truncated (…)`,
-`unsupported JPEG (arithmetic coding), …`) and no `image` object. Force stop during an image logs
+`unsupported JPEG (arithmetic coding), …`) and no `image` object, except when the
+conversion succeeded but its `.webp` (or kept `.png`) name was taken (`Output name
+collision: …`, `Output destination already exists …`; see
+[image-conversion.md](image-conversion.md#transparency-and-the-webp-output)). Force stop during an image logs
 `converter_stop_requested` and `converter_reaped` with a null PID once the current step
 ended, then `partial_removed_requeued`. Filter with `-Event 'conversion_*' -Json`; see
 [image-conversion.md](image-conversion.md) for the steps and messages. Converter progress output is not dumped on every

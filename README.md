@@ -10,7 +10,7 @@ Batch Mover is a native Windows desktop app for organizing, renaming, and conver
 ## Features
 
 - **Organize and rename** — Flatten nested folders within each top-level folder and number files in natural sort order.
-- **Convert or copy** — Resize images to JPEG, encode videos to MP4 with a HandBrake preset, or copy files in their original formats.
+- **Convert or copy** — Resize images to JPEG (lossless WebP when their transparency is used), encode videos to MP4 with a HandBrake preset, or copy files in their original formats.
 - **Extract archives** — Handle ZIP, 7z, RAR, TAR, compressed TAR, and multi-volume sets. Use the local password vault for encrypted archives.
 - **Resume interrupted work** — Pause after active jobs finish, stop and requeue active work, restore a saved queue, or retry failures.
 - **Review progress** — Browse jobs by folder, see video encoding progress, and optionally play a sound or schedule a shutdown when finished.

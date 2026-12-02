@@ -3,7 +3,9 @@
 Images are converted inside the app by `src/image_convert.rs`. It replaced the
 Pillow worker (`workers/pillow_worker.py`, removed), so the Rust app no longer needs
 Python at runtime. This page records the research behind the choice, how the converter
-matches Pillow and where it deliberately differs.
+matches Pillow and where it deliberately differs. Images whose transparency is used are
+the one planned departure from the Pillow output: they become lossless WebP with their
+alpha (see [Transparency and the WebP output](#transparency-and-the-webp-output)).
 
 ## What the Pillow worker did
 
@@ -80,31 +82,40 @@ result is `Send`, so it can run on any thread.
    `image-webp`, with its EXIF chunk). Above
    178,956,970 pixels (twice Pillow's `MAX_IMAGE_PIXELS`) the image is refused from its
    header, with Pillow's decompression-bomb message.
-3. **Convert to RGB as Pillow does**: alpha dropped (an RGBA buffer is kept as it is; its
-   fourth byte is never read), grey replicated, palette colours used even for transparent
-   entries, 16-bit RGB(A) by its high byte, CMYK/YCCK converted by zune-jpeg (or by
-   Pillow's `cmyk2rgb` after jpeg-decoder), a still GIF's one frame. An animated GIF is
+3. **Convert to RGB as Pillow does, keeping alpha aside**: grey replicated, palette colours
+   used even for transparent entries, 16-bit RGB(A) by its high byte, CMYK/YCCK converted
+   by zune-jpeg (or by Pillow's `cmyk2rgb` after jpeg-decoder), a still GIF's one frame.
+   Pixels stay four bytes wide to the end; the fourth byte holds the source's alpha (an
+   RGBA buffer is kept as it is; LA, 16-bit RGBA and LA by the high byte) and 255 for a
+   source without one. Then `alpha_used` decides the output: an image with at least one
+   pixel below 255 and at least one above 0 keeps its transparency as a WebP (steps 4–6
+   below differ for it, see [Transparency and the WebP output](#transparency-and-the-webp-output)).
+   Every other image is a JPEG and drops alpha as Pillow's `convert("RGB")` did: the fourth
+   byte is never read, never composited on a background. An animated GIF is
    refused, since a JPEG would keep only its first frame; a scan copies `.gif` files like
    it unchanged (see [gif-conversion.md](gif-conversion.md)). An animated WebP (its `VP8X`
    header sets the Animation flag) is refused and copied by a scan the same way
-   (`ANIMATED_WEBP`, `is_animated_webp`). Pixels stay four bytes wide
-   (RGBX) to the end.
+   (`ANIMATED_WEBP`, `is_animated_webp`).
 4. **Resize** with Pillow 10.3 `thumbnail` semantics: its size rounding, `reduce()` by the
    integer factor that keeps at least twice the target (Reduce.c's fixed-point rounding),
    then Catmull-Rom (Pillow's bicubic, a = −0.5) from the matching fractional box, with
-   fast_image_resize and alpha handling off.
+   fast_image_resize and alpha handling off (for a WebP, on premultiplied colours).
 5. **Encode** with jpeg-encoder: libjpeg's quantization tables scaled by quality, 4:2:0
    with averaged chroma at every quality, baseline, one interleaved scan, the EXIF block
    as APP1 (Pillow's limit of 65533 bytes applies). The Huffman tables are then optimized
-   losslessly (below).
+   losslessly (below). An image with used transparency is encoded as lossless WebP
+   instead.
 6. **Keep the source when it is not worth it.** If the source is a JPEG in YCbCr, RGB or
    greyscale, needed no resize, and the encode is at least as large as the source, the
    source bytes are written instead (`Outcome::kept_original`). A second lossy generation
    that does not even save space only loses quality, which mostly happens to JPEGs that are
    already small or saved below the chosen quality. The source bytes are still in memory
    from step 1, so this costs no extra read or write: the encode is simply discarded. CMYK
-   and YCCK JPEGs, PNG, GIF, BMP and WebP are always converted.
+   and YCCK JPEGs, GIF and BMP are always converted, and PNG and WebP too unless their
+   transparency is used (then the same rule applies to their WebP encode).
 7. **Write** the staging file (`create_new`, so nothing is overwritten) and `sync_all` it.
+   `Outcome::extension` says which extension it needs: `jpg`, `webp`, or for a kept
+   source its own (`jpg`, `png` or `webp`, from its content).
 
 `cancel` is checked between these steps; a step is not interrupted. A stop or an error
 leaves no output file.
@@ -145,7 +156,9 @@ decompression-bomb message, `EXIF data is too long`. An animated GIF fails with
 fails with `unsupported JPEG (arithmetic coding|hierarchical mode|<n>-bit samples), …`. As with Pillow, a JPEG with stray
 bytes, an unexpected marker or junk after its end converts, while one whose data ends
 early fails; a PNG without its IEND chunk converts (the chunk is added). A panic inside a
-decoder fails that image only ("The image decoder failed unexpectedly: …").
+decoder fails that image only ("The image decoder failed unexpectedly: …"). An image that
+keeps its transparency and would be wider or taller than 16384 pixels after the resize
+fails with `A WebP holds at most 16384×16384 pixels; …` (the WebP format's limit).
 
 ### Deliberate differences from the Pillow worker
 
@@ -157,14 +170,111 @@ decoder fails that image only ("The image decoder failed unexpectedly: …").
   [gif-conversion.md](gif-conversion.md).
 - Formats are limited to the accepted extensions' formats: a TIFF renamed to `.png`
   fails, which Pillow would have converted.
+- **Transparency** that is used is kept in a lossless WebP instead of being dropped (see
+  [Transparency and the WebP output](#transparency-and-the-webp-output)). An alpha channel
+  that is opaque everywhere, or transparent everywhere, is dropped as before.
 - **WebP** was not accepted by the Pillow worker's extension list. It converts like PNG:
-  transparency is dropped and the colour under transparent pixels stays.
+  a WebP without used transparency becomes a JPEG.
 - Arithmetic-coded JPEGs fail ("unsupported JPEG (arithmetic coding)"); Pillow converts
   them. 12-bit JPEGs fail in both.
 - With several EXIF APP1 segments the last one before the image data is kept; Pillow
   keeps the first.
 - Pixel values differ from Pillow's within JPEG noise (different DCT and resampler
   implementations): PSNR 42–68 dB on the samples.
+
+## Transparency and the WebP output
+
+Until 0.2.3 every image became JPEG, so the transparency of PNG, WebP, GIF and BMP images
+was dropped, as the Pillow worker dropped it. Now an image whose transparency is used keeps
+it, in a lossless WebP with alpha (phase 1 of the roadmap item; a lossy phase may follow).
+
+**Which images.** After decoding, `alpha_used` checks the alpha of every pixel: at least one
+below 255 and at least one above 0. That covers RGBA and LA PNG (8 and 16 bit), a palette
+PNG whose tRNS chunk makes a used entry transparent, a WebP with alpha, a still GIF with a
+transparent index, and a 32-bit BMP with an alpha mask (`image` reads that alpha; a 32-bit
+BMP without one is RGB). An alpha channel that is opaque everywhere, common in PNG exports,
+changes nothing, so such an image stays a JPEG and matches Pillow as before. An image that is
+transparent everywhere would show nothing; a 32-bit BMP whose fourth byte is padding left at
+zero reads like that, so it stays a JPEG of its colours too. JPEG sources have no alpha.
+
+**Why lossless WebP.** It is the only alpha-capable output that needs no new dependency and
+no C toolchain: `image` 0.25 with its `webp` feature, already used for decoding, encodes WebP
+through `image-webp` 0.2.4 (pure Rust, MIT OR Apache-2.0). That encoder writes lossless only.
+The alternatives were ruled out: `zenwebp` (pure-Rust lossy WebP) is AGPL-3.0, which this
+Apache-2.0 application cannot ship; `libwebp` (through the `webp` or `libwebp-sys` crates) is
+BSD-3-Clause but a C library, so building would need a C toolchain again; AVIF through `ravif`
+is pure Rust but slower to encode (not measured here). PNG output would keep alpha too, but
+`image` documents its lossless WebP as smaller than PNG at a fraction of the encoding time,
+and current browsers and the Windows 11 Photos app read WebP. A lossy WebP with alpha
+(smaller, closer to the JPEG idea) stays possible as a later phase once a pure-Rust encoder
+with a usable licence exists, or libwebp is accepted.
+
+**Pipeline.** The steps of [The converter](#the-converter) apply, with these differences:
+
+- **Resize** (`thumbnail_premultiplied`): the same `thumbnail` geometry, `reduce()` and
+  Catmull-Rom, but on premultiplied colours, as Pillow resizes an RGBA image as `RGBa`:
+  fast_image_resize's `MulDiv` multiplies R, G and B by alpha before `reduce`, and divides
+  them after the convolution. Without it the colour hidden under transparent pixels bleeds
+  into the visible edge (`resizing_with_alpha_does_not_bleed_the_hidden_colour`). The
+  convolution itself keeps `use_alpha(false)`, since the colours are already premultiplied
+  and `reduce` needs them so too. 8-bit premultiplication rounds: at low alpha a colour
+  comes back within a few levels (100 at alpha 60 returns as 102), which is not visible. An
+  image that needs no resize is not premultiplied and stays exact.
+- **Encode** (`encode_webp`): `image::codecs::webp::WebPEncoder::new_lossless`, RGBA. The
+  colour of fully transparent pixels is set to black first, as libwebp does unless asked to
+  keep it (`-exact`): it cannot be seen and would otherwise cost bytes. `quality` does not
+  apply. A WebP holds at most 16384×16384 pixels; a larger output fails with a clear error
+  (the default maximum size of 2000×2000 never reaches it).
+- **EXIF** is kept: the encoder writes it as an `EXIF` chunk after the image data and
+  announces it in a `VP8X` header (flags EXIF and alpha), and `image` reads it back
+  (`webp_output_keeps_the_exif_block`). As for JPEG, it is copied as it is: the
+  orientation tag is not applied to the pixels. ICC profiles are not written, as for JPEG.
+- **Size guard**: image-webp's encoder is simple (subtract-green and a top predictor,
+  Huffman codes and pixel runs, no colour cache and no back references), so its file can be
+  larger than a well-compressed PNG. If the source is a PNG or WebP, needed no resize, and
+  the WebP is at least as large, the source bytes are written instead with the source's own
+  extension (`.png` or `.webp`, by content), like `kept_original` for JPEGs. GIF and BMP are
+  always encoded.
+
+Lossless costs size against a lossy JPEG: the photo-like 1200×800 parity fixture with a
+transparency gradient (`rgba_transparent.png`, at 250×167) gives a 94 KB WebP, where the same
+picture without alpha gives an 11.5 KB JPEG. Graphics with flat colours, the usual content
+with transparency, compress far better.
+
+**Names and publication.** The planner still names every image `.jpg`: only decoding shows
+whether its transparency is used. When the staged file needs another extension,
+`engine::set_output_extension` changes the job's output from `Album 3.jpg` to
+`Album 3.webp` (or to the kept source's `.png`/`.webp`) before the job is checkpointed as
+Staged; the staging file keeps its `<job>.jpg` name, since only the published name matters.
+The new name is checked as the plan checked the old one: against the outputs of the
+session's other jobs (case-insensitive) and against the output folder. With Rename every file
+of an album has its own number, so only an existing file can take the name; without Rename
+an animated `a.webp`, copied unchanged, holds the name that a transparent `a.png` would take.
+Either way the image job fails (`Output name collision: …` or `Output destination already
+exists …`), its staging file is removed, and the rest of the batch continues; nothing is
+overwritten. Publication links the staged file as before, which fails if the name was taken
+in the meantime. The group preview shows the mixed extensions (`→ Album 1..40 (.jpg,
+.webp)`), and the size summary and `output_size` read the published file.
+
+**Diagnostics.** `conversion_staged` has `format` (`jpeg` or `webp`, what was encoded) and
+`alpha` beside the `image` object, whose `extension` is the published extension and whose
+`kept_original` and `encoded_bytes` apply to the WebP as to JPEG. `huffman_optimized` is
+always true for a WebP.
+
+**Memory.** `memory_estimate` counts at least four bytes per decoded pixel: the encoder copies
+the RGBA buffer, and a palette PNG decodes to RGBA anyway.
+
+**Tests.** `used_transparency_becomes_lossless_webp_and_unused_alpha_stays_jpeg` (rewritten
+from the earlier test that asserted Pillow's dropped alpha),
+`alpha_counts_as_used_only_when_partly_transparent`,
+`palette_with_transparency_keeps_it_and_an_opaque_trns_gives_its_colours`,
+`a_gif_with_a_transparent_index_becomes_webp`, `bmp_24_and_32_bit_convert`,
+`a_png_or_webp_with_transparency_is_kept_when_the_webp_is_not_smaller`,
+`a_webp_wider_than_the_format_allows_fails_clearly`, and in the engine
+`a_planned_jpg_with_transparency_is_published_as_webp` and
+`a_taken_webp_name_fails_only_the_transparent_image`. `parity_with_pillow` compares only
+JPEG outputs: its alpha fixtures are opaque, and `rgba_transparent.png` (and any sample with
+used transparency) is reported as kept in a WebP and not compared.
 
 ## JPEG decoders and layouts
 
@@ -279,9 +389,9 @@ Without `rayon`, jpeg-decoder starts its own thread per component for images wid
 
 | Crate | Version | Use |
 | --- | --- | --- |
-| `image` | 0.25.10, default features off; `jpeg`, `png`, `gif`, `bmp`, `webp` | PNG/GIF/BMP/WebP decoding (WebP through `image-webp`, MIT OR Apache-2.0), format detection |
+| `image` | 0.25.10, default features off; `jpeg`, `png`, `gif`, `bmp`, `webp` | PNG/GIF/BMP/WebP decoding (WebP through `image-webp` 0.2.4, MIT OR Apache-2.0), format detection, lossless WebP encoding of images with used transparency |
 | `zune-jpeg` / `zune-core` | `=0.5.15` / `=0.5.3` | JPEG decoding, strict then lenient. Pinned: the converter works around its CMYK→RGBA bug (3-byte pixels in a 4-byte stride) by decoding CMYK as RGB |
-| `fast_image_resize` | 6.2.0, `std` only | Catmull-Rom convolution |
+| `fast_image_resize` | 6.2.0, `std` only | Catmull-Rom convolution, alpha premultiplication for the WebP path |
 | `jpeg-encoder` | 0.7.1 with `simd` | JPEG encoding |
 | `jpeg-decoder` | 0.3.2, default features (`rayon`) off | JPEG decoding of the layouts zune-jpeg gets wrong |
 
@@ -302,11 +412,14 @@ restored queue converts those images again from the start. Before an image start
 `probe` reads its dimensions from the header and `memory_estimate` gives the memory the
 budget counts for it. Staging, publication, checkpoints
 and Keep original modified time are unchanged. `job_started` has null `converter_pid`
-and `executable`; `conversion_staged` has an `image` object with the format, source and
+and `executable`; `conversion_staged` has `format` (`jpeg` or `webp`) and `alpha`, and an
+`image` object with the source format, the `extension` of the published file, source and
 output sizes, bytes, `kept_original` and `encoded_bytes` (the encode's size, also when the
 source was written instead), EXIF length, `decoder` (`zune`, `jpeg-decoder` or `image`),
 `huffman_optimized` and `read_ms`, `decode_ms`,
-`resize_ms`, `encode_ms`, `write_ms` (see [debugging.md](debugging.md)).
+`resize_ms`, `encode_ms`, `write_ms` (see [debugging.md](debugging.md)). An image staged as
+a WebP (or a kept PNG/WebP) gets its output extension changed before it is checkpointed (see
+[Names and publication](#transparency-and-the-webp-output)).
 
 ## Parallel conversion
 

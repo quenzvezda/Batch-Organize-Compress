@@ -83,7 +83,9 @@ HandBrake job. The scan and the planner share this check (`model::detected_media
 the inventory counts what the batch plans. `m2ts` and `mts` name nothing else and stay
 extension-only. Convert Off copies every `.ts` file without reading it.
 
-Images become JPEG and videos become MP4. The video encoder uses the first named
+Images become JPEG, or lossless WebP when their transparency is used (see
+[image-conversion.md](image-conversion.md#transparency-and-the-webp-output)), and videos
+become MP4. The video encoder uses the first named
 preset in the selected HandBrake JSON. With Convert off, the app copies files in
 their original formats. See [Convert Off](#convert-off-copy-only).
 
@@ -316,7 +318,9 @@ dropdown.
   output trees. Processing reads the source files and publishes results to Output.
 - Images are converted in the app by `image_convert::convert` on worker threads, like
   copies: decode, Pillow-compatible RGB conversion and `thumbnail` resize, JPEG with the
-  source's EXIF, written only to the supplied staging file and flushed. Several images or
+  source's EXIF (lossless WebP with alpha for an image whose transparency is used; the
+  engine then publishes it as `.webp` instead of the planned `.jpg`), written only to the
+  supplied staging file and flushed. Several images or
   copies run at once (see [Parallel image and copy jobs](#parallel-image-and-copy-jobs)).
   Details and the measured parity with the former Pillow worker are in
   [image-conversion.md](image-conversion.md).
@@ -545,7 +549,7 @@ programs is `system − own`, in processors: `other`. With `cores` logical proce
 the header (on the prober threads, see [Engine loop and command
 latency](#engine-loop-and-command-latency)) (a JPEG's frame header, skipping other segments with a seek; PNG, GIF and BMP
 from their first bytes) and `memory_estimate` gives `file bytes + width × height ×
-(decoded bytes per pixel + 4) + 16 MiB` (a 6000×4000 JPEG of 10 MB: about 209 MiB; its
+(decoded bytes per pixel, at least 4, + 4) + 16 MiB` (a 6000×4000 JPEG of 10 MB: about 209 MiB; its
 measured peak is about 195 MB; a lossless JPEG counts 16 bytes per pixel, see
 [image-conversion.md](image-conversion.md#speed-and-memory)). A copy counts 2 MiB. A job starts only when the estimates of
 the jobs in flight plus its own fit into the free memory minus the reserve; the jobs in

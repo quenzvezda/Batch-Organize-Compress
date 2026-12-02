@@ -212,6 +212,7 @@ pub(super) fn decode(data: &[u8]) -> Result<Decoded> {
         exif: header.exif,
         format,
         decoder,
+        alpha: false, // JPEG has no alpha channel.
     })
 }
 

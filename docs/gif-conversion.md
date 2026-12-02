@@ -49,8 +49,10 @@ Tests: `image_convert::tests::an_animated_gif_is_detected_and_not_flattened`,
 The Pillow parity fixture `animated.gif` became the one-frame `palette.gif`, since Pillow
 flattens what this converter now refuses.
 
-Not in Stage 1: transparency of still GIFs (it follows the Pillow parity rules of the
-image converter) and any GIF output.
+Not in Stage 1: transparency of still GIFs and any GIF output. Since then, a still GIF
+whose transparent index is used becomes a lossless WebP with its transparency, like a PNG
+(see [image-conversion.md](image-conversion.md#transparency-and-the-webp-output)); one
+without transparency still becomes a JPEG.
 
 ## Stage 2: GIF to GIF, resized and compressed (research)
 
@@ -155,7 +157,7 @@ thousands of tiny delta frames that each composite to a full canvas. Limit on
 
 - Whether **still** GIFs (one frame) keep converting to JPEG as today or become GIF
   output too. JPEG suits photo-like stills; flat graphics and transparency are better
-  served by GIF (or PNG).
+  served by GIF (or PNG). Still GIFs with used transparency already become lossless WebP.
 - Which quantizer, and the slider mapping: decided by the benchmark below.
 
 ### Benchmark plan

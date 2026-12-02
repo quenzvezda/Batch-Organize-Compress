@@ -1,7 +1,8 @@
 //! In-process image conversion, replacing the former Pillow worker
 //! (`Image.open` → keep `info["exif"]` → `convert("RGB")` → `thumbnail(max)` →
 //! `save(JPEG, quality, optimize=True, exif=…)`). Method, measurements against Pillow 10.3
-//! and the deliberate differences are in `docs/image-conversion.md`.
+//! and the deliberate differences are in `docs/image-conversion.md`. An image whose
+//! transparency is used becomes a lossless WebP with its alpha instead (`OutputFormat`).
 //!
 //! [`convert`] is a plain function: no global state, owned inputs and a `Send` result, so it
 //! can run on any worker thread. It checks `cancel` between its steps (read, decode, resize,
@@ -43,31 +44,52 @@ pub enum Decoder {
     Zune,
     /// jpeg-decoder, for the JPEG layouts zune-jpeg gets wrong (`jpeg::choose`).
     JpegDecoder,
-    /// The `image` crate, for PNG, GIF and BMP.
+    /// The `image` crate, for PNG, GIF, BMP and WebP.
     Image,
+}
+
+/// What the converter encodes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum OutputFormat {
+    /// JPEG, as the Pillow worker wrote: every image without used transparency.
+    Jpeg,
+    /// Lossless WebP with alpha, for an image whose transparency is used (`alpha_used`).
+    Webp,
 }
 
 /// What one conversion produced, with the time of each step in milliseconds.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Outcome {
-    /// Container and decoded pixel layout, e.g. `Jpeg/YCbCr` or `Png/Rgba8`.
+    /// Container and decoded pixel layout of the source, e.g. `Jpeg/YCbCr` or `Png/Rgba8`.
     pub format: String,
     pub decoder: Decoder,
+    /// What was encoded. The engine logs it as `conversion_staged` `format`, beside `alpha`.
+    #[serde(skip)]
+    pub output_format: OutputFormat,
+    /// True when the source's transparency is used, so the output is a WebP with alpha.
+    #[serde(skip)]
+    pub alpha: bool,
+    /// The extension the written file needs, without the dot: `jpg` or `webp`, or for a
+    /// kept source its own (`jpg`, `png` or `webp`). The planner names every image `.jpg`;
+    /// the engine publishes the file under this extension.
+    pub extension: &'static str,
     pub source_width: u32,
     pub source_height: u32,
     pub width: u32,
     pub height: u32,
-    /// Size of the written JPEG.
+    /// Size of the written file.
     pub bytes: u64,
-    /// True when the source JPEG itself was written instead of the encode (`keep_original`):
-    /// it needed no resize and the encode was not smaller. `bytes` is then its size.
+    /// True when the source itself was written instead of the encode (`keepable`): it
+    /// needed no resize and the encode was not smaller. `bytes` is then its size.
     pub kept_original: bool,
     /// Size of the encode, also when the original was kept instead.
     pub encoded_bytes: u64,
-    /// Length of the EXIF block copied into the JPEG (0 without one).
+    /// Length of the EXIF block copied into the JPEG or WebP (0 without one).
     pub exif_bytes: usize,
     /// False when the Huffman optimization failed and the standard tables were kept (a
-    /// valid, somewhat larger JPEG). Expected to be always true.
+    /// valid, somewhat larger JPEG). Expected to be always true; true for a WebP, which
+    /// has no such step.
     pub huffman_optimized: bool,
     pub read_ms: f64,
     pub decode_ms: f64,
@@ -77,7 +99,9 @@ pub struct Outcome {
 }
 
 /// Convert `input` into a new JPEG at `output` that fits in `max` (width, height), keeping
-/// the aspect ratio and never enlarging. The source is read into memory and closed before
+/// the aspect ratio and never enlarging; an image whose transparency is used becomes a
+/// lossless WebP with its alpha instead, written to the same `output` (`Outcome::extension`
+/// names the extension it needs). The source is read into memory and closed before
 /// decoding, so it can be moved or deleted while the conversion still runs. `output` must
 /// not exist; it is flushed to disk before this returns, and an error or a stop leaves none.
 pub fn convert(
@@ -103,9 +127,10 @@ pub fn convert(
 
     let started = Instant::now();
     let decoded = decode(&data, input)?;
-    // A JPEG that may be written as it is: kept until the encode can be compared with it.
+    let alpha = decoded.alpha && alpha_used(&decoded.pixels.data);
+    // A source that may be written as it is: kept until the encode can be compared with it.
     // The memory estimate already counts the file bytes for the whole conversion.
-    let mut original = (keepable(&decoded.format)
+    let mut original = (keepable(&decoded.format, alpha)
         && thumbnail_size(decoded.pixels.width, decoded.pixels.height, max).is_none())
     .then_some(data);
     let decode_ms = elapsed(started);
@@ -113,25 +138,43 @@ pub fn convert(
     stopped()?;
 
     let started = Instant::now();
-    let pixels = thumbnail(decoded.pixels, max)?;
+    let mut pixels = if alpha {
+        thumbnail_premultiplied(decoded.pixels, max)?
+    } else {
+        thumbnail(decoded.pixels, max)?
+    };
     let resize_ms = elapsed(started);
     stopped()?;
 
     let started = Instant::now();
     let exif = decoded.exif.filter(|exif| !exif.is_empty());
-    let (jpeg, huffman_optimized) = encode(&pixels, exif.as_deref(), quality)?;
+    let (encoded, huffman_optimized, output_format) = if alpha {
+        let webp = encode_webp(&mut pixels, exif.as_deref())?;
+        (webp, true, OutputFormat::Webp)
+    } else {
+        let (jpeg, optimized) = encode(&pixels, exif.as_deref(), quality)?;
+        (jpeg, optimized, OutputFormat::Jpeg)
+    };
     let encode_ms = elapsed(started);
     stopped()?;
 
-    let encoded_bytes = jpeg.len() as u64;
-    original = original.filter(|original| jpeg.len() >= original.len());
+    let encoded_bytes = encoded.len() as u64;
+    original = original.filter(|original| encoded.len() >= original.len());
     let kept_original = original.is_some();
-    let written = original.unwrap_or(jpeg);
+    let extension = match (kept_original, output_format) {
+        (true, _) => source_extension(&decoded.format),
+        (false, OutputFormat::Jpeg) => "jpg",
+        (false, OutputFormat::Webp) => "webp",
+    };
+    let written = original.unwrap_or(encoded);
     let started = Instant::now();
     write(output, &written)?;
     Ok(Outcome {
         format: decoded.format,
         decoder: decoded.decoder,
+        output_format,
+        alpha,
+        extension,
         source_width,
         source_height,
         width: pixels.width,
@@ -150,12 +193,46 @@ pub fn convert(
 }
 
 /// Whether a source decoded as `format` may be published as it is when re-encoding it would
-/// not make it smaller: a JPEG in YCbCr, RGB or greyscale. CMYK and YCCK JPEGs are always
-/// converted, because many viewers show them wrongly and the output is meant to be RGB.
-fn keepable(format: &str) -> bool {
+/// not make it smaller: a JPEG in YCbCr, RGB or greyscale, or, when its transparency is
+/// used (`alpha`), a PNG or WebP, which keep alpha as the WebP output would. CMYK and YCCK
+/// JPEGs are always converted, because many viewers show them wrongly and the output is
+/// meant to be RGB. GIF and BMP are always converted: a BMP is uncompressed, and a kept GIF
+/// would add a third output format for the sake of a rare case.
+fn keepable(format: &str, alpha: bool) -> bool {
+    if alpha {
+        return format.starts_with("Png/") || format.starts_with("WebP/");
+    }
     format.strip_prefix("Jpeg/").is_some_and(|colour| {
         !colour.eq_ignore_ascii_case("cmyk") && !colour.eq_ignore_ascii_case("ycck")
     })
+}
+
+/// The extension of a kept source (`keepable`), from its content, not its name.
+fn source_extension(format: &str) -> &'static str {
+    if format.starts_with("Png/") {
+        "png"
+    } else if format.starts_with("WebP/") {
+        "webp"
+    } else {
+        "jpg"
+    }
+}
+
+/// True when at least one pixel of an RGBA buffer is not opaque and at least one is not
+/// fully transparent. An alpha channel that is opaque everywhere (common in PNG exports)
+/// changes nothing, so such an image stays a JPEG as with Pillow. An image transparent
+/// everywhere would show nothing at all: a 32-bit BMP whose fourth byte is padding left at
+/// zero reads like that, so its colours are converted to JPEG as before.
+fn alpha_used(rgba: &[u8]) -> bool {
+    let (mut transparent, mut visible) = (false, false);
+    for pixel in rgba.as_chunks::<4>().0 {
+        transparent |= pixel[3] < 255;
+        visible |= pixel[3] > 0;
+        if transparent && visible {
+            return true;
+        }
+    }
+    false
 }
 
 fn elapsed(started: Instant) -> f64 {
@@ -294,15 +371,18 @@ pub fn probe(path: &Path) -> Result<Header> {
 /// Estimated peak memory of converting an image of `file_bytes` with this header: the file
 /// read into memory, the decoder's output, and as much again for the RGBX buffer and the
 /// resize steps that exist alongside it, plus 16 MiB for the encoder and the thread. A
-/// 6000×4000 JPEG gives 218 MiB; its measured peak working set was about 195 MB.
+/// decoder output below four bytes per pixel counts as four: a palette PNG decodes to RGBA,
+/// and the lossless WebP encoder copies the four-byte buffer (`encode_webp`). A 6000×4000
+/// JPEG gives 218 MiB; its measured peak working set was about 195 MB.
 pub fn memory_estimate(file_bytes: u64, header: &Header) -> u64 {
     let pixels = u64::from(header.width) * u64::from(header.height);
-    file_bytes + pixels * (u64::from(header.bytes_per_pixel) + 4) + (16 << 20)
+    file_bytes + pixels * (u64::from(header.bytes_per_pixel.max(4)) + 4) + (16 << 20)
 }
 
-/// 8-bit pixels with four bytes each: R, G, B and a fourth byte that nothing reads. Keeping
-/// four bytes lets an RGBA source go through without a copy and fast_image_resize use its
-/// U8x4 kernels; the fourth byte never influences R, G or B (see `resize`).
+/// 8-bit pixels with four bytes each: R, G, B and alpha (255 for a source without one).
+/// Keeping four bytes lets an RGBA source go through without a copy and fast_image_resize
+/// use its U8x4 kernels. The JPEG path never reads the fourth byte, and it never influences
+/// R, G or B there (see `resize`); the WebP path keeps it as alpha.
 struct Pixels {
     width: u32,
     height: u32,
@@ -315,6 +395,9 @@ struct Decoded {
     exif: Option<Vec<u8>>,
     format: String,
     decoder: Decoder,
+    /// True when the decoded layout has an alpha channel (whether used or not), so the
+    /// fourth byte of `pixels` holds it.
+    alpha: bool,
 }
 
 fn check_size(width: u32, height: u32) -> Result<()> {
@@ -439,6 +522,8 @@ fn decode_other(data: &[u8], format: image::ImageFormat) -> Result<Decoded> {
         exif,
         format: format!("{format:?}/{color:?}"),
         decoder: Decoder::Image,
+        // A palette PNG with tRNS and every GIF decode as Rgba8, so they have one too.
+        alpha: color.has_alpha(),
     })
 }
 
@@ -468,10 +553,11 @@ fn decode_error(error: image::ImageError) -> anyhow::Error {
     }
 }
 
-/// Pillow's `convert("RGB")`, into four bytes per pixel. Alpha is dropped, never composited
-/// on a background: an RGBA buffer is kept as it is, because nothing reads its fourth byte.
-/// Grey is replicated into R, G and B; a palette (with or without transparency) gives its
-/// colours. Pillow reads 16-bit RGB(A) PNG by the high byte, as here. 16-bit grey is the
+/// Pillow's `convert("RGB")`, into four bytes per pixel, with the alpha (if any) as the
+/// fourth byte and 255 otherwise. The JPEG path drops alpha by never reading that byte,
+/// never compositing on a background, so an RGBA buffer is kept as it is. Grey is
+/// replicated into R, G and B; a palette (with or without transparency) gives its colours.
+/// Pillow reads 16-bit RGB(A) PNG by the high byte, as here (alpha too). 16-bit grey is the
 /// deliberate exception: Pillow 10.3 opens it as `I;16` and `convert("RGB")` clips each
 /// value to 255 (a nearly white picture); here it is scaled by its high byte too.
 fn to_rgbx(image: image::DynamicImage) -> Vec<u8> {
@@ -490,7 +576,7 @@ fn to_rgbx(image: image::DynamicImage) -> Vec<u8> {
             .as_chunks::<2>()
             .0
             .iter()
-            .flat_map(|p| [p[0], p[0], p[0], 255])
+            .flat_map(|p| [p[0], p[0], p[0], p[1]])
             .collect(),
         ImageRgb16(buffer) => buffer
             .as_raw()
@@ -504,7 +590,7 @@ fn to_rgbx(image: image::DynamicImage) -> Vec<u8> {
             .as_chunks::<4>()
             .0
             .iter()
-            .flat_map(|p| [high(p[0]), high(p[1]), high(p[2]), 255])
+            .flat_map(|p| [high(p[0]), high(p[1]), high(p[2]), high(p[3])])
             .collect(),
         ImageLuma16(buffer) => buffer
             .as_raw()
@@ -516,7 +602,7 @@ fn to_rgbx(image: image::DynamicImage) -> Vec<u8> {
             .as_chunks::<2>()
             .0
             .iter()
-            .flat_map(|p| [high(p[0]), high(p[0]), high(p[0]), 255])
+            .flat_map(|p| [high(p[0]), high(p[0]), high(p[0]), high(p[1])])
             .collect(),
         // Not produced by the enabled decoders; `image` drops alpha the same way.
         other => widen(other.into_rgb8().as_raw()),
@@ -582,6 +668,40 @@ fn thumbnail(source: Pixels, max: (u32, u32)) -> Result<Pixels> {
     );
     drop(source);
     resize(&reduced, width, height, Some(crop))
+}
+
+/// `thumbnail` for an image whose alpha is kept. Like Pillow, which resizes an RGBA image as
+/// premultiplied `RGBa`, the colours are multiplied by alpha before `reduce` and the
+/// convolution and divided by it after, so the colour hidden under transparent pixels does
+/// not bleed into the visible edge. Same geometry as `thumbnail`. An image that needs no
+/// resize is returned untouched, so its colours stay exact.
+fn thumbnail_premultiplied(source: Pixels, max: (u32, u32)) -> Result<Pixels> {
+    use fast_image_resize::{MulDiv, PixelType, images::Image};
+    if thumbnail_size(source.width, source.height, max)
+        .is_none_or(|size| size == (source.width, source.height))
+    {
+        return Ok(source);
+    }
+    let mul_div = MulDiv::new();
+    let (width, height) = (source.width, source.height);
+    let mut image = Image::from_vec_u8(width, height, source.data, PixelType::U8x4)?;
+    mul_div.multiply_alpha_inplace(&mut image)?;
+    let resized = thumbnail(
+        Pixels {
+            width,
+            height,
+            data: image.into_vec(),
+        },
+        max,
+    )?;
+    let (width, height) = (resized.width, resized.height);
+    let mut image = Image::from_vec_u8(width, height, resized.data, PixelType::U8x4)?;
+    mul_div.divide_alpha_inplace(&mut image)?;
+    Ok(Pixels {
+        width,
+        height,
+        data: image.into_vec(),
+    })
 }
 
 /// Catmull-Rom convolution with fast_image_resize, from `crop` (width, height at the top
@@ -711,6 +831,43 @@ fn encode(pixels: &Pixels, exif: Option<&[u8]>, quality: u8) -> Result<(Vec<u8>,
         Ok(optimized) => (optimized, true),
         Err(_) => (jpeg, false),
     })
+}
+
+/// The largest width and height a WebP holds (14 bits each, stored minus one).
+const WEBP_MAX_SIDE: u32 = 16384;
+
+/// Lossless WebP with alpha, by `image`'s encoder (image-webp, the pure-Rust WebP encoder;
+/// it writes lossless only, so `quality` does not apply). The colour of fully transparent
+/// pixels is set to black first, as libwebp does unless asked to keep it (`-exact`): it
+/// cannot be seen and would otherwise cost bytes. The EXIF block goes into an `EXIF` chunk
+/// after the image data, with the VP8X header that announces it.
+fn encode_webp(pixels: &mut Pixels, exif: Option<&[u8]>) -> Result<Vec<u8>> {
+    use image::ImageEncoder;
+    ensure!(
+        pixels.width <= WEBP_MAX_SIDE && pixels.height <= WEBP_MAX_SIDE,
+        "A WebP holds at most {WEBP_MAX_SIDE}×{WEBP_MAX_SIDE} pixels; this image keeps its transparency as a WebP and would be {}×{}. Lower the maximum image size",
+        pixels.width,
+        pixels.height
+    );
+    for pixel in pixels.data.as_chunks_mut::<4>().0 {
+        if pixel[3] == 0 {
+            *pixel = [0; 4];
+        }
+    }
+    let mut webp = Vec::with_capacity(pixels.data.len() / 4);
+    let mut encoder = image::codecs::webp::WebPEncoder::new_lossless(&mut webp);
+    if let Some(exif) = exif {
+        encoder.set_exif_metadata(exif.to_vec())?;
+    }
+    encoder
+        .encode(
+            &pixels.data,
+            pixels.width,
+            pixels.height,
+            image::ExtendedColorType::Rgba8,
+        )
+        .context("Cannot encode the WebP")?;
+    Ok(webp)
 }
 
 #[cfg(test)]
@@ -876,58 +1033,340 @@ mod tests {
         // (0+1)/2 and (10+13)/2 round up; the edge block holds one pixel.
         assert_eq!(reduced.data, row(&[1, 12, 255]));
     }
+    /// The decoded output WebP, with its alpha.
+    fn decoded_webp(path: &Path) -> RgbaImage {
+        let bytes = fs::read(path).unwrap();
+        assert_eq!(
+            image::guess_format(&bytes).unwrap(),
+            image::ImageFormat::WebP
+        );
+        image::load_from_memory(&bytes).unwrap().into_rgba8()
+    }
+    /// An RGBA PNG written by the png crate with `compression`.
+    fn save_png_rgba(
+        path: &Path,
+        (width, height): (u32, u32),
+        rgba: &[u8],
+        compression: png::Compression,
+    ) {
+        let mut encoder = png::Encoder::new(File::create(path).unwrap(), width, height);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_compression(compression);
+        let mut writer = encoder.write_header().unwrap();
+        writer.write_image_data(rgba).unwrap();
+        writer.finish().unwrap();
+    }
+    /// An RGBA PNG stored without compression, so a lossless WebP of it is always smaller
+    /// and the source is never kept instead (`keepable`).
+    fn save_png_stored(path: &Path, width: u32, height: u32, rgba: &[u8]) {
+        save_png_rgba(path, (width, height), rgba, png::Compression::NoCompression);
+    }
+    /// xorshift32: reproducible noise for fixtures that must not compress.
+    fn noise(mut seed: u32) -> impl FnMut() -> [u8; 4] {
+        move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed.to_le_bytes()
+        }
+    }
+
+    /// Rewritten on purpose for roadmap item 2: this test used to assert that alpha is
+    /// dropped as Pillow's `convert("RGB")` drops it. An image whose transparency is used
+    /// now keeps it as a lossless WebP; an alpha channel that is opaque everywhere, or
+    /// transparent everywhere, still gives Pillow's JPEG.
     #[test]
-    fn transparent_and_grey_pngs_drop_alpha_like_pillow() {
+    fn used_transparency_becomes_lossless_webp_and_unused_alpha_stays_jpeg() {
         let root = tempfile::tempdir().unwrap();
-        // RGBA: opaque red beside fully transparent green. Alpha is dropped, never
-        // composited on a background, so the transparent half stays green.
+        // RGBA: opaque red, half-transparent blue and fully transparent green.
         let rgba = RgbaImage::from_fn(64, 32, |x, _| {
-            Rgba(if x < 32 {
-                [255, 0, 0, 255]
-            } else {
-                [0, 255, 0, 0]
+            Rgba(match x {
+                0..20 => [255, 0, 0, 255],
+                20..40 => [0, 0, 255, 128],
+                _ => [0, 255, 0, 0],
             })
         });
         let path = root.path().join("rgba.png");
-        save_png(
-            &path,
-            64,
-            32,
-            rgba.as_raw(),
-            image::ExtendedColorType::Rgba8,
-        );
+        save_png_stored(&path, 64, 32, rgba.as_raw());
         let (outcome, output) = run(&path, MAX).unwrap();
         assert_eq!(
             (outcome.format.as_str(), outcome.decoder),
             ("Png/Rgba8", Decoder::Image)
         );
+        assert_eq!(
+            (outcome.output_format, outcome.alpha, outcome.extension),
+            (OutputFormat::Webp, true, "webp")
+        );
+        assert!(!outcome.kept_original);
+        assert_eq!(outcome.bytes, fs::metadata(&output).unwrap().len());
+        let image = decoded_webp(&output);
+        assert_eq!(image.dimensions(), (64, 32));
+        // Lossless: visible pixels are exact; the colour under full transparency is cleared.
+        assert_eq!(image.get_pixel(4, 16), &Rgba([255, 0, 0, 255]));
+        assert_eq!(image.get_pixel(30, 16), &Rgba([0, 0, 255, 128]));
+        assert_eq!(image.get_pixel(60, 16), &Rgba([0, 0, 0, 0]));
+
+        // The same colours with an alpha channel that is opaque everywhere: a JPEG, as
+        // Pillow wrote it.
+        let opaque: Vec<u8> = rgba
+            .pixels()
+            .flat_map(|p| [p[0], p[1], p[2], 255])
+            .collect();
+        let path = root.path().join("opaque.png");
+        save_png(&path, 64, 32, &opaque, image::ExtendedColorType::Rgba8);
+        let (outcome, output) = run(&path, MAX).unwrap();
+        assert_eq!(
+            (outcome.output_format, outcome.alpha, outcome.extension),
+            (OutputFormat::Jpeg, false, "jpg")
+        );
         let image = decoded(&output);
         assert_near(image.get_pixel(4, 16), [255, 0, 0]);
         assert_near(image.get_pixel(60, 16), [0, 255, 0]);
-        // LA: grey replicated, alpha dropped.
+
+        // LA transparent everywhere shows nothing, so it stays a JPEG: grey replicated,
+        // alpha dropped.
         let la: Vec<u8> = (0..32 * 32).flat_map(|_| [100, 0]).collect();
         let path = root.path().join("la.png");
         save_png(&path, 32, 32, &la, image::ExtendedColorType::La8);
-        let (_, output) = run(&path, MAX).unwrap();
+        let (outcome, output) = run(&path, MAX).unwrap();
+        assert!(!outcome.alpha);
         assert_near(decoded(&output).get_pixel(16, 16), [100, 100, 100]);
+        // LA with its alpha used: grey replicated, alpha kept.
+        let la: Vec<u8> = (0..32 * 32u32)
+            .flat_map(|i| [100, if i % 32 < 16 { 255 } else { 60 }])
+            .collect();
+        let path = root.path().join("la_used.png");
+        save_png(&path, 32, 32, &la, image::ExtendedColorType::La8);
+        let (outcome, output) = run(&path, (16, 16)).unwrap();
+        assert_eq!((outcome.format.as_str(), outcome.alpha), ("Png/La8", true));
+        let image = decoded_webp(&output);
+        assert_eq!(image.get_pixel(2, 8), &Rgba([100, 100, 100, 255]));
+        // The resize works on 8-bit premultiplied colours, so at alpha 60 the grey comes
+        // back within a few levels: 100 × 60 / 255 ≈ 24, and 24 × 255 / 60 = 102.
+        let pixel = image.get_pixel(14, 8);
+        assert_eq!(pixel[3], 60);
+        assert!(
+            pixel.0[..3].iter().all(|&v| v.abs_diff(100) <= 3),
+            "{pixel:?}"
+        );
     }
     #[test]
-    fn palette_with_transparency_gives_its_palette_colours() {
+    fn alpha_counts_as_used_only_when_partly_transparent() {
+        assert!(!alpha_used(&[1, 2, 3, 255, 4, 5, 6, 255]));
+        assert!(!alpha_used(&[1, 2, 3, 0, 4, 5, 6, 0]));
+        assert!(alpha_used(&[1, 2, 3, 255, 4, 5, 6, 0]));
+        assert!(alpha_used(&[1, 2, 3, 254]));
+        assert!(!alpha_used(&[]));
+    }
+    #[test]
+    fn palette_with_transparency_keeps_it_and_an_opaque_trns_gives_its_colours() {
         let root = tempfile::tempdir().unwrap();
-        let path = root.path().join("palette.png");
-        let mut encoder = png::Encoder::new(File::create(&path).unwrap(), 32, 16);
-        encoder.set_color(png::ColorType::Indexed);
-        encoder.set_depth(png::BitDepth::Eight);
-        encoder.set_palette(vec![0, 0, 255, 250, 200, 0]);
-        encoder.set_trns(vec![0]); // Index 0 (blue) is fully transparent.
-        let mut writer = encoder.write_header().unwrap();
-        let indices: Vec<u8> = (0..32 * 16).map(|i| u8::from(i % 32 >= 16)).collect();
-        writer.write_image_data(&indices).unwrap();
-        writer.finish().unwrap();
-        let (_, output) = run(&path, MAX).unwrap();
+        let save = |name: &str, trns: u8| {
+            let path = root.path().join(name);
+            let mut encoder = png::Encoder::new(File::create(&path).unwrap(), 32, 16);
+            encoder.set_color(png::ColorType::Indexed);
+            encoder.set_depth(png::BitDepth::Eight);
+            encoder.set_palette(vec![0, 0, 255, 250, 200, 0]);
+            encoder.set_trns(vec![trns]); // The alpha of index 0 (blue).
+            let mut writer = encoder.write_header().unwrap();
+            let indices: Vec<u8> = (0..32 * 16).map(|i| u8::from(i % 32 >= 16)).collect();
+            writer.write_image_data(&indices).unwrap();
+            writer.finish().unwrap();
+            path
+        };
+        // Index 0 fully transparent: a WebP, transparent on the left (resized, so the
+        // encode is used whatever the PNG's size).
+        let (outcome, output) = run(&save("transparent.png", 0), (16, 16)).unwrap();
+        assert_eq!((outcome.alpha, outcome.extension), (true, "webp"));
+        let image = decoded_webp(&output);
+        assert_eq!(image.dimensions(), (16, 8));
+        assert_eq!(image.get_pixel(1, 4)[3], 0);
+        assert_eq!(image.get_pixel(15, 4), &Rgba([250, 200, 0, 255]));
+        // A tRNS entry that is opaque: Pillow's palette colours in a JPEG.
+        let (outcome, output) = run(&save("opaque.png", 255), MAX).unwrap();
+        assert_eq!((outcome.alpha, outcome.extension), (false, "jpg"));
         let image = decoded(&output);
         assert_near(image.get_pixel(2, 8), [0, 0, 255]);
         assert_near(image.get_pixel(30, 8), [250, 200, 0]);
+    }
+    #[test]
+    fn resizing_with_alpha_does_not_bleed_the_hidden_colour() {
+        let root = tempfile::tempdir().unwrap();
+        // Opaque red beside fully transparent green, reduced by 4 and then resampled.
+        let rgba = RgbaImage::from_fn(256, 64, |x, _| {
+            Rgba(if x < 125 {
+                [255, 0, 0, 255]
+            } else {
+                [0, 255, 0, 0]
+            })
+        });
+        let path = root.path().join("edge.png");
+        save_png(
+            &path,
+            256,
+            64,
+            rgba.as_raw(),
+            image::ExtendedColorType::Rgba8,
+        );
+        let (outcome, output) = run(&path, (32, 32)).unwrap();
+        assert_eq!(
+            (outcome.width, outcome.height, outcome.alpha),
+            (32, 8, true)
+        );
+        let image = decoded_webp(&output);
+        let edge: Vec<&Rgba<u8>> = image.pixels().filter(|p| p[3] > 0 && p[3] < 255).collect();
+        assert!(!edge.is_empty(), "the edge is partly transparent");
+        for pixel in image.pixels().filter(|p| p[3] > 0) {
+            assert!(
+                pixel[0] >= 250 && pixel[1] <= 2,
+                "{pixel:?} took the hidden green"
+            );
+        }
+        // Without premultiplying, as the JPEG path resizes, the edge would turn green.
+        let plain = thumbnail(
+            Pixels {
+                width: 256,
+                height: 64,
+                data: rgba.into_raw(),
+            },
+            (32, 32),
+        )
+        .unwrap();
+        assert!(
+            plain
+                .data
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|p| p[3] > 0 && p[1] > 60)
+        );
+    }
+    #[test]
+    fn webp_output_keeps_the_exif_block() {
+        let root = tempfile::tempdir().unwrap();
+        let exif = exif_orientation(6);
+        let path = root.path().join("exif.png");
+        let mut encoder = png::Encoder::new(File::create(&path).unwrap(), 16, 16);
+        encoder.set_color(png::ColorType::Rgba);
+        let mut writer = encoder.write_header().unwrap();
+        writer
+            .write_chunk(png::chunk::ChunkType(*b"eXIf"), &exif)
+            .unwrap();
+        let pixels: Vec<u8> = (0..16 * 16u32)
+            .flat_map(|i| [200, 10, 10, if i % 16 < 8 { 255 } else { 0 }])
+            .collect();
+        writer.write_image_data(&pixels).unwrap();
+        writer.finish().unwrap();
+        let (outcome, output) = run(&path, (8, 8)).unwrap();
+        assert_eq!(
+            (outcome.extension, outcome.exif_bytes),
+            ("webp", exif.len())
+        );
+        let bytes = fs::read(&output).unwrap();
+        let mut decoder =
+            image::codecs::webp::WebPDecoder::new(std::io::Cursor::new(&bytes)).unwrap();
+        use image::ImageDecoder;
+        assert_eq!(decoder.exif_metadata().unwrap(), Some(exif));
+        // The VP8X header announces EXIF and alpha.
+        assert_eq!(&bytes[12..16], b"VP8X");
+        assert_eq!(bytes[20] & 0x18, 0x18);
+        assert_eq!(
+            decoded_webp(&output).get_pixel(1, 4),
+            &Rgba([200, 10, 10, 255])
+        );
+    }
+    #[test]
+    fn a_gif_with_a_transparent_index_becomes_webp() {
+        let root = tempfile::tempdir().unwrap();
+        let mut bytes = Vec::new();
+        let mut encoder = gif::Encoder::new(&mut bytes, 4, 2, &[0, 0, 0, 30, 90, 200]).unwrap();
+        let pixels = vec![1, 1, 0, 0, 1, 1, 0, 0];
+        encoder
+            .write_frame(&gif::Frame::from_indexed_pixels(4, 2, pixels, Some(0)))
+            .unwrap();
+        drop(encoder);
+        let path = root.path().join("sticker.gif");
+        fs::write(&path, &bytes).unwrap();
+        let (outcome, output) = run(&path, MAX).unwrap();
+        assert_eq!(
+            (outcome.format.as_str(), outcome.alpha, outcome.extension),
+            ("Gif/Rgba8", true, "webp")
+        );
+        // A GIF is never kept, however small: its output is the WebP.
+        assert!(!outcome.kept_original);
+        let image = decoded_webp(&output);
+        assert_eq!(image.get_pixel(0, 0), &Rgba([30, 90, 200, 255]));
+        assert_eq!(image.get_pixel(3, 1)[3], 0);
+    }
+    #[test]
+    fn a_png_or_webp_with_transparency_is_kept_when_the_webp_is_not_smaller() {
+        let root = tempfile::tempdir().unwrap();
+        // A random 64×16 tile stacked four times: deflate (zlib level 6) finds the repeats,
+        // while image-webp's encoder (top predictor, Huffman and pixel runs, no back
+        // references) does not, so the PNG is far smaller than the lossless WebP of it.
+        let mut next = noise(0x2545_F491);
+        let tile: Vec<u8> = (0..64 * 16).flat_map(|_| next()).collect();
+        let tiled = tile.repeat(4);
+        let path = root.path().join("tiled.png");
+        save_png_rgba(&path, (64, 64), &tiled, png::Compression::Balanced);
+        let (outcome, output) = run(&path, MAX).unwrap();
+        assert!(outcome.alpha && outcome.kept_original, "{outcome:?}");
+        assert_eq!(outcome.extension, "png");
+        assert!(outcome.encoded_bytes > outcome.bytes);
+        assert_eq!(fs::read(&output).unwrap(), fs::read(&path).unwrap());
+        // A resize always uses the encode.
+        let resized = root.path().join("resized.png");
+        fs::copy(&path, &resized).unwrap();
+        let (outcome, output) = run(&resized, (32, 32)).unwrap();
+        assert!(!outcome.kept_original);
+        assert_eq!(outcome.extension, "webp");
+        assert_eq!(decoded_webp(&output).dimensions(), (32, 32));
+
+        // A WebP that this encoder wrote: the encode is the same size, so the source stays.
+        let mut next = noise(7);
+        let rgba: Vec<u8> = (0..24 * 24)
+            .flat_map(|_| match next() {
+                [.., 0..64] => [0, 0, 0, 0],
+                [r, g, b, a] => [r, g, b, a],
+            })
+            .collect();
+        let mut webp = Vec::new();
+        image::codecs::webp::WebPEncoder::new_lossless(&mut webp)
+            .encode(&rgba, 24, 24, image::ExtendedColorType::Rgba8)
+            .unwrap();
+        let path = root.path().join("own.webp");
+        fs::write(&path, &webp).unwrap();
+        let (outcome, output) = run(&path, MAX).unwrap();
+        assert!(outcome.kept_original, "{outcome:?}");
+        assert_eq!(
+            (outcome.extension, outcome.encoded_bytes),
+            ("webp", webp.len() as u64)
+        );
+        assert_eq!(fs::read(&output).unwrap(), webp);
+
+        // Only PNG and WebP sources are kept for their transparency.
+        assert!(keepable("Png/Rgba8", true) && keepable("WebP/Rgba8", true));
+        assert!(!keepable("Gif/Rgba8", true) && !keepable("Bmp/Rgba8", true));
+        assert!(!keepable("Png/Rgba8", false));
+        assert_eq!(source_extension("WebP/Rgba8"), "webp");
+        assert_eq!(source_extension("Png/La8"), "png");
+        assert_eq!(source_extension("Jpeg/YCbCr"), "jpg");
+    }
+    #[test]
+    fn a_webp_wider_than_the_format_allows_fails_clearly() {
+        let root = tempfile::tempdir().unwrap();
+        let width = WEBP_MAX_SIDE + 1;
+        let rgba: Vec<u8> = (0..width)
+            .flat_map(|x| [9, 9, 9, if x % 2 == 0 { 255 } else { 0 }])
+            .collect();
+        let path = root.path().join("wide.png");
+        save_png(&path, width, 1, &rgba, image::ExtendedColorType::Rgba8);
+        let error = run(&path, (20_000, 20_000)).unwrap_err().to_string();
+        assert!(
+            error.starts_with("A WebP holds at most 16384×16384"),
+            "{error}"
+        );
+        assert!(!root.path().join("wide.png.out.jpg").exists());
     }
     #[test]
     fn sixteen_bit_pngs_use_the_high_byte_and_grey_is_not_clipped() {
@@ -976,8 +1415,24 @@ mod tests {
         let (outcome, output) = run(&path, MAX).unwrap();
         assert_eq!((outcome.format.as_str(), outcome.width), ("Bmp/Rgb8", 40));
         assert_near(decoded(&output).get_pixel(3, 10), [10, 200, 30]);
+        // 32-bit with an alpha mask: `image` reads the alpha, so a used one is kept.
         let rgba: Vec<u8> = rgb.pixels().flat_map(|p| [p[0], p[1], p[2], 128]).collect();
         let path = root.path().join("32.bmp");
+        image::codecs::bmp::BmpEncoder::new(&mut File::create(&path).unwrap())
+            .write_image(&rgba, 40, 20, image::ExtendedColorType::Rgba8)
+            .unwrap();
+        let (outcome, output) = run(&path, MAX).unwrap();
+        assert_eq!(
+            (outcome.format.as_str(), outcome.extension),
+            ("Bmp/Rgba8", "webp")
+        );
+        assert_eq!(
+            decoded_webp(&output).get_pixel(36, 10),
+            &Rgba([220, 20, 140, 128])
+        );
+        // An opaque alpha: a JPEG, as before.
+        let rgba: Vec<u8> = rgb.pixels().flat_map(|p| [p[0], p[1], p[2], 255]).collect();
+        let path = root.path().join("32_opaque.bmp");
         image::codecs::bmp::BmpEncoder::new(&mut File::create(&path).unwrap())
             .write_image(&rgba, 40, 20, image::ExtendedColorType::Rgba8)
             .unwrap();
@@ -1093,10 +1548,10 @@ mod tests {
         let (outcome, _) = run(&resized, (32, 32)).unwrap();
         assert!(!outcome.kept_original);
         assert_eq!((outcome.width, outcome.height), (32, 24));
-        // A PNG is never kept, and neither is a CMYK JPEG.
-        assert!(!keepable("Png/Rgb8"));
-        assert!(!keepable("Jpeg/CMYK") && !keepable("Jpeg/YCCK"));
-        assert!(keepable("Jpeg/YCbCr") && keepable("Jpeg/Luma"));
+        // A PNG without used transparency is never kept, and neither is a CMYK JPEG.
+        assert!(!keepable("Png/Rgb8", false));
+        assert!(!keepable("Jpeg/CMYK", false) && !keepable("Jpeg/YCCK", false));
+        assert!(keepable("Jpeg/YCbCr", false) && keepable("Jpeg/Luma", false));
     }
 
     fn save_jpeg_quality(path: &Path, size: (u32, u32), rgb: &[u8], quality: u8) {
@@ -1132,19 +1587,23 @@ mod tests {
     #[test]
     fn a_webp_converts_to_jpeg_and_its_header_is_probed() {
         let root = tempfile::tempdir().unwrap();
-        let rgba = RgbaImage::from_fn(40, 20, |x, _| {
-            Rgba(if x < 20 {
-                [10, 200, 30, 255]
-            } else {
-                [220, 20, 140, 0]
-            })
-        });
-        let mut bytes = Vec::new();
-        image::codecs::webp::WebPEncoder::new_lossless(&mut bytes)
-            .encode(rgba.as_raw(), 40, 20, image::ExtendedColorType::Rgba8)
-            .unwrap();
-        let path = root.path().join("photo.webp");
-        fs::write(&path, &bytes).unwrap();
+        let webp = |name: &str, alpha: u8| {
+            let rgba = RgbaImage::from_fn(40, 20, |x, _| {
+                Rgba(if x < 20 {
+                    [10, 200, 30, 255]
+                } else {
+                    [220, 20, 140, alpha]
+                })
+            });
+            let mut bytes = Vec::new();
+            image::codecs::webp::WebPEncoder::new_lossless(&mut bytes)
+                .encode(rgba.as_raw(), 40, 20, image::ExtendedColorType::Rgba8)
+                .unwrap();
+            let path = root.path().join(name);
+            fs::write(&path, &bytes).unwrap();
+            path
+        };
+        let path = webp("photo.webp", 255);
         assert!(!is_animated_webp(&path));
         assert_eq!(
             probe(&path).unwrap(),
@@ -1156,11 +1615,22 @@ mod tests {
         );
         let (outcome, output) = run(&path, MAX).unwrap();
         assert_eq!((outcome.width, outcome.height), (40, 20));
+        assert_eq!((outcome.alpha, outcome.extension), (false, "jpg"));
         let jpeg = decoded(&output);
         let near = |a: &Rgb<u8>, b: [u8; 3]| a.0.iter().zip(b).all(|(x, y)| x.abs_diff(y) < 12);
         assert!(near(jpeg.get_pixel(5, 10), [10, 200, 30]));
-        // Transparency is dropped as for PNG: the colour under it stays.
         assert!(near(jpeg.get_pixel(35, 10), [220, 20, 140]));
+        // With its transparency used it stays a WebP and keeps it (resized, so the encode
+        // is used rather than the source).
+        let (outcome, output) = run(&webp("sticker.webp", 0), (20, 20)).unwrap();
+        assert_eq!(
+            (outcome.format.as_str(), outcome.alpha, outcome.extension),
+            ("WebP/Rgba8", true, "webp")
+        );
+        let image = decoded_webp(&output);
+        assert_eq!(image.dimensions(), (20, 10));
+        assert_eq!(image.get_pixel(2, 5), &Rgba([10, 200, 30, 255]));
+        assert_eq!(image.get_pixel(18, 5)[3], 0);
 
         // Extended (VP8X) and lossy (VP8) headers.
         let extended = root.path().join("extended.webp");
@@ -1884,8 +2354,8 @@ mod tests {
             &source,
             80,
             40,
-            &[200; 80 * 40 * 4],
-            image::ExtendedColorType::Rgba8,
+            &[200; 80 * 40 * 3],
+            image::ExtendedColorType::Rgb8,
         );
         let output = folder.join("魔女 1.jpg");
         let outcome = convert(&source, &output, 85, (20, 20), &AtomicBool::new(false)).unwrap();
@@ -1945,10 +2415,9 @@ with Image.open(source) as image:
             rgb.as_raw(),
             image::ExtendedColorType::Rgb8,
         );
-        let rgba: Vec<u8> = rgb
-            .enumerate_pixels()
-            .flat_map(|(x, _, p)| [p[0], p[1], p[2], (x % 256) as u8])
-            .collect();
+        // Alpha channels that are opaque everywhere convert to JPEG as with Pillow. Used
+        // transparency becomes a WebP (`rgba_transparent.png`), which is not compared.
+        let rgba: Vec<u8> = rgb.pixels().flat_map(|p| [p[0], p[1], p[2], 255]).collect();
         save_png(
             &add("rgba.png"),
             w,
@@ -1956,7 +2425,18 @@ with Image.open(source) as image:
             &rgba,
             image::ExtendedColorType::Rgba8,
         );
-        let la: Vec<u8> = rgb.pixels().flat_map(|p| [p[1], p[0]]).collect();
+        let transparent: Vec<u8> = rgb
+            .enumerate_pixels()
+            .flat_map(|(x, _, p)| [p[0], p[1], p[2], (x % 256) as u8])
+            .collect();
+        save_png(
+            &add("rgba_transparent.png"),
+            w,
+            h,
+            &transparent,
+            image::ExtendedColorType::Rgba8,
+        );
+        let la: Vec<u8> = rgb.pixels().flat_map(|p| [p[1], 255]).collect();
         save_png(&add("la.png"), w, h, &la, image::ExtendedColorType::La8);
         let rgb16: Vec<u8> = rgb
             .as_raw()
@@ -1981,7 +2461,8 @@ with Image.open(source) as image:
         let mut writer = encoder.write_header().unwrap();
         writer.write_image_data(&grey16).unwrap();
         writer.finish().unwrap();
-        // A palette of 64 colours with transparent entries, and an eXIf chunk.
+        // A palette of 64 colours with a tRNS chunk whose entries are all opaque, and an
+        // eXIf chunk.
         let path = add("palette_trns_exif.png");
         let mut encoder = png::Encoder::new(File::create(&path).unwrap(), w, h);
         encoder.set_color(png::ColorType::Indexed);
@@ -1990,7 +2471,7 @@ with Image.open(source) as image:
                 .flat_map(|i| [i * 4, 255 - i * 4, (i as u16 * 37 % 255) as u8])
                 .collect::<Vec<_>>(),
         );
-        encoder.set_trns((0..64u8).map(|i| i * 4).collect::<Vec<_>>());
+        encoder.set_trns(vec![255u8; 64]);
         let mut writer = encoder.write_header().unwrap();
         writer
             .write_chunk(png::chunk::ChunkType(*b"eXIf"), &exif_orientation(8))
@@ -2197,6 +2678,17 @@ with Image.open(source) as image:
                     rust.as_ref().map(|_| "ok").map_err(|e| e.to_string()),
                     String::from_utf8_lossy(&pillow.stderr)
                 ),
+            }
+            // Pillow's worker dropped the alpha; this converter keeps used transparency in a
+            // lossless WebP, so there is no Pillow output to compare it with.
+            if let Ok(outcome) = &rust
+                && outcome.output_format == OutputFormat::Webp
+            {
+                eprintln!(
+                    "{name}: transparency kept as WebP ({} B), not compared",
+                    outcome.bytes
+                );
+                continue;
             }
             let (a, b) = (decoded(&ours), decoded(&theirs));
             assert_eq!(a.dimensions(), b.dimensions(), "{name}");
