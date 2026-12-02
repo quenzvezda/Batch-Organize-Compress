@@ -76,8 +76,12 @@ pub(super) struct Strings {
     pub move_stop_tip: &'static str,
     pub move_into_input_title: &'static str,
     pub move_into_input_stop_tip: &'static str,
+    pub move_badge: &'static str,
     pub drop_overlay: &'static str,
     pub drop_title: &'static str,
+    pub drop_folder_subtitle: &'static str,
+    pub drop_from_explorer: &'static str,
+    pub drop_kind_folder: &'static str,
     pub drop_use_input: &'static str,
     pub drop_use_output: &'static str,
     pub drop_move_into_input: &'static str,
@@ -86,7 +90,10 @@ pub(super) struct Strings {
     pub drop_move_wait: &'static str,
     pub drop_queue_open: &'static str,
     pub drop_checking: &'static str,
+    pub drop_not_copied: &'static str,
     pub drop_no_undo: &'static str,
+    pub drop_nothing_replaced: &'static str,
+    pub drop_cross_volume_title: &'static str,
     pub drop_cross_volume: &'static str,
     pub drop_collision: &'static str,
     pub drop_confirm_move: &'static str,
@@ -310,8 +317,12 @@ pub(super) const EN: Strings = Strings {
     move_stop_tip: "Stop after the file being moved now. The other files stay in Input.",
     move_into_input_title: "Moving files into Input",
     move_into_input_stop_tip: "Stop after the file being moved now. The other files stay where they are.",
+    move_badge: "MOVE",
     drop_overlay: "Drop files or folders to move them into Input, or a folder to use as Input or Output",
-    drop_title: "Use this folder as Input or Output, or move it into Input",
+    drop_title: "Use this folder as",
+    drop_folder_subtitle: "Fill the Input or Output field with it, or move it into Input.",
+    drop_from_explorer: "Dropped from Explorer",
+    drop_kind_folder: "folder",
     drop_use_input: "Input",
     drop_use_output: "Output",
     drop_move_into_input: "Move into Input",
@@ -320,8 +331,11 @@ pub(super) const EN: Strings = Strings {
     drop_move_wait: "Wait until the current move has ended.",
     drop_queue_open: "Files move into Input only while no queue is open. Close the queue first.",
     drop_checking: "Counting the dropped items…",
-    drop_no_undo: "The items are moved, not copied, and this cannot be undone. Nothing in Input is replaced.",
-    drop_cross_volume: "Input is on another drive: each file is copied, checked and then deleted here, which can take a while for large videos.",
+    drop_not_copied: "Moved, not copied.",
+    drop_no_undo: "Cannot be undone.",
+    drop_nothing_replaced: "Nothing in Input is replaced.",
+    drop_cross_volume_title: "Other drive",
+    drop_cross_volume: "Each file is copied, checked, then deleted at its source; large videos take a while.",
     drop_collision: "Input already has this name",
     drop_confirm_move: "Move",
     idle_title: "Ready to scan source folder",
@@ -541,8 +555,12 @@ pub(super) const ID: Strings = Strings {
     move_stop_tip: "Berhenti setelah file yang sedang dipindahkan selesai. File lainnya tetap di Input.",
     move_into_input_title: "Memindahkan file ke Input",
     move_into_input_stop_tip: "Berhenti setelah file yang sedang dipindahkan selesai. File lainnya tetap di tempat semula.",
+    move_badge: "PINDAH",
     drop_overlay: "Lepaskan file atau folder untuk dipindahkan ke Input, atau satu folder untuk dijadikan Input atau Output",
-    drop_title: "Jadikan folder ini Input atau Output, atau pindahkan ke Input",
+    drop_title: "Jadikan folder ini sebagai",
+    drop_folder_subtitle: "Isi kolom Input atau Output dengan folder ini, atau pindahkan ke Input.",
+    drop_from_explorer: "Dilepas dari Explorer",
+    drop_kind_folder: "folder",
     drop_use_input: "Input",
     drop_use_output: "Output",
     drop_move_into_input: "Pindahkan ke Input",
@@ -551,8 +569,11 @@ pub(super) const ID: Strings = Strings {
     drop_move_wait: "Tunggu sampai pemindahan yang sedang berjalan selesai.",
     drop_queue_open: "File hanya bisa dipindahkan ke Input saat tidak ada antrean yang terbuka. Tutup antrean terlebih dahulu.",
     drop_checking: "Menghitung item yang dilepas…",
-    drop_no_undo: "Item dipindahkan, bukan disalin, dan tidak bisa dibatalkan. Tidak ada file di Input yang ditimpa.",
-    drop_cross_volume: "Input berada di drive lain: setiap file disalin, diperiksa, lalu dihapus dari sini, jadi video besar bisa memakan waktu lama.",
+    drop_not_copied: "Dipindahkan, bukan disalin.",
+    drop_no_undo: "Tidak bisa dibatalkan.",
+    drop_nothing_replaced: "Tidak ada file di Input yang ditimpa.",
+    drop_cross_volume_title: "Drive lain",
+    drop_cross_volume: "Setiap file disalin, diperiksa, lalu dihapus dari asalnya; video besar butuh waktu lebih lama.",
     drop_collision: "Nama ini sudah ada di Input",
     drop_confirm_move: "Pindahkan",
     idle_title: "Siap memindai folder sumber",
@@ -834,42 +855,35 @@ pub(super) fn move_progress(
 }
 
 /// The chooser's title for files or several items dropped on the window.
-pub(super) fn dropped_items(lang: Language, n: usize) -> String {
+pub(super) fn drop_items_question(lang: Language, n: usize) -> String {
     match lang {
-        Language::En => format!("{n} item{} dropped", if n == 1 { "" } else { "s" }),
-        Language::Id => format!("{n} item dilepas"),
+        Language::En => format!("Move {n} item{} into Input?", if n == 1 { "" } else { "s" }),
+        Language::Id => format!("Pindahkan {n} item ke Input?"),
     }
 }
 
-/// `Move 120 files in 4 folders (1.2 GB) into Input?`, the folders left out when there are
-/// none.
-pub(super) fn drop_move_question(
-    lang: Language,
-    files: usize,
-    folders: usize,
-    size: &str,
-) -> String {
+/// `Move 120 files in 4 folders into Input?`, the folders left out when there are none. The
+/// size is shown beside it as a badge.
+pub(super) fn drop_move_question(lang: Language, files: usize, folders: usize) -> String {
     let plural = |n: usize, word: &str| format!("{n} {word}{}", if n == 1 { "" } else { "s" });
     match (lang, folders) {
-        (Language::En, 0) => format!("Move {} ({size}) into Input?", plural(files, "file")),
+        (Language::En, 0) => format!("Move {} into Input?", plural(files, "file")),
         (Language::En, _) => format!(
-            "Move {} in {} ({size}) into Input?",
+            "Move {} in {} into Input?",
             plural(files, "file"),
             plural(folders, "folder")
         ),
-        (Language::Id, 0) => format!("Pindahkan {files} file ({size}) ke Input?"),
-        (Language::Id, _) => {
-            format!("Pindahkan {files} file dalam {folders} folder ({size}) ke Input?")
-        }
+        (Language::Id, 0) => format!("Pindahkan {files} file ke Input?"),
+        (Language::Id, _) => format!("Pindahkan {files} file dalam {folders} folder ke Input?"),
     }
 }
 
 /// The heading of the dropped items that will not move.
 pub(super) fn drop_skipped(lang: Language, n: usize) -> String {
     match (lang, n) {
-        (Language::En, 1) => "1 item stays where it is:".into(),
-        (Language::En, n) => format!("{n} items stay where they are:"),
-        (Language::Id, n) => format!("{n} item tetap di tempat semula:"),
+        (Language::En, 1) => "1 item will be skipped".into(),
+        (Language::En, n) => format!("{n} items will be skipped"),
+        (Language::Id, n) => format!("{n} item akan dilewati"),
     }
 }
 
@@ -959,22 +973,28 @@ mod tests {
     }
 
     #[test]
-    fn drop_move_question_names_files_folders_and_size() {
+    fn drop_move_question_names_files_and_folders() {
         assert_eq!(
-            drop_move_question(Language::En, 120, 4, "1.2 GB"),
-            "Move 120 files in 4 folders (1.2 GB) into Input?"
+            drop_move_question(Language::En, 120, 4),
+            "Move 120 files in 4 folders into Input?"
         );
         assert_eq!(
-            drop_move_question(Language::En, 1, 0, "5 bytes"),
-            "Move 1 file (5 bytes) into Input?"
+            drop_move_question(Language::En, 1, 0),
+            "Move 1 file into Input?"
         );
         assert_eq!(
-            drop_move_question(Language::Id, 3, 1, "9 KB"),
-            "Pindahkan 3 file dalam 1 folder (9 KB) ke Input?"
+            drop_move_question(Language::Id, 3, 1),
+            "Pindahkan 3 file dalam 1 folder ke Input?"
+        );
+        assert_eq!(drop_skipped(Language::En, 2), "2 items will be skipped");
+        assert_eq!(drop_skipped(Language::Id, 1), "1 item akan dilewati");
+        assert_eq!(
+            drop_items_question(Language::En, 1),
+            "Move 1 item into Input?"
         );
         assert_eq!(
-            drop_skipped(Language::En, 2),
-            "2 items stay where they are:"
+            drop_items_question(Language::Id, 3),
+            "Pindahkan 3 item ke Input?"
         );
     }
 

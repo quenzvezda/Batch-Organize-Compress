@@ -142,6 +142,31 @@ struct MoveCard {
     stopping: bool,
 }
 
+/// An item dropped on the window, read once when it lands: what it is and, for a file, its
+/// size. The chooser only shows them; the engine inspects the items again before a move.
+#[derive(Debug, Clone)]
+struct DroppedItem {
+    path: PathBuf,
+    kind: EntryKind,
+    /// `None` for a folder (counted by the inspection) or a file that cannot be read.
+    bytes: Option<u64>,
+}
+impl DroppedItem {
+    fn new(path: PathBuf) -> Self {
+        let metadata = std::fs::metadata(&path).ok();
+        let folder = metadata.as_ref().is_some_and(std::fs::Metadata::is_dir);
+        Self {
+            kind: if folder {
+                EntryKind::Folder
+            } else {
+                EntryKind::of_file_name(&path)
+            },
+            bytes: metadata.filter(|m| !m.is_dir()).map(|m| m.len()),
+            path,
+        }
+    }
+}
+
 /// The button clicked in the chooser for dropped items (`drop_prompt`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DropChoice {
@@ -397,8 +422,8 @@ pub struct App {
     /// `Event::MoveFinished`. Scanning, starting and editing the setup wait for it.
     moving: Option<MoveCard>,
     /// Files or folders dropped on the window, waiting for the chooser (`drop_prompt`): *Use
-    /// as Input / Output* for one folder, *Move into Input* for anything.
-    dropped: Option<Vec<PathBuf>>,
+    /// this folder as* Input or Output for one folder, *Move into Input* for anything.
+    dropped: Option<Vec<DroppedItem>>,
     /// *Move into Input* waiting for the engine's count and the confirmation (`drop_confirm`).
     drop_move: Option<DropMove>,
     /// Bundled presets discovered in `locations.presets` as `(PresetName, path)`.
@@ -2941,6 +2966,11 @@ impl App {
 
     fn inventory_summary(&mut self, ui: &mut egui::Ui, inventory: &input::Inventory) {
         let s = i18n::tr(self.ui_prefs.language);
+        // A move runs: its card first, at the top of the workspace.
+        if self.moving.is_some() {
+            self.move_card(ui);
+            ui.add_space(8.0);
+        }
         if inventory.archive_sets > 0 {
             egui::Frame::new()
                 .fill(AMBER.gamma_multiply(0.10))
@@ -2988,10 +3018,7 @@ impl App {
                 });
             ui.add_space(8.0);
         }
-        if self.moving.is_some() {
-            self.move_card(ui);
-            ui.add_space(8.0);
-        } else if self.convert && !inventory.others.is_empty() {
+        if self.moving.is_none() && self.convert && !inventory.others.is_empty() {
             let types = input::extension_counts(&inventory.others, 4);
             self.others_banner(ui, inventory.others.len(), &types, OthersFrom::Inventory);
             ui.add_space(8.0);
@@ -3056,74 +3083,90 @@ impl App {
         (!files.is_empty()).then_some(files)
     }
 
-    /// The move to Archived originals in progress, in place of the banner that started it, or
-    /// the move of dropped items into Input: the file being moved (its full path on hover),
-    /// files and bytes so far, an overall bar and Stop. Not modal, so the window stays usable;
-    /// the engine refuses scans and starts until the move ends.
+    /// The move in progress at the top of the workspace (above the inventory, the queue
+    /// overview or the empty state), laid out like a queue row: a MOVE badge, the title and
+    /// *7/103 files · 136.2 MB of 914.1 MB · 006.jpg* (the file's path on hover), Stop on the
+    /// right, and a bar across the card by bytes (by files while no bytes are counted). Used
+    /// for the move to Archived originals and for dropped items moving into Input. Not modal,
+    /// so the window stays usable; the engine refuses scans and starts until the move ends.
     fn move_card(&mut self, ui: &mut egui::Ui) {
-        let Some(card) = self.moving.clone() else {
+        let Some(moving) = self.moving.clone() else {
             return;
         };
         let lang = self.ui_prefs.language;
         let s = i18n::tr(lang);
-        let name = filename(&card.current);
-        let full = display_path(&Path::new(self.input.trim()).join(&card.current));
         let counts = i18n::move_progress(
             lang,
-            card.done,
-            card.total,
-            card.bytes_done,
-            card.bytes_total,
+            moving.done,
+            moving.total,
+            moving.bytes_done,
+            moving.bytes_total,
         );
-        let mut stop = false;
-        let stop_tip = if card.into_input {
+        let name = filename(&moving.current);
+        let detail = if name.is_empty() {
+            counts
+        } else {
+            format!("{counts} · {name}")
+        };
+        // Relative to Input, or the full path of a dropped file.
+        let path = display_path(&moving.current);
+        let stop_tip = if moving.into_input {
             s.move_into_input_stop_tip
         } else {
             s.move_stop_tip
         };
-        egui::Frame::new()
-            .fill(BLUE.gamma_multiply(0.08))
-            .stroke(egui::Stroke::new(1.0_f32, BLUE.gamma_multiply(0.32)))
-            .corner_radius(7)
-            .inner_margin(egui::Margin::symmetric(12, 9))
+        let mut stop = false;
+        card()
+            .inner_margin(egui::Margin::symmetric(12, 10))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    stop = ui
-                        .add_enabled(
-                            !card.stopping,
-                            egui::Button::new(
-                                RichText::new(if card.stopping {
-                                    s.move_stopping
-                                } else {
-                                    s.move_stop
-                                })
-                                .size(12.0),
+                ui.horizontal(|ui| {
+                    badge(ui, s.move_badge, BLUE);
+                    // The text column leaves room for Stop, so the two never overlap.
+                    let text_width = (ui.available_width() - MOVE_STOP.x - 8.0).max(120.0);
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(text_width, 40.0),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            ui.set_min_width(text_width);
+                            ui.spacing_mut().item_spacing.y = 2.0;
+                            ui.add(
+                                egui::Label::new(RichText::new(moving.title(s)).strong())
+                                    .truncate(),
+                            );
+                            let label = ui.add(
+                                egui::Label::new(RichText::new(&detail).size(12.0).color(MUTED))
+                                    .truncate()
+                                    .show_tooltip_when_elided(false),
+                            );
+                            if !path.is_empty() {
+                                label.on_hover_text(&path);
+                            }
+                        },
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let text = if moving.stopping {
+                            s.move_stopping
+                        } else {
+                            s.move_stop
+                        };
+                        stop = ui
+                            .add_enabled(
+                                !moving.stopping,
+                                egui::Button::new(RichText::new(text).size(12.0))
+                                    .min_size(MOVE_STOP),
                             )
-                            .min_size(Vec2::new(0.0, 28.0)),
-                        )
-                        .on_hover_text(stop_tip)
-                        .on_disabled_hover_text(stop_tip)
-                        .clicked();
-                    ui.vertical(|ui| {
-                        ui.label(RichText::new(card.title(s)).size(12.5).strong());
-                        if !name.is_empty() {
-                            ui.add(egui::Label::new(RichText::new(&name).size(11.5)).truncate())
-                                .on_hover_text(&full);
-                        }
-                        ui.label(RichText::new(&counts).size(11.5).color(MUTED));
+                            .on_hover_text(stop_tip)
+                            .on_disabled_hover_text(stop_tip)
+                            .clicked();
                     });
                 });
-                ui.add_space(6.0);
-                ui.add(
-                    egui::ProgressBar::new(card.fraction())
-                        .fill(BLUE)
-                        .desired_height(5.0),
-                );
+                ui.add_space(8.0);
+                bar_width(ui, ui.available_width(), moving.fraction(), BLUE);
             });
         if stop {
-            if let Some(card) = &mut self.moving {
-                card.stopping = true;
+            if let Some(moving) = &mut self.moving {
+                moving.stopping = true;
             }
             self.send(Command::StopMove);
         }
@@ -3172,7 +3215,9 @@ impl App {
         if dropped.is_empty() || self.drop_move.is_some() {
             return;
         }
-        let one_folder = matches!(dropped.as_slice(), [item] if item.is_dir());
+        // Read once here, not on every frame of the chooser.
+        let dropped: Vec<DroppedItem> = dropped.into_iter().map(DroppedItem::new).collect();
+        let one_folder = matches!(dropped.as_slice(), [item] if item.kind == EntryKind::Folder);
         // Files or several items can only move into Input, which needs an Input folder.
         if !one_folder && !self.folders_ready() {
             self.notice = Some((s.drop_needs_input.into(), false));
@@ -3181,9 +3226,11 @@ impl App {
         self.dropped = Some(dropped);
     }
 
-    /// What the dropped items are for: one folder can become Input or Output, and anything
-    /// can move into Input (`drop_confirm` follows). Moving waits for a closed queue, the end
-    /// of another move and an Input folder; the chooser says which.
+    /// What the dropped items are for. One folder: *Use this folder as* Output or Input, or
+    /// Move into Input. Files or several items: *Move N items into Input?* with a list of
+    /// them (icon, name, the folder they sit in, size). `drop_confirm` follows a move. Moving
+    /// waits for a closed queue, the end of another move and an Input folder; the chooser
+    /// says which.
     fn drop_prompt(&mut self, ctx: &egui::Context) {
         let Some(items) = self.dropped.clone() else {
             return;
@@ -3191,7 +3238,7 @@ impl App {
         let lang = self.ui_prefs.language;
         let s = i18n::tr(lang);
         let editable = self.can_edit();
-        let one_folder = matches!(items.as_slice(), [item] if item.is_dir());
+        let one_folder = matches!(items.as_slice(), [item] if item.kind == EntryKind::Folder);
         let input_ready = self.folders_ready();
         let move_locked = if self.moving.is_some() {
             Some(s.drop_move_wait)
@@ -3202,76 +3249,55 @@ impl App {
         } else {
             None
         };
-        const SHOWN: usize = 3;
-        let mut choice = None;
-        let modal = egui::Modal::new(egui::Id::new("dropped_items"))
-            .frame(card().inner_margin(20))
-            .show(ctx, |ui| {
-                ui.set_width(460.0);
-                let title = if one_folder {
-                    s.drop_title.to_owned()
-                } else {
-                    i18n::dropped_items(lang, items.len())
-                };
-                ui.label(RichText::new(title).size(15.0).strong());
-                for item in items.iter().take(SHOWN) {
-                    ui.add(
-                        egui::Label::new(RichText::new(display_path(item)).color(BLUE)).truncate(),
-                    )
-                    .on_hover_text(display_path(item));
-                }
-                if items.len() > SHOWN {
-                    let more = i18n::and_more(lang, items.len() - SHOWN);
-                    ui.label(RichText::new(more).size(12.0).color(MUTED));
-                }
-                if one_folder && !editable {
+        let modal = dialog(ctx, "dropped_items", |ui| {
+            if one_folder {
+                dialog_header(ui, s.drop_title, Some(s.drop_folder_subtitle));
+                folder_card(ui, &items[0].path);
+                if !editable {
                     ui.label(RichText::new(s.paths_locked_note).size(12.0).color(AMBER));
                 }
-                if let Some(why) = move_locked {
-                    ui.label(RichText::new(why).size(12.0).color(AMBER));
-                }
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    if ui.button(s.inv_others_cancel).clicked() {
-                        choice = Some(DropChoice::Cancel);
-                    }
-                    if one_folder {
-                        if ui
-                            .add_enabled(editable, egui::Button::new(s.drop_use_output))
-                            .clicked()
-                        {
-                            choice = Some(DropChoice::Output);
-                        }
-                        if ui
-                            .add_enabled(editable, primary(s.drop_use_input))
-                            .clicked()
-                        {
-                            choice = Some(DropChoice::Input);
-                        }
-                    }
-                    let button = if one_folder {
-                        egui::Button::new(s.drop_move_into_input)
-                    } else {
-                        primary(s.drop_move_into_input)
-                    };
-                    if ui
-                        .add_enabled(editable && input_ready, button)
-                        .on_hover_text(s.drop_move_tip)
-                        .on_disabled_hover_text(move_locked.unwrap_or(s.drop_move_tip))
-                        .clicked()
-                    {
-                        choice = Some(DropChoice::Move);
-                    }
-                });
-            });
+            } else {
+                let title = i18n::drop_items_question(lang, items.len());
+                dialog_header(ui, &title, Some(s.drop_from_explorer));
+                dropped_list(ui, &items, s.drop_kind_folder);
+            }
+            if let Some(why) = move_locked {
+                ui.label(RichText::new(why).size(12.0).color(AMBER));
+            }
+            let cancel = DialogButton::new(s.inv_others_cancel);
+            let move_in = DialogButton::new(s.drop_move_into_input)
+                .enabled(editable && input_ready)
+                .tips(s.drop_move_tip, move_locked.unwrap_or(s.drop_move_tip));
+            if one_folder {
+                let buttons = [
+                    cancel,
+                    DialogButton::new(s.drop_use_output).enabled(editable),
+                    move_in,
+                    DialogButton::primary(s.drop_use_input).enabled(editable),
+                ];
+                dialog_buttons(ui, &buttons).map(|i| {
+                    [
+                        DropChoice::Cancel,
+                        DropChoice::Output,
+                        DropChoice::Move,
+                        DropChoice::Input,
+                    ][i]
+                })
+            } else {
+                let buttons = [cancel, move_in.as_primary()];
+                dialog_buttons(ui, &buttons).map(|i| [DropChoice::Cancel, DropChoice::Move][i])
+            }
+        });
+        let choice = modal.inner;
         if choice.is_some() || modal.should_close() {
             self.dropped = None;
         }
         match choice {
-            Some(DropChoice::Input) => self.input = display_path(&items[0]),
-            Some(DropChoice::Output) => self.output = display_path(&items[0]),
+            Some(DropChoice::Input) => self.input = display_path(&items[0].path),
+            Some(DropChoice::Output) => self.output = display_path(&items[0].path),
             Some(DropChoice::Move) => {
                 let input = PathBuf::from(self.input.trim());
+                let items: Vec<PathBuf> = items.into_iter().map(|item| item.path).collect();
                 self.send(Command::InspectDrop {
                     items: items.clone(),
                     input: input.clone(),
@@ -3287,8 +3313,9 @@ impl App {
     }
 
     /// The confirmation of *Move into Input*, once the engine has counted the dropped items:
-    /// how many files in how many folders and how much data, that the move cannot be undone,
-    /// that another drive means a copy, and the items that will stay where they are.
+    /// *Move 103 files in 1 folder into Input?*, the size and the Input folder, that the move
+    /// cannot be undone, a note when Input is on another drive, and the items that will be
+    /// skipped (collapsed).
     fn drop_confirm(&mut self, ctx: &egui::Context) {
         let Some(waiting) = self.drop_move.clone() else {
             return;
@@ -3297,84 +3324,87 @@ impl App {
         let s = i18n::tr(lang);
         let busy = self.busy();
         const SHOWN: usize = 5;
-        let mut choice = None;
-        let modal = egui::Modal::new(egui::Id::new("drop_move_confirm"))
-            .frame(card().inner_margin(20))
-            .show(ctx, |ui| {
-                ui.set_width(480.0);
-                let Some(found) = &waiting.inspected else {
-                    ui.horizontal(|ui| {
-                        ui.spinner();
-                        ui.label(RichText::new(s.drop_checking).size(14.0).strong());
-                    });
-                    ui.add_space(8.0);
-                    if ui.button(s.inv_others_cancel).clicked() {
-                        choice = Some(false);
-                    }
-                    return;
-                };
-                let question = i18n::drop_move_question(
-                    lang,
-                    found.files,
-                    found.folders,
-                    &archive::size(found.bytes),
-                );
-                ui.label(RichText::new(question).size(14.0).strong());
-                ui.add(
-                    egui::Label::new(RichText::new(display_path(&waiting.input)).color(BLUE))
-                        .truncate(),
-                )
-                .on_hover_text(display_path(&waiting.input));
-                ui.label(RichText::new(s.drop_no_undo).size(12.0).color(MUTED));
-                if found.cross_volume {
-                    ui.label(RichText::new(s.drop_cross_volume).size(12.0).color(AMBER));
-                }
-                let skipped: Vec<(String, &str)> = found
-                    .collisions
-                    .iter()
-                    .map(|path| (display_path(path), s.drop_collision))
-                    .chain(
-                        found
-                            .rejected
-                            .iter()
-                            .map(|(path, why)| (display_path(path), why.as_str())),
-                    )
-                    .collect();
-                if !skipped.is_empty() {
-                    ui.add_space(4.0);
-                    let heading = i18n::drop_skipped(lang, skipped.len());
-                    ui.label(RichText::new(heading).size(12.0).strong());
-                    for (path, why) in skipped.iter().take(SHOWN) {
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(format!("{path} — {why}"))
-                                    .size(11.5)
-                                    .color(MUTED),
-                            )
-                            .truncate(),
-                        )
-                        .on_hover_text(format!("{path}\n{why}"));
-                    }
-                    if skipped.len() > SHOWN {
-                        let more = i18n::and_more(lang, skipped.len() - SHOWN);
-                        ui.label(RichText::new(more).size(11.5).color(MUTED));
-                    }
-                }
-                ui.add_space(8.0);
+        let modal = dialog(ctx, "drop_move_confirm", |ui| {
+            let cancel = DialogButton::new(s.inv_others_cancel);
+            let Some(found) = &waiting.inspected else {
                 ui.horizontal(|ui| {
-                    if ui.button(s.inv_others_cancel).clicked() {
-                        choice = Some(false);
-                    }
-                    // An empty dropped folder still moves; nothing to move leaves only Cancel.
-                    let movable = found.files + found.folders > 0;
-                    if ui
-                        .add_enabled(movable && !busy, primary(s.drop_confirm_move))
-                        .clicked()
-                    {
-                        choice = Some(true);
-                    }
+                    ui.spinner();
+                    ui.label(RichText::new(s.drop_checking).size(15.0).strong());
                 });
+                ui.label(RichText::new(s.drop_from_explorer).size(12.0).color(MUTED));
+                return dialog_buttons(ui, &[cancel]).map(|_| false);
+            };
+            dialog_header(
+                ui,
+                &i18n::drop_move_question(lang, found.files, found.folders),
+                None,
+            );
+            let input = display_path(&waiting.input);
+            ui.horizontal(|ui| {
+                badge(ui, &archive::size(found.bytes), BLUE);
+                ui.label(RichText::new("→").color(MUTED));
+                ui.label(RichText::new("🗁").size(15.0).color(BLUE));
+                ui.add(
+                    egui::Label::new(RichText::new(&input).size(12.5))
+                        .truncate()
+                        .show_tooltip_when_elided(false),
+                )
+                .on_hover_text(&input);
             });
+            ui.scope(|ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                for line in [s.drop_not_copied, s.drop_no_undo, s.drop_nothing_replaced] {
+                    ui.label(RichText::new(line).size(12.0).color(MUTED));
+                }
+            });
+            if found.cross_volume {
+                note(ui, AMBER, s.drop_cross_volume_title, s.drop_cross_volume);
+            }
+            let skipped: Vec<(&Path, &str)> = found
+                .collisions
+                .iter()
+                .map(|path| (path.as_path(), s.drop_collision))
+                .chain(
+                    found
+                        .rejected
+                        .iter()
+                        .map(|(path, why)| (path.as_path(), why.as_str())),
+                )
+                .collect();
+            if !skipped.is_empty() {
+                let heading = i18n::drop_skipped(lang, skipped.len());
+                egui::CollapsingHeader::new(RichText::new(heading).size(12.0))
+                    .id_salt("drop_skipped")
+                    .default_open(false)
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        for (path, why) in skipped.iter().take(SHOWN) {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(format!("{} — {why}", filename(path)))
+                                        .size(12.0)
+                                        .color(MUTED),
+                                )
+                                .truncate()
+                                .show_tooltip_when_elided(false),
+                            )
+                            .on_hover_text(format!("{}\n{why}", display_path(path)));
+                        }
+                        if skipped.len() > SHOWN {
+                            let more = i18n::and_more(lang, skipped.len() - SHOWN);
+                            ui.label(RichText::new(more).size(12.0).color(MUTED));
+                        }
+                    });
+            }
+            // An empty dropped folder still moves; nothing to move leaves only Cancel.
+            let movable = found.files + found.folders > 0;
+            let buttons = [
+                cancel,
+                DialogButton::primary(s.drop_confirm_move).enabled(movable && !busy),
+            ];
+            dialog_buttons(ui, &buttons).map(|i| i == 1)
+        });
+        let choice = modal.inner;
         if choice.is_some() || modal.should_close() {
             self.drop_move = None;
         }
@@ -3401,33 +3431,19 @@ impl App {
             self.others_prompt = None;
             return;
         };
-        let s = i18n::tr(self.ui_prefs.language);
+        let lang = self.ui_prefs.language;
+        let s = i18n::tr(lang);
         let archived = self.archived_originals.trim().to_owned();
-        let mut choice = None;
-        let modal = egui::Modal::new(egui::Id::new("move_other_files"))
-            .frame(card().inner_margin(20))
-            .show(ctx, |ui| {
-                ui.set_width(440.0);
-                ui.label(
-                    RichText::new(i18n::others_move_question(
-                        self.ui_prefs.language,
-                        count,
-                        &archived,
-                    ))
-                    .size(14.0)
-                    .strong(),
-                );
-                ui.label(RichText::new(s.inv_others_detail).size(12.0).color(MUTED));
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    if ui.button(s.inv_others_cancel).clicked() {
-                        choice = Some(false);
-                    }
-                    if ui.add(primary(s.inv_others_confirm)).clicked() {
-                        choice = Some(true);
-                    }
-                });
-            });
+        let modal = dialog(ctx, "move_other_files", |ui| {
+            let question = i18n::others_move_question(lang, count, &archived);
+            dialog_header(ui, &question, Some(s.inv_others_detail));
+            let buttons = [
+                DialogButton::new(s.inv_others_cancel),
+                DialogButton::primary(s.inv_others_confirm),
+            ];
+            dialog_buttons(ui, &buttons).map(|i| i == 1)
+        });
+        let choice = modal.inner;
         if choice.is_some() || modal.should_close() {
             self.others_prompt = None;
         }
@@ -4745,8 +4761,132 @@ fn primary(label: &str) -> egui::Button<'_> {
     .corner_radius(7)
     .min_size(Vec2::new(155.0, 42.0))
 }
-/// Height of a row in the inventory tree.
+/// Width of the drop dialogs and the move confirmation, the same for each step so the
+/// dialog does not jump in size.
+const DIALOG_WIDTH: f32 = 520.0;
+/// Every button of a dialog's row: the same height, the primary action included.
+const DIALOG_BUTTON: Vec2 = Vec2::new(88.0, 36.0);
+/// Stop on the move card.
+const MOVE_STOP: Vec2 = Vec2::new(88.0, 32.0);
+/// Height of a row in the inventory tree and the dropped items list.
 const LIST_ROW: f32 = 26.0;
+
+/// A button of `dialog_buttons`.
+#[derive(Clone, Copy)]
+struct DialogButton<'a> {
+    label: &'a str,
+    primary: bool,
+    enabled: bool,
+    /// Shown on hover while enabled, and while disabled.
+    tips: Option<(&'a str, &'a str)>,
+}
+impl<'a> DialogButton<'a> {
+    fn new(label: &'a str) -> Self {
+        Self {
+            label,
+            primary: false,
+            enabled: true,
+            tips: None,
+        }
+    }
+    fn primary(label: &'a str) -> Self {
+        Self::new(label).as_primary()
+    }
+    fn as_primary(self) -> Self {
+        Self {
+            primary: true,
+            ..self
+        }
+    }
+    fn enabled(self, enabled: bool) -> Self {
+        Self { enabled, ..self }
+    }
+    fn tips(self, enabled: &'a str, disabled: &'a str) -> Self {
+        Self {
+            tips: Some((enabled, disabled)),
+            ..self
+        }
+    }
+}
+
+/// A modal dialog: `card()` at `DIALOG_WIDTH` with 8 px spacing. A click outside or Esc
+/// closes it (`ModalResponse::should_close`).
+fn dialog<R>(
+    ctx: &egui::Context,
+    id: &str,
+    add: impl FnOnce(&mut egui::Ui) -> R,
+) -> egui::ModalResponse<R> {
+    egui::Modal::new(egui::Id::new(id))
+        .frame(card().inner_margin(20))
+        .show(ctx, |ui| {
+            ui.set_width(DIALOG_WIDTH);
+            ui.spacing_mut().item_spacing = Vec2::splat(8.0);
+            add(ui)
+        })
+}
+
+/// A dialog's title (15 pt) and, when given, its muted subtitle (12 pt).
+fn dialog_header(ui: &mut egui::Ui, title: &str, subtitle: Option<&str>) {
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing.y = 3.0;
+        ui.add(egui::Label::new(RichText::new(title).size(15.0).strong()).wrap());
+        if let Some(subtitle) = subtitle {
+            ui.label(RichText::new(subtitle).size(12.0).color(MUTED));
+        }
+    });
+}
+
+/// A dialog's button row, right-aligned in the order given: Cancel first (leftmost), the
+/// primary action last (rightmost). All buttons are `DIALOG_BUTTON` high. Returns the
+/// index of the button clicked.
+fn dialog_buttons(ui: &mut egui::Ui, buttons: &[DialogButton]) -> Option<usize> {
+    ui.add_space(4.0);
+    let mut clicked = None;
+    ui.allocate_ui_with_layout(
+        Vec2::new(ui.available_width(), DIALOG_BUTTON.y),
+        egui::Layout::right_to_left(egui::Align::Center),
+        |ui| {
+            for (index, button) in buttons.iter().enumerate().rev() {
+                let widget = if button.primary {
+                    primary(button.label)
+                } else {
+                    egui::Button::new(button.label)
+                }
+                .min_size(DIALOG_BUTTON);
+                let mut response = ui.add_enabled(button.enabled, widget);
+                if let Some((enabled, disabled)) = button.tips {
+                    response = response
+                        .on_hover_text(enabled)
+                        .on_disabled_hover_text(disabled);
+                }
+                if response.clicked() {
+                    clicked = Some(index);
+                }
+            }
+        },
+    );
+    clicked
+}
+
+/// A framed note in the archive banner's style: a short strong title and one muted line.
+fn note(ui: &mut egui::Ui, color: Color32, title: &str, text: &str) {
+    egui::Frame::new()
+        .fill(color.gamma_multiply(0.08))
+        .stroke(egui::Stroke::new(1.0_f32, color.gamma_multiply(0.38)))
+        .corner_radius(7)
+        .inner_margin(egui::Margin::symmetric(12, 8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 2.0;
+            ui.label(
+                RichText::new(format!("⚠ {title}"))
+                    .size(12.5)
+                    .strong()
+                    .color(color),
+            );
+            ui.label(RichText::new(text).size(12.0).color(MUTED));
+        });
+}
 
 /// The icon of an entry and its colour, as the queue badges colour them (DIR and IMG blue,
 /// VID amber, ARC violet). An open folder shows the open folder.
@@ -4815,6 +4955,102 @@ fn list_row(
     }
 }
 
+/// The folder a path sits in, as shown; empty for a drive root.
+fn parent_text(path: &Path) -> String {
+    path.parent().map(display_path).unwrap_or_default()
+}
+
+/// A dropped folder in the chooser: the folder icon, its name, and the folder it sits in
+/// (shortened, the full path on hover).
+fn folder_card(ui: &mut egui::Ui, path: &Path) {
+    let full = display_path(path);
+    egui::Frame::new()
+        .fill(INPUT_BG)
+        .stroke(egui::Stroke::new(1.0_f32, LINE))
+        .corner_radius(7)
+        .inner_margin(egui::Margin::symmetric(12, 10))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("🗀").size(22.0).color(BLUE));
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    ui.add(
+                        egui::Label::new(RichText::new(filename(path)).size(14.0).strong())
+                            .truncate()
+                            .show_tooltip_when_elided(false),
+                    )
+                    .on_hover_text(&full);
+                    let parent = parent_text(path);
+                    if !parent.is_empty() {
+                        ui.add(
+                            egui::Label::new(RichText::new(parent).size(12.0).color(MUTED))
+                                .truncate()
+                                .show_tooltip_when_elided(false),
+                        )
+                        .on_hover_text(&full);
+                    }
+                });
+            });
+        });
+}
+
+/// The dropped files and folders, about six rows in view: icon, name, the folder they sit
+/// in (shortened, the full path on hover) and on the right a file's size or `folder`.
+fn dropped_list(ui: &mut egui::Ui, items: &[DroppedItem], folder: &str) {
+    const ROWS: f32 = 6.0;
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(8.0, 2.0);
+        egui::ScrollArea::vertical()
+            .id_salt("dropped_items_list")
+            .scroll_source(MOUSE_SCROLL)
+            .auto_shrink([false, true])
+            .max_height(ROWS * (LIST_ROW + 2.0) - 2.0)
+            .show_rows(ui, LIST_ROW, items.len(), |ui, rows| {
+                for row in rows {
+                    let item = &items[row];
+                    let full = display_path(&item.path);
+                    list_row(ui, row, false, |ui| {
+                        let size = match (item.kind, item.bytes) {
+                            (EntryKind::Folder, _) => folder.to_owned(),
+                            (_, Some(bytes)) => archive::size(bytes),
+                            (_, None) => String::new(),
+                        };
+                        ui.add(
+                            egui::Label::new(RichText::new(size).size(12.0).color(MUTED))
+                                .selectable(false)
+                                .wrap_mode(egui::TextWrapMode::Extend),
+                        );
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            let (glyph, color) = kind_icon(item.kind, false);
+                            ui.add(
+                                egui::Label::new(RichText::new(glyph).size(14.0).color(color))
+                                    .selectable(false),
+                            );
+                            ui.add(
+                                egui::Label::new(RichText::new(filename(&item.path)).strong())
+                                    .selectable(false)
+                                    .truncate()
+                                    .show_tooltip_when_elided(false),
+                            )
+                            .on_hover_text(&full);
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(parent_text(&item.path))
+                                        .size(12.0)
+                                        .color(MUTED),
+                                )
+                                .selectable(false)
+                                .truncate()
+                                .show_tooltip_when_elided(false),
+                            )
+                            .on_hover_text(&full);
+                        });
+                    });
+                }
+            });
+    });
+}
 enum PathPicker {
     Folder,
     /// A HandBrake preset; Browse starts in this bundled presets folder unless the field
@@ -5082,7 +5318,11 @@ fn group_progress(
 }
 /// A thin 110 px progress bar that stays empty at 0% (egui's bar draws a dot there).
 fn bar(ui: &mut egui::Ui, fraction: f32, color: Color32) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(110.0, 6.0), egui::Sense::hover());
+    bar_width(ui, 110.0, fraction, color);
+}
+/// `bar` at another width, such as across the move card.
+fn bar_width(ui: &mut egui::Ui, width: f32, fraction: f32, color: Color32) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 6.0), egui::Sense::hover());
     let painter = ui.painter();
     painter.rect_filled(rect, 3, BG);
     let fraction = fraction.clamp(0.0, 1.0);

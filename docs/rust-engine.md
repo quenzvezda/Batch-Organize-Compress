@@ -65,10 +65,13 @@ in Input, reported as kept with the reason `Stopped` (the notice starts *Stopped
 12 files to Archived originals.*). Closing the window stops the move the same way and waits
 for that file.
 
-The GUI shows the move in place of the banner that started it: the file being moved (its
-full path on hover), *3/120 files · 1.2 GB of 4.8 GB*, an overall bar (by bytes) and
-**Stop**. The status line says the same; scanning, starting and the setup wait until
-`MoveFinished`.
+The GUI shows the move as a card at the top of the workspace (above the inventory, the
+queue overview or the empty state), laid out like a queue row: a MOVE badge, the title
+(*Moving files to Archived originals*) and *3/120 files · 1.2 GB of 4.8 GB · notes.txt*
+(the file's path on hover), **Stop** on the right, and a bar across the card by bytes (by
+files while no bytes are counted). The banner that started the move is hidden meanwhile.
+The status line says the same with a spinner; scanning, starting and the setup wait until
+`MoveFinished`. The result is the usual notice above the status line.
 
 **After planning.** Once a plan exists the queue replaces the Input inventory, so its
 overview (not inside a group) shows the same banner and **Move to Archived originals** for
@@ -471,10 +474,15 @@ is the drop target because winit 0.30, which eframe 0.33 uses, ignores the curso
 of its Windows `IDropTarget` callbacks (`DragEnter`, `DragOver` and `Drop` take `_pt`), so
 a drop cannot be matched to the field under the cursor. A chooser asks what the drop is for:
 
-- **One folder:** *Use as Input*, *Use as Output* (fill that field, only while the setup is
-  editable, as for the fields themselves) or *Move into Input*.
-- **Files, or several items:** only *Move into Input*. Without an Input folder the drop
-  only gives a notice.
+- **One folder:** *Use this folder as*, with the folder's name and the folder it sits in,
+  and Cancel · Output · Move into Input · **Input**. Output and Input fill that field, only
+  while the setup is editable, as for the fields themselves.
+- **Files, or several items:** *Move 3 items into Input?*, with a list of them (an icon by
+  kind, the name, the folder it sits in and a file's size; about six rows in view), and
+  Cancel · **Move into Input**. Without an Input folder the drop only gives a notice.
+
+The chooser and the confirmation below share one width and button row: Cancel leftmost, the
+main action rightmost, all buttons the same height. Esc or a click outside cancels.
 
 **Move into Input** moves (never copies) the dropped items into Input under their own names:
 a loose file lands in Input itself, a folder keeps its structure below Input. It needs no
@@ -494,10 +502,12 @@ source never changes under it.
    already has its name, or an item dropped before it took that name (compared without
    case); it is skipped, never merged or replaced, as `Move to Archived originals` skips a
    file whose target exists.
-2. The confirmation states *Move 120 files in 4 folders (1.2 GB) into Input?*, that the move
-   cannot be undone, and for another drive that each file is copied, checked and deleted,
-   which takes a while for large videos. It lists the first skipped items with their
-   reason. The confirmation is the only safeguard: there is no undo.
+2. The confirmation asks *Move 120 files in 4 folders into Input?* with the size and the
+   Input folder, says that the items are moved, not copied, that this cannot be undone and
+   that nothing in Input is replaced, and for another drive adds an *Other drive* note:
+   each file is copied, checked and deleted at its source, which takes a while for large
+   videos. The skipped items are listed under a collapsed *2 items will be skipped*, the
+   first five with their reason. The confirmation is the only safeguard: there is no undo.
 3. `Command::MoveIntoInput` carries the `request_id` of that inspection; another or older
    one is refused (*This drop is no longer current.*). The engine logs `drop_move_started`
    (items, files, bytes, folders, `cross_volume`) and starts the mover's thread
@@ -512,7 +522,7 @@ source never changes under it.
 
 Progress, Stop and closing work as for [the move to Archived originals](#batch-entry-points):
 `Event::MoveProgress` (with `into_input`) drives the same card, titled *Moving files into
-Input*, with the full path of the file being moved; **Stop** lets the file in progress (or
+Input*, with the full path of the file being moved on hover; **Stop** lets the file in progress (or
 the folder being renamed) finish and leaves the rest where it is, a folder moved file by
 file then partly in Input and partly at its source. Meanwhile other commands that read
 Input are refused with *Wait until the files have been moved into Input.* When the thread
