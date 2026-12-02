@@ -59,6 +59,11 @@ pub struct Outcome {
     pub height: u32,
     /// Size of the written JPEG.
     pub bytes: u64,
+    /// True when the source JPEG itself was written instead of the encode (`keep_original`):
+    /// it needed no resize and the encode was not smaller. `bytes` is then its size.
+    pub kept_original: bool,
+    /// Size of the encode, also when the original was kept instead.
+    pub encoded_bytes: u64,
     /// Length of the EXIF block copied into the JPEG (0 without one).
     pub exif_bytes: usize,
     /// False when the Huffman optimization failed and the standard tables were kept (a
@@ -98,7 +103,11 @@ pub fn convert(
 
     let started = Instant::now();
     let decoded = decode(&data, input)?;
-    drop(data);
+    // A JPEG that may be written as it is: kept until the encode can be compared with it.
+    // The memory estimate already counts the file bytes for the whole conversion.
+    let mut original = (keepable(&decoded.format)
+        && thumbnail_size(decoded.pixels.width, decoded.pixels.height, max).is_none())
+    .then_some(data);
     let decode_ms = elapsed(started);
     let (source_width, source_height) = (decoded.pixels.width, decoded.pixels.height);
     stopped()?;
@@ -114,8 +123,12 @@ pub fn convert(
     let encode_ms = elapsed(started);
     stopped()?;
 
+    let encoded_bytes = jpeg.len() as u64;
+    original = original.filter(|original| jpeg.len() >= original.len());
+    let kept_original = original.is_some();
+    let written = original.unwrap_or(jpeg);
     let started = Instant::now();
-    write(output, &jpeg)?;
+    write(output, &written)?;
     Ok(Outcome {
         format: decoded.format,
         decoder: decoded.decoder,
@@ -123,7 +136,9 @@ pub fn convert(
         source_height,
         width: pixels.width,
         height: pixels.height,
-        bytes: jpeg.len() as u64,
+        bytes: written.len() as u64,
+        kept_original,
+        encoded_bytes,
         exif_bytes: exif.map_or(0, |exif| exif.len()),
         huffman_optimized,
         read_ms,
@@ -131,6 +146,15 @@ pub fn convert(
         resize_ms,
         encode_ms,
         write_ms: elapsed(started),
+    })
+}
+
+/// Whether a source decoded as `format` may be published as it is when re-encoding it would
+/// not make it smaller: a JPEG in YCbCr, RGB or greyscale. CMYK and YCCK JPEGs are always
+/// converted, because many viewers show them wrongly and the output is meant to be RGB.
+fn keepable(format: &str) -> bool {
+    format.strip_prefix("Jpeg/").is_some_and(|colour| {
+        !colour.eq_ignore_ascii_case("cmyk") && !colour.eq_ignore_ascii_case("ycck")
     })
 }
 
@@ -1037,6 +1061,56 @@ mod tests {
         );
         assert_eq!(estimate >> 20, 208);
     }
+    #[test]
+    fn a_jpeg_is_kept_when_its_encode_is_not_smaller() {
+        let root = tempfile::tempdir().unwrap();
+        // Detailed content, as in a photo: a flat image compresses to almost nothing.
+        let mut seed = 0x2545_F491_u32;
+        let rgb = RgbImage::from_fn(64, 48, |_, _| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            let [r, g, b, _] = seed.to_le_bytes();
+            Rgb([r, g, b])
+        });
+        // Quality 40: re-encoding it at 85 makes it larger, so the source is published.
+        let small = root.path().join("small.jpg");
+        save_jpeg_quality(&small, (64, 48), rgb.as_raw(), 40);
+        let (outcome, output) = run(&small, MAX).unwrap();
+        assert!(outcome.kept_original, "{outcome:?}");
+        assert!(outcome.encoded_bytes >= outcome.bytes);
+        assert_eq!(fs::read(&output).unwrap(), fs::read(&small).unwrap());
+        // Quality 100: the encode at 85 is smaller and is used.
+        let large = root.path().join("large.jpg");
+        save_jpeg_quality(&large, (64, 48), rgb.as_raw(), 100);
+        let (outcome, output) = run(&large, MAX).unwrap();
+        assert!(!outcome.kept_original);
+        assert_eq!(outcome.bytes, fs::metadata(&output).unwrap().len());
+        assert!(outcome.bytes < fs::metadata(&large).unwrap().len());
+        // A resize always uses the encode, however small the source.
+        let resized = root.path().join("resized.jpg");
+        fs::copy(&small, &resized).unwrap();
+        let (outcome, _) = run(&resized, (32, 32)).unwrap();
+        assert!(!outcome.kept_original);
+        assert_eq!((outcome.width, outcome.height), (32, 24));
+        // A PNG is never kept, and neither is a CMYK JPEG.
+        assert!(!keepable("Png/Rgb8"));
+        assert!(!keepable("Jpeg/CMYK") && !keepable("Jpeg/YCCK"));
+        assert!(keepable("Jpeg/YCbCr") && keepable("Jpeg/Luma"));
+    }
+
+    fn save_jpeg_quality(path: &Path, size: (u32, u32), rgb: &[u8], quality: u8) {
+        jpeg_encoder::Encoder::new_file(path, quality)
+            .unwrap()
+            .encode(
+                rgb,
+                size.0 as u16,
+                size.1 as u16,
+                jpeg_encoder::ColorType::Rgb,
+            )
+            .unwrap();
+    }
+
     /// A WebP header alone: `RIFF`, `WEBP`, then `chunk` with `body`. Enough for `probe`
     /// and the animation check, not for decoding.
     fn webp_header(chunk: &[u8; 4], body: &[u8]) -> Vec<u8> {
@@ -2127,10 +2201,12 @@ with Image.open(source) as image:
             let (a, b) = (decoded(&ours), decoded(&theirs));
             assert_eq!(a.dimensions(), b.dimensions(), "{name}");
             assert_eq!(jpeg_exif(&ours), jpeg_exif(&theirs), "{name}");
-            let (x, y) = (
-                fs::metadata(&ours).unwrap().len(),
-                fs::metadata(&theirs).unwrap().len(),
-            );
+            // The encoder is compared, also where the source JPEG was kept instead of it.
+            let outcome = rust.as_ref().unwrap();
+            if outcome.kept_original {
+                eprintln!("{name}: source kept ({} B), encode compared", outcome.bytes);
+            }
+            let (x, y) = (outcome.encoded_bytes, fs::metadata(&theirs).unwrap().len());
             let ratio = x as f64 / y as f64 - 1.0;
             let quality = psnr(&a, &b);
             eprintln!(

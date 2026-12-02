@@ -97,7 +97,14 @@ result is `Send`, so it can run on any thread.
    with averaged chroma at every quality, baseline, one interleaved scan, the EXIF block
    as APP1 (Pillow's limit of 65533 bytes applies). The Huffman tables are then optimized
    losslessly (below).
-6. **Write** the staging file (`create_new`, so nothing is overwritten) and `sync_all` it.
+6. **Keep the source when it is not worth it.** If the source is a JPEG in YCbCr, RGB or
+   greyscale, needed no resize, and the encode is at least as large as the source, the
+   source bytes are written instead (`Outcome::kept_original`). A second lossy generation
+   that does not even save space only loses quality, which mostly happens to JPEGs that are
+   already small or saved below the chosen quality. The source bytes are still in memory
+   from step 1, so this costs no extra read or write: the encode is simply discarded. CMYK
+   and YCCK JPEGs, PNG, GIF, BMP and WebP are always converted.
+7. **Write** the staging file (`create_new`, so nothing is overwritten) and `sync_all` it.
 
 `cancel` is checked between these steps; a step is not interrupted. A stop or an error
 leaves no output file.
@@ -296,7 +303,8 @@ restored queue converts those images again from the start. Before an image start
 budget counts for it. Staging, publication, checkpoints
 and Keep original modified time are unchanged. `job_started` has null `converter_pid`
 and `executable`; `conversion_staged` has an `image` object with the format, source and
-output sizes, bytes, EXIF length, `decoder` (`zune`, `jpeg-decoder` or `image`),
+output sizes, bytes, `kept_original` and `encoded_bytes` (the encode's size, also when the
+source was written instead), EXIF length, `decoder` (`zune`, `jpeg-decoder` or `image`),
 `huffman_optimized` and `read_ms`, `decode_ms`,
 `resize_ms`, `encode_ms`, `write_ms` (see [debugging.md](debugging.md)).
 
