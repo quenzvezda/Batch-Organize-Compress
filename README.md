@@ -48,6 +48,7 @@ Use `cargo build --release --locked` for `target\release\batch-mover.exe`, or `s
 - [Diagnostics and troubleshooting](docs/debugging.md)
 - [Contributing](CONTRIBUTING.md)
 - [Changelog](CHANGELOG.md)
+- [Roadmap](docs/roadmap.md)
 
 ## License
 
