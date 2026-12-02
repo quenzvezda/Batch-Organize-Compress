@@ -167,8 +167,25 @@ impl Reading {
 /// Bytes enough to recognize every supported container.
 const SNIFF: usize = 200;
 
+/// MPEG-TS packets are 188 bytes, each starting with the sync byte 0x47; M2TS (Blu-ray, AVCHD)
+/// prefixes every packet with a 4-byte timestamp, so its first sync byte is at 4.
+fn transport_stream(head: &[u8]) -> bool {
+    let synced = |at: usize| head.len() > at + 188 && head[at] == 0x47 && head[at + 188] == 0x47;
+    synced(0) || synced(4)
+}
+
+/// Whether the file at `path` starts like an MPEG transport stream (see `transport_stream`).
+/// `.ts` is also the extension of TypeScript sources, so the scan and the planner ask this
+/// before they take a `.ts` file for a video (`model::detected_media_kind`). Reads only the
+/// first bytes; a file that cannot be read is not one.
+pub fn is_mpeg_ts(path: &Path) -> bool {
+    let mut head = Vec::with_capacity(SNIFF);
+    File::open(path)
+        .and_then(|file| file.take(SNIFF as u64).read_to_end(&mut head))
+        .is_ok_and(|_| transport_stream(&head))
+}
+
 fn sniff(head: &[u8]) -> Container {
-    let transport = |at: usize| head.len() > at + 188 && head[at] == 0x47 && head[at + 188] == 0x47;
     if iso::sniff(head) {
         Container::Mp4
     } else if mkv::sniff(head) {
@@ -177,7 +194,7 @@ fn sniff(head: &[u8]) -> Container {
         Container::Avi
     } else if asf::sniff(head) {
         Container::Asf
-    } else if transport(0) || transport(4) {
+    } else if transport_stream(head) {
         Container::MpegTs
     } else {
         Container::Unknown
@@ -682,6 +699,30 @@ mod tests {
         );
         // Only an MP4 can be patched.
         assert_eq!(restore(&path, LATER).unwrap_err().problem, Problem::Damaged);
+    }
+
+    #[test]
+    fn mpeg_ts_is_told_apart_from_typescript_by_its_sync_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let write = |name: &str, bytes: &[u8]| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, bytes).unwrap();
+            path
+        };
+        let packets = |offset: usize| {
+            let mut bytes = vec![0u8; offset + 188 * 2];
+            bytes[offset] = 0x47;
+            bytes[offset + 188] = 0x47;
+            bytes
+        };
+        assert!(is_mpeg_ts(&write("clip.ts", &packets(0))));
+        assert!(is_mpeg_ts(&write("clip.m2ts", &packets(4))));
+        // TypeScript, even one that starts with the sync byte's character `G`.
+        let source = "Good: string = 'typescript';\n".repeat(20);
+        assert!(!is_mpeg_ts(&write("app.ts", source.as_bytes())));
+        // A single packet's worth is too short to be sure, and a missing file is no stream.
+        assert!(!is_mpeg_ts(&write("short.ts", &packets(0)[..188])));
+        assert!(!is_mpeg_ts(&dir.path().join("missing.ts")));
     }
 
     // ---- Matroska fixtures ----

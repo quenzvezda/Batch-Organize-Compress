@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- A `.ts` file is a video only when it starts like an MPEG transport stream (sync byte 0x47 at offsets 0 and 188). A TypeScript `.ts` file is listed with the other non-media files in the Input inventory and left out of a converting batch (`non_media_left_out`) instead of failing as a HandBrake job. `m2ts` and `mts` are still recognized by their extension.
+
 ## [0.2.3](https://github.com/quenzvezda/Batch-Organize-Compress/releases/tag/v0.2.3) — 2026-12-02
 
 - Drop a folder from Explorer on the window to use it as Input or Output (prototype: the whole window is the drop target, and dropped files are not moved yet).

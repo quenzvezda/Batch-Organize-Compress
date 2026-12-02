@@ -209,6 +209,19 @@ pub fn media_kind(path: &Path) -> Option<Kind> {
     }
 }
 
+/// `media_kind`, confirmed by content where the extension is shared with other files: a
+/// `.ts` file is a video only when it starts like an MPEG transport stream
+/// (`metadata::is_mpeg_ts`), because `.ts` is also TypeScript source. Every other extension
+/// is taken as it is (`m2ts` and `mts` name nothing else). The Input scan and the planner
+/// both call this, so the inventory counts what a batch plans.
+pub fn detected_media_kind(path: &Path) -> Option<Kind> {
+    let kind = media_kind(path)?;
+    let ts = path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("ts"));
+    (!ts || crate::metadata::is_mpeg_ts(path)).then_some(kind)
+}
+
 /// Which step a job runs when it is dispatched next. Persisted so an interrupted or failed
 /// date restore runs again on its own instead of repeating an encode that can take hours.
 /// Checkpoints from the ffmpeg remux build use the same `Metadata` step and resume alike.
@@ -518,6 +531,31 @@ mod tests {
             assert_eq!(media_kind(Path::new(other)), None, "{other}");
         }
     }
+    #[test]
+    fn a_ts_file_is_a_video_only_with_transport_stream_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut stream = vec![0u8; 188 * 3];
+        for packet in stream.chunks_mut(188) {
+            packet[0] = 0x47;
+        }
+        for (name, bytes) in [
+            ("clip.ts", stream.as_slice()),
+            ("CLIP2.TS", stream.as_slice()),
+            ("app.ts", b"export const answer = 42;\n".as_slice()),
+            // Only `.ts` is read: an `.mts` (AVCHD) is a video by its extension alone.
+            ("camera.mts", b"not checked".as_slice()),
+        ] {
+            std::fs::write(dir.path().join(name), bytes).unwrap();
+        }
+        let kind = |name: &str| detected_media_kind(&dir.path().join(name));
+        assert_eq!(kind("clip.ts"), Some(Kind::Video));
+        assert_eq!(kind("CLIP2.TS"), Some(Kind::Video));
+        assert_eq!(kind("app.ts"), None);
+        assert_eq!(kind("camera.mts"), Some(Kind::Video));
+        assert_eq!(kind("missing.ts"), None);
+        assert_eq!(kind("photo.jpg"), Some(Kind::Image), "not read at all");
+    }
+
     #[test]
     fn system_files_match_in_any_case() {
         for name in [

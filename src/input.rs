@@ -1,6 +1,6 @@
 use crate::{
     archive::{self, Found},
-    model::{Job, Kind, Session, is_system_file, media_kind},
+    model::{Job, Kind, Session, detected_media_kind, is_system_file},
     paths, planner,
 };
 use anyhow::{Context, Result, ensure};
@@ -58,7 +58,7 @@ pub fn scan(input: &Path) -> Result<(Inventory, Vec<Found>)> {
             continue;
         }
         let path = entry.path();
-        match media_kind(path) {
+        match detected_media_kind(path) {
             Some(Kind::Image) => {
                 inventory.images += 1;
                 inventory.image_bytes += entry.metadata()?.len();
@@ -462,17 +462,26 @@ mod tests {
         write(&input.join("B/scan.PDF"), b"pdf!");
         write(&input.join("B/raw.heic"), b"heic");
         write(&input.join("set.zip"), b"PK");
+        // TypeScript is not a video; an MPEG transport stream with the same extension is.
+        write(&input.join("B/app.ts"), b"let x = 1;");
+        let mut stream = vec![0u8; 188 * 2];
+        (stream[0], stream[188]) = (0x47, 0x47);
+        write(&input.join("B/clip.ts"), &stream);
         let (inventory, _) = scan(&input).unwrap();
         let others: Vec<_> = inventory
             .others
             .iter()
             .map(|p| display_relative(p))
             .collect();
-        assert_eq!(others, ["A/notes.txt", "B/raw.heic", "B/scan.PDF"]);
-        assert_eq!(inventory.other_bytes, 13);
+        assert_eq!(
+            others,
+            ["A/notes.txt", "B/app.ts", "B/raw.heic", "B/scan.PDF"]
+        );
+        assert_eq!(inventory.other_bytes, 23);
+        assert_eq!(inventory.videos, 2);
         assert_eq!(
             extension_counts(&inventory.others, 5),
-            "heic ×1, pdf ×1, txt ×1"
+            "heic ×1, pdf ×1, ts ×1, txt ×1"
         );
     }
 

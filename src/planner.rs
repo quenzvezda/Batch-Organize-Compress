@@ -334,7 +334,8 @@ fn plan_sources(
             }
             // Convert Off copies every file, like the legacy `copytree`, except system files;
             // converting keeps media only, so system files are dropped there anyway.
-            let kind = match media_kind(entry.path()) {
+            // `detected_media_kind`, not the extension alone: TypeScript `.ts` is no video.
+            let kind = match detected_media_kind(entry.path()) {
                 _ if !config.convert && is_system_file(entry.path()) => {
                     skipped.push(relative);
                     continue;
@@ -949,6 +950,34 @@ mod tests {
                 (Kind::Image, "Album/still.jpg".into())
             ]
         );
+    }
+    #[test]
+    fn typescript_ts_files_are_left_out_while_transport_streams_convert() {
+        let root = tempfile::tempdir().unwrap();
+        let preset = root.path().join("preset.json");
+        fs::write(&preset, "{}").unwrap();
+        let c = Config {
+            preset,
+            ..config(root.path())
+        };
+        let album = c.input.join("Album");
+        fs::create_dir_all(&album).unwrap();
+        let mut stream = vec![0u8; 188 * 2];
+        (stream[0], stream[188]) = (0x47, 0x47);
+        fs::write(album.join("clip.ts"), &stream).unwrap();
+        fs::write(album.join("app.TS"), b"export {};\n").unwrap();
+        let s = plan(c.clone()).unwrap();
+        let planned: Vec<_> = s.jobs.iter().map(|j| j.kind).zip(outputs(&s)).collect();
+        assert_eq!(planned, [(Kind::Video, "Album/clip.mp4".into())]);
+        assert_eq!(s.skipped, [PathBuf::from("Album").join("app.TS")]);
+        // Convert Off copies both, whatever they hold.
+        let s = plan(Config {
+            convert: false,
+            ..c
+        })
+        .unwrap();
+        assert_eq!(s.jobs.len(), 2);
+        assert!(s.jobs.iter().all(|j| j.kind == Kind::Copy));
     }
     #[test]
     fn animated_gifs_are_copied_with_their_extension_while_still_ones_convert() {

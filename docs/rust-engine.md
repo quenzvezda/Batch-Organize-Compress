@@ -34,6 +34,16 @@ thread and only without an open queue, like a scan. The files a plan leaves out 
 logged and announced when the batch is planned (`Session::skipped`), whether or not they
 were moved.
 
+**Media by extension, `.ts` by content.** A file is an image or a video by its extension
+(`model::media_kind`), with one exception: `.ts` is also the extension of TypeScript source,
+so a `.ts` file is a video only when its first bytes are an MPEG transport stream (the sync
+byte 0x47 at offsets 0 and 188, or 4 and 192; `metadata::is_mpeg_ts`). Any other `.ts`
+file, or one that cannot be read, is not media: the inventory lists it with the other files
+and a converting plan leaves it out (`Session::skipped`) instead of failing it as a
+HandBrake job. The scan and the planner share this check (`model::detected_media_kind`), so
+the inventory counts what the batch plans. `m2ts` and `mts` name nothing else and stay
+extension-only. Convert Off copies every `.ts` file without reading it.
+
 Images become JPEG and videos become MP4. The video encoder uses the first named
 preset in the selected HandBrake JSON. With Convert off, the app copies files in
 their original formats. See [Convert Off](#convert-off-copy-only).
