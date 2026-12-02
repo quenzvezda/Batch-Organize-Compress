@@ -11,15 +11,16 @@ section of `CHANGELOG.md`): `.ts` files count as videos only by their content,
 `Move to Archived originals` runs on a worker thread with progress and Stop, the same move
 is offered in the queue once a batch is planned, files and folders dropped on the window
 can be moved into Input, a folder of the queue can retry its own failures and open its
-output, images whose transparency is used keep it as lossless WebP, and HEIC images
-decode in builds with the experimental `heic` feature. None of these is planned any more;
-what remains is below.
+output, images whose transparency is used keep it as lossless WebP, HEIC images
+decode in builds with the experimental `heic` feature, and the Input inventory is a folder
+tree. None of these is planned any more; what remains is below.
 
 | # | Feature | Effort | Status |
 | --- | --- | --- | --- |
 | 1 | HEIC images | Medium (remaining) | Experimental (`heic` build feature) |
 | 2 | Drop on a specific field instead of the whole window | Small–medium | Waiting for eframe on winit 0.31 |
 | 3 | Lossy output for transparent images | Medium | Open |
+| 4 | Archive contents in the inventory tree | Medium | Open |
 
 ## 1. HEIC images — Experimental
 
@@ -63,3 +64,31 @@ phase (lossy WebP with alpha) therefore remains open, but no option is free of c
 `zenwebp`, a pure-Rust lossy WebP encoder, is AGPL-3.0, which this Apache-2.0 application
 cannot ship; libwebp (BSD-3-Clause) is a C library, so building would need a C toolchain
 again; AVIF through `ravif` is pure Rust but slower to encode (not measured here).
+
+## 4. Archive contents in the inventory tree — Open
+
+The Input inventory shows an archive as one row with its ARC badge and size, and a folder
+can be opened to see its files, but an archive cannot. Opening an archive row would list
+what it holds, read-only and without extracting anything, from 7-Zip's technical listing
+(`7z l -slt`: path, size and folder flag of each entry), as nested rows in the same style.
+
+- **Only on demand.** The listing runs when the user opens the row, never during the scan,
+  off the UI thread, and is cached per archive (path, size and modified time) until the next
+  scan, so closing and opening the row again does not start 7-Zip again.
+- **Passwords as extraction uses them.** An archive with encrypted headers is listed with
+  the attempts of `archive::Attempts`: first without a password (an explicit empty `-p`, so
+  7-Zip never waits at a prompt), then each vault password, written to 7-Zip's stdin as a
+  `Secret`. The password that lists it is remembered for that archive. Passwords are never
+  logged, shown or kept in the cache.
+- **Multi-volume sets** are listed from their first volume; the later volumes stay under
+  that row instead of being listed again. A set whose first volume is missing shows that in
+  the row.
+- **Cancellable.** Closing the row, a new scan or closing the window stops the listing. A
+  large RAR with encrypted headers has to try each vault password over the whole header and
+  can take a while, so the row shows that it is listing until 7-Zip answers.
+- **Failures in the row.** A wrong password, a damaged archive or a missing 7-Zip shows as
+  the row's detail instead of contents; nothing else in the inventory waits for it.
+
+Effort: Medium. Running 7-Zip with the vault attempts exists for extraction; new are the
+`-slt` parser, a command and event pair that lists one archive, the cache, the cancellation
+and the nested rows.

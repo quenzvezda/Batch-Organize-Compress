@@ -873,6 +873,40 @@ pub(super) fn drop_skipped(lang: Language, n: usize) -> String {
     }
 }
 
+/// What a folder of the inventory tree holds, all levels below it:
+/// `102 images · 0 videos · 842.3 MB`, archive and other files only when there are some.
+pub(super) fn folder_counts(
+    lang: Language,
+    images: usize,
+    videos: usize,
+    archives: usize,
+    others: usize,
+    bytes: u64,
+) -> String {
+    if images + videos + archives + others == 0 {
+        return match lang {
+            Language::En => "empty".into(),
+            Language::Id => "kosong".into(),
+        };
+    }
+    let count = |n: usize, en: &str, id: &str| match lang {
+        Language::En => format!("{n} {en}{}", if n == 1 { "" } else { "s" }),
+        Language::Id => format!("{n} {id}"),
+    };
+    let mut parts = vec![
+        count(images, "image", "gambar"),
+        count(videos, "video", "video"),
+    ];
+    if archives > 0 {
+        parts.push(count(archives, "archive file", "file arsip"));
+    }
+    if others > 0 {
+        parts.push(count(others, "other file", "file lain"));
+    }
+    parts.push(batch_mover::archive::size(bytes));
+    parts.join(" · ")
+}
+
 /// The rest of a list shown in part.
 pub(super) fn and_more(lang: Language, n: usize) -> String {
     match lang {
@@ -942,6 +976,24 @@ mod tests {
             drop_skipped(Language::En, 2),
             "2 items stay where they are:"
         );
+    }
+
+    #[test]
+    fn folder_counts_name_media_then_the_rest_and_the_size() {
+        assert_eq!(
+            folder_counts(Language::En, 102, 0, 0, 0, 842_300_000),
+            "102 images · 0 videos · 842.3 MB"
+        );
+        assert_eq!(
+            folder_counts(Language::En, 1, 1, 2, 1, 999),
+            "1 image · 1 video · 2 archive files · 1 other file · 999 bytes"
+        );
+        assert_eq!(
+            folder_counts(Language::Id, 3, 2, 1, 4, 2_000),
+            "3 gambar · 2 video · 1 file arsip · 4 file lain · 2.0 KB"
+        );
+        assert_eq!(folder_counts(Language::En, 0, 0, 0, 0, 0), "empty");
+        assert_eq!(folder_counts(Language::Id, 0, 0, 0, 0, 0), "kosong");
     }
 
     #[test]

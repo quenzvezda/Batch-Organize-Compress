@@ -1,4 +1,5 @@
 mod i18n;
+mod inventory_tree;
 mod settings_modal;
 mod setup;
 
@@ -6,7 +7,7 @@ use batch_mover::{
     archive,
     engine::{Command, Engine, Event},
     groups::{self, Activity, Filter, Group, GroupKind, Navigation, Overview, Status},
-    input,
+    input::{self, EntryKind},
     model::*,
     paths::display as display_path,
     power::PendingShutdown,
@@ -19,7 +20,7 @@ use eframe::egui::{self, Color32, RichText, Vec2};
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
-    sync::mpsc,
+    sync::{Arc, mpsc},
     time::{Duration, Instant, SystemTime},
 };
 
@@ -293,7 +294,11 @@ pub struct App {
     input: String,
     output: String,
     archived_originals: String,
-    inventory: Option<(String, input::Inventory)>,
+    /// The last scan of Input and the Input field it was made for. Shared, so a frame that
+    /// draws it does not copy its lists.
+    inventory: Option<(String, Arc<input::Inventory>)>,
+    /// That scan as a folder tree with its open folders, built when the scan arrives.
+    inventory_tree: inventory_tree::Tree,
     archive_prompt: bool,
     handbrake: String,
     sevenzip: String,
@@ -454,6 +459,7 @@ impl App {
                 display_path,
             ),
             inventory: None,
+            inventory_tree: inventory_tree::Tree::default(),
             archive_prompt: false,
             handbrake: display_path(&paths.handbrake),
             sevenzip: display_path(&paths.sevenzip),
@@ -726,6 +732,9 @@ impl App {
         Path::new(self.input.trim()).is_dir()
     }
     fn inventory(&self) -> Option<&input::Inventory> {
+        self.shared_inventory().map(|inventory| &**inventory)
+    }
+    fn shared_inventory(&self) -> Option<&Arc<input::Inventory>> {
         self.inventory
             .as_ref()
             .and_then(|(source, inventory)| (source == self.input.trim()).then_some(inventory))
@@ -947,7 +956,9 @@ impl App {
                 Event::MoveFinished { .. } => self.moving = None,
                 Event::InputScanned { inventory, prompt } => {
                     self.archive_prompt = prompt && inventory.archive_sets > 0;
-                    self.inventory = Some((self.input.trim().to_owned(), inventory));
+                    // Built once per scan; its folders start closed.
+                    self.inventory_tree = inventory_tree::Tree::new(&inventory);
+                    self.inventory = Some((self.input.trim().to_owned(), Arc::new(inventory)));
                 }
                 Event::Snapshot(batch) => {
                     if self.batch.as_ref().is_none_or(|s| s.id != batch.id) {
@@ -2548,7 +2559,7 @@ impl App {
             .show(ctx, |ui| {
                 // Still shown while its files move, with the move's progress in its banner.
                 let inventory = (self.can_edit() || self.moving.is_some() && self.queue_closed())
-                    .then(|| self.inventory().cloned())
+                    .then(|| self.shared_inventory().cloned())
                     .flatten();
                 let extracting = self.batch.as_ref().is_some_and(|st| st.extracting);
                 let total = self.batch.as_ref().map_or(0, |st| st.jobs.len());
@@ -2985,26 +2996,7 @@ impl App {
             self.others_banner(ui, inventory.others.len(), &types, OthersFrom::Inventory);
             ui.add_space(8.0);
         }
-
-        let row_height = ui.text_style_height(&egui::TextStyle::Body) + 6.0;
-        egui::ScrollArea::vertical()
-            .id_salt("input_inventory")
-            .scroll_source(MOUSE_SCROLL)
-            .show_rows(ui, row_height, inventory.entries.len(), |ui, rows| {
-                for idx in rows {
-                    let path = &inventory.entries[idx];
-                    let text = display_path(path);
-                    egui::Frame::new()
-                        .fill(if idx % 2 == 0 { PANEL } else { CARD })
-                        .corner_radius(5)
-                        .inner_margin(egui::Margin::symmetric(10, 4))
-                        .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            ui.add(egui::Label::new(&text).truncate())
-                                .on_hover_text(&text);
-                        });
-                }
-            });
+        inventory_tree::show(ui, &mut self.inventory_tree, self.ui_prefs.language);
     }
 
     /// The files a converting batch leaves out, by count and type, with **Move to Archived
@@ -4753,6 +4745,76 @@ fn primary(label: &str) -> egui::Button<'_> {
     .corner_radius(7)
     .min_size(Vec2::new(155.0, 42.0))
 }
+/// Height of a row in the inventory tree.
+const LIST_ROW: f32 = 26.0;
+
+/// The icon of an entry and its colour, as the queue badges colour them (DIR and IMG blue,
+/// VID amber, ARC violet). An open folder shows the open folder.
+fn kind_icon(kind: EntryKind, open: bool) -> (&'static str, Color32) {
+    match kind {
+        EntryKind::Folder if open => ("🗁", BLUE),
+        EntryKind::Folder => ("🗀", BLUE),
+        EntryKind::Image => ("🖼", BLUE),
+        EntryKind::Video => ("🎞", AMBER),
+        EntryKind::Archive => ("📦", VIOLET),
+        EntryKind::Other => ("🗋", MUTED),
+    }
+}
+
+/// A small badge for list rows, `badge` at row height.
+fn tag(ui: &mut egui::Ui, label: &str, color: Color32) {
+    egui::Frame::new()
+        .fill(color.gamma_multiply(0.13))
+        .corner_radius(4)
+        .inner_margin(egui::Margin::symmetric(6, 1))
+        .show(ui, |ui| {
+            ui.add(
+                egui::Label::new(RichText::new(label).size(11.0).strong().color(color))
+                    .selectable(false),
+            );
+        });
+}
+
+/// A striped row of `LIST_ROW` height across the width, with 10 px side margins. `add`
+/// lays it out right to left: the right-aligned detail first, then
+/// `ui.with_layout(left_to_right)` for the rest. Labels in it should not be selectable, so
+/// a click reaches a `clickable` row (which also highlights on hover).
+fn list_row(
+    ui: &mut egui::Ui,
+    index: usize,
+    clickable: bool,
+    add: impl FnOnce(&mut egui::Ui),
+) -> egui::Response {
+    let sense = if clickable {
+        egui::Sense::click()
+    } else {
+        egui::Sense::hover()
+    };
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(ui.available_width(), LIST_ROW), sense);
+    if ui.is_rect_visible(rect) {
+        let fill = if clickable && response.hovered() {
+            ui.visuals().widgets.hovered.weak_bg_fill
+        } else if index.is_multiple_of(2) {
+            PANEL
+        } else {
+            CARD
+        };
+        ui.painter().rect_filled(rect, 5, fill);
+        let mut row = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(rect.shrink2(Vec2::new(10.0, 0.0)))
+                .layout(egui::Layout::right_to_left(egui::Align::Center)),
+        );
+        row.spacing_mut().item_spacing.x = 8.0;
+        add(&mut row);
+    }
+    if clickable {
+        response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        response
+    }
+}
+
 enum PathPicker {
     Folder,
     /// A HandBrake preset; Browse starts in this bundled presets folder unless the field

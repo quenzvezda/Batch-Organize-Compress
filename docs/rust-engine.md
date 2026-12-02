@@ -12,6 +12,14 @@ cover source builds. Use **Open logs** in the GUI and the
 ## Batch entry points
 
 **Scan input** inventories the Input tree. It can run before Output is selected.
+The Input inventory shows the scan as a folder tree: the first-level folders, then the
+archives (with their ARC badge) and the other files of Input itself. A folder row shows what
+lies below it, *102 images · 0 videos · 842.3 MB* (archive and other files when there are
+some), and opens on a click to its subfolders and files, indented in the same row style; a
+file row shows its size. The scan records each entry's kind and size
+(`input::Inventory::kinds` and `sizes`, read with the directory listing), the GUI builds the
+tree once per scan, folders start closed, and only the rows in view are drawn, so an Input
+of many thousands of files scrolls as smoothly as a short one.
 **Extract archives** is a separate, resumable session that extracts files into
 Input and moves successfully handled volumes to Archived originals. **Start batch**
 validates the conversion or copy plan and starts the queue.

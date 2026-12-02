@@ -22,11 +22,47 @@ pub struct Inventory {
     pub image_bytes: u64,
     pub video_bytes: u64,
     pub archive_sets: usize,
+    /// The folders and files below Input, relative to it, in walk order: each folder before
+    /// its contents, names sorted within a folder. Links are left out.
     pub entries: Vec<PathBuf>,
+    /// What each of `entries` is (same index).
+    pub kinds: Vec<EntryKind>,
+    /// The size in bytes of each of `entries` (same index); 0 for a folder.
+    pub sizes: Vec<u64>,
     /// Files a converting batch leaves out, relative to Input: neither media, nor archive
     /// volumes, nor system files (`model::SYSTEM_FILES`). A copy-only batch copies them.
     pub others: Vec<PathBuf>,
     pub other_bytes: u64,
+}
+
+/// What an inventory entry is, for the Input inventory's tree and icons.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EntryKind {
+    Folder,
+    Image,
+    Video,
+    /// A volume of an archive set, the first or a later one.
+    Archive,
+    /// Any other file, system files included.
+    Other,
+}
+
+impl EntryKind {
+    /// The kind of a file by its name alone, for a list that only shows it: unlike the scan,
+    /// no content is read, so a TypeScript `.ts` file counts as a video here.
+    pub fn of_file_name(path: &Path) -> Self {
+        match crate::model::media_kind(path) {
+            Some(Kind::Image) => Self::Image,
+            Some(Kind::Video) => Self::Video,
+            _ if is_archive_volume(path) => Self::Archive,
+            _ => Self::Other,
+        }
+    }
+}
+
+/// A file named like an archive or a later volume of a set.
+fn is_archive_volume(path: &Path) -> bool {
+    archive::format_of(path).is_some() || archive::later_volume(path).is_some()
 }
 
 /// Inventory is deliberately independent of output, conversion tools, and checkpoints.
@@ -41,6 +77,8 @@ pub fn scan(input: &Path) -> Result<(Inventory, Vec<Found>)> {
         video_bytes: 0,
         archive_sets: 0,
         entries: Vec::new(),
+        kinds: Vec::new(),
+        sizes: Vec::new(),
         others: Vec::new(),
         other_bytes: 0,
     };
@@ -50,33 +88,45 @@ pub fn scan(input: &Path) -> Result<(Inventory, Vec<Found>)> {
         if entry.depth() == 1 && entry.file_type().is_dir() {
             inventory.top_level_folders += 1;
         }
-        if entry.depth() > 0 && (entry.file_type().is_file() || entry.file_type().is_dir()) {
-            inventory
-                .entries
-                .push(entry.path().strip_prefix(&input)?.to_owned());
-        }
-        if !entry.file_type().is_file() {
+        let file_type = entry.file_type();
+        if entry.depth() == 0 || !(file_type.is_file() || file_type.is_dir()) {
             continue;
         }
         let path = entry.path();
-        match detected_media_kind(path) {
+        let relative = path.strip_prefix(&input)?.to_owned();
+        if file_type.is_dir() {
+            inventory.entries.push(relative);
+            inventory.kinds.push(EntryKind::Folder);
+            inventory.sizes.push(0);
+            continue;
+        }
+        // Read with the directory listing on Windows, so free for every file.
+        let bytes = entry.metadata()?.len();
+        let kind = match detected_media_kind(path) {
             Some(Kind::Image) => {
                 inventory.images += 1;
-                inventory.image_bytes += entry.metadata()?.len();
+                inventory.image_bytes += bytes;
+                EntryKind::Image
             }
             Some(Kind::Video) => {
                 inventory.videos += 1;
-                inventory.video_bytes += entry.metadata()?.len();
+                inventory.video_bytes += bytes;
+                EntryKind::Video
             }
-            _ if archive::format_of(path).is_some() || archive::later_volume(path).is_some() => {
+            _ if is_archive_volume(path) => {
                 archive_parents.insert(path.parent().context("Missing archive parent")?.to_owned());
+                EntryKind::Archive
             }
-            _ if is_system_file(path) => {}
+            _ if is_system_file(path) => EntryKind::Other,
             _ => {
-                inventory.others.push(path.strip_prefix(&input)?.to_owned());
-                inventory.other_bytes += entry.metadata()?.len();
+                inventory.others.push(relative.clone());
+                inventory.other_bytes += bytes;
+                EntryKind::Other
             }
-        }
+        };
+        inventory.entries.push(relative);
+        inventory.kinds.push(kind);
+        inventory.sizes.push(bytes);
     }
     let mut archives = Vec::new();
     for parent in archive_parents {
@@ -702,6 +752,44 @@ mod tests {
             extension_counts(&inventory.others, 5),
             "dng ×1, pdf ×1, ts ×1, txt ×1"
         );
+    }
+
+    #[test]
+    fn scan_records_the_kind_and_size_of_every_entry() {
+        let root = tempfile::tempdir().unwrap();
+        let input = root.path().join("in");
+        write(&input.join("A/photo.jpg"), b"jpg!");
+        write(&input.join("A/sub/clip.mp4"), b"mp4mp4");
+        write(&input.join("A/Thumbs.db"), b"db");
+        write(&input.join("set.part2.rar"), b"Rar!x");
+        write(&input.join("notes.txt"), b"hello");
+        fs::create_dir_all(input.join("Empty")).unwrap();
+        let (inventory, _) = scan(&input).unwrap();
+        let listed: Vec<_> = inventory
+            .entries
+            .iter()
+            .zip(&inventory.kinds)
+            .zip(&inventory.sizes)
+            .map(|((path, kind), size)| (display_relative(path), *kind, *size))
+            .collect();
+        use EntryKind::*;
+        assert_eq!(
+            listed,
+            [
+                ("A".to_owned(), Folder, 0),
+                ("A/Thumbs.db".to_owned(), Other, 2),
+                ("A/photo.jpg".to_owned(), Image, 4),
+                ("A/sub".to_owned(), Folder, 0),
+                ("A/sub/clip.mp4".to_owned(), Video, 6),
+                ("Empty".to_owned(), Folder, 0),
+                ("notes.txt".to_owned(), Other, 5),
+                ("set.part2.rar".to_owned(), Archive, 5),
+            ]
+        );
+        assert_eq!(EntryKind::of_file_name(Path::new("x/app.ts")), Video);
+        assert_eq!(EntryKind::of_file_name(Path::new("a.7z.002")), Archive);
+        assert_eq!(EntryKind::of_file_name(Path::new("a.PNG")), Image);
+        assert_eq!(EntryKind::of_file_name(Path::new("README")), Other);
     }
 
     #[test]
