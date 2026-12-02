@@ -156,6 +156,12 @@ fn real_image_pipeline_publishes_and_restores_completed_job() {
     let restored = session::load(&checkpoint).unwrap();
     assert_eq!(restored.completed(), 1);
     assert_eq!(restored.jobs[0].state, JobState::Completed);
+    // The published size is measured, so the finished batch can sum it up.
+    let published = fs::metadata(&output).unwrap().len();
+    assert_eq!(restored.jobs[0].output_size, Some(published));
+    let sizes = restored.sizes().unwrap();
+    assert_eq!((sizes.files, sizes.output), (1, published));
+    assert_eq!(sizes.input, restored.jobs[0].source_size);
     assert!(restored.jobs[0].input.is_file());
     assert!(!restored.jobs[0].staging.exists());
     assert!(
@@ -239,6 +245,12 @@ fn real_image_pipeline_publishes_and_restores_completed_job() {
         .unwrap();
     assert_eq!(staged["data"]["image"]["width"], 20);
     assert!(staged["data"]["image"]["encode_ms"].is_f64());
+    let finished = records
+        .iter()
+        .find(|r| r["event"] == "batch_finished")
+        .unwrap();
+    assert_eq!(finished["data"]["measured_files"], 1);
+    assert_eq!(finished["data"]["output_bytes"], published);
 }
 
 /// Encode a short generated clip through the real pipeline. Returns the published output,

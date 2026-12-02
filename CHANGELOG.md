@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- A finished batch shows its size change in the status, e.g. *1240 files · 18.4 GB → 6.1 GB (67% smaller)*, and `batch_finished` logs the same sums. Each published file's size is kept in the checkpoint (`output_size`).
 - A converting batch no longer drops other files silently. The Input inventory lists the files that are not images or videos by type and can move them to Archived originals (same folder path, nothing replaced); planning the batch logs `non_media_left_out` and says how many stay in Input.
 - More video files convert: `m4v`, `3gp`, `webm`, `wmv`, `ts`, `m2ts`, `mts`, `mpg`, `mpeg` and `flv` join `mp4`, `mov`, `mkv` and `avi`. The recording date is restored for every container that keeps one, now including WMV (ASF File Properties creation date); MPEG-TS, MPEG-PS and FLV keep none, so their encodes carry no restored date.
 - Windows no longer sleeps in the middle of a batch: **Keep the PC awake while a batch runs** (Settings → General, on by default) holds off the idle sleep timer while a batch runs, finalizes or pauses. The screen can still turn off.

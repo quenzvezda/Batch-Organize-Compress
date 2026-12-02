@@ -955,6 +955,7 @@ mod tests {
             failure: None,
             volumes: Vec::new(),
             attempts: 0,
+            output_size: None,
         }
     }
     /// Tool paths that cannot run: a copy must not need any of them.

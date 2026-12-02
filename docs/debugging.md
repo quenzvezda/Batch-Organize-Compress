@@ -197,6 +197,12 @@ notice. **Move to Archived originals** in the Input inventory logs `non_media_ar
 stayed in Input, each with its `error`), at WARN when any stayed. An archive extracted
 again after the batch started logs its own record for its files.
 
+Every `output_published` has `bytes`, the published size (`Job.output_size`, null when it
+could not be read), and `batch_finished` sums them up: `measured_files`, `input_bytes` and
+`output_bytes` over the completed files whose size was measured (archives aside). The
+Finished status shows the same sums, e.g. *1240 files · 18.4 GB → 6.1 GB (67% smaller).*;
+a session published before this field existed shows no sizes for its earlier files.
+
 The UI logs `keep_awake` (`on`, and `error` when Windows refused) whenever it starts or
 stops holding off system sleep for a running batch.
 

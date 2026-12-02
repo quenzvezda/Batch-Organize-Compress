@@ -3211,8 +3211,9 @@ impl Actor {
                     return Err(error); // Keep converted data for a finalization retry.
                 }
                 job.state = JobState::Completed;
+                job.output_size = fs::metadata(&job.output).map(|m| m.len()).ok();
                 let data = json!({"staging":job.staging,"output":job.output,
-                    "keep_modified_time":keep,"kind":job.kind});
+                    "keep_modified_time":keep,"kind":job.kind,"bytes":job.output_size});
                 let job_id = job.id;
                 self.unlink.borrow_mut().push(job.staging.clone());
                 self.record("INFO", "output_published", Some(job_id), data)?;
@@ -3242,7 +3243,9 @@ impl Actor {
                 if !retained {
                     cleanup_workspace(&self.log, finished)?;
                 }
-                self.record("INFO","batch_finished",None,json!({"completed":finished.completed(),"failed":finished.failed(),"workspace_retained":retained}))?;
+                let sizes = finished.sizes().unwrap_or_default();
+                self.record("INFO","batch_finished",None,json!({"completed":finished.completed(),"failed":finished.failed(),"workspace_retained":retained,
+                    "measured_files":sizes.files,"input_bytes":sizes.input,"output_bytes":sizes.output}))?;
                 // Writes the completion marker first, a checkpoint the stats count.
                 self.notify_completion()?;
                 self.record_checkpoint_stats()?;

@@ -218,6 +218,7 @@ fn archive_job(s: &Session, found: &archive::Found) -> Result<Job> {
         failure: missing.map(|_| ArchiveFailure::Corrupt),
         volumes: found.volumes.clone(),
         attempts: 0,
+        output_size: None,
     })
 }
 
@@ -502,6 +503,7 @@ fn plan_sources(
             failure: None,
             volumes: Vec::new(),
             attempts: 0,
+            output_size: None,
         });
     }
     for folder in &folders {

@@ -692,6 +692,30 @@ pub(super) fn archives_need_extract_banner(lang: Language, n: usize) -> String {
     }
 }
 
+/// `1,240 files · 18.4 GB → 6.1 GB (67% smaller).` for a finished batch.
+pub(super) fn finished_sizes(lang: Language, sizes: batch_mover::model::Sizes) -> String {
+    let (input, output) = (
+        batch_mover::archive::size(sizes.input),
+        batch_mover::archive::size(sizes.output),
+    );
+    let percent = sizes.change_percent().map(|p| p.round() as i64);
+    let change = match (lang, percent) {
+        (_, None) => String::new(),
+        (Language::En, Some(0)) => " (about the same size)".into(),
+        (Language::En, Some(p)) if p < 0 => format!(" ({}% smaller)", -p),
+        (Language::En, Some(p)) => format!(" ({p}% larger)"),
+        (Language::Id, Some(0)) => " (ukurannya hampir sama)".into(),
+        (Language::Id, Some(p)) if p < 0 => format!(" ({}% lebih kecil)", -p),
+        (Language::Id, Some(p)) => format!(" ({p}% lebih besar)"),
+    };
+    let files = match (lang, sizes.files) {
+        (Language::En, 1) => "1 file".to_owned(),
+        (Language::En, n) => format!("{n} files"),
+        (Language::Id, n) => format!("{n} file"),
+    };
+    format!("{files} · {input} → {output}{change}.")
+}
+
 pub(super) fn others_left_out_banner(lang: Language, n: usize, types: &str) -> String {
     match lang {
         Language::En => format!(
@@ -739,5 +763,46 @@ pub(super) fn failed_pill(lang: Language, failed: usize) -> String {
     match lang {
         Language::En => format!("{failed} failed"),
         Language::Id => format!("{failed} gagal"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use batch_mover::model::Sizes;
+
+    #[test]
+    fn finished_sizes_says_how_much_smaller_or_larger() {
+        let smaller = Sizes {
+            files: 1240,
+            input: 18_400_000_000,
+            output: 6_100_000_000,
+        };
+        assert_eq!(
+            finished_sizes(Language::En, smaller),
+            "1240 files · 18.4 GB → 6.1 GB (67% smaller)."
+        );
+        assert_eq!(
+            finished_sizes(Language::Id, smaller),
+            "1240 file · 18.4 GB → 6.1 GB (67% lebih kecil)."
+        );
+        let larger = Sizes {
+            files: 1,
+            input: 1_000_000,
+            output: 1_150_000,
+        };
+        assert_eq!(
+            finished_sizes(Language::En, larger),
+            "1 file · 1.0 MB → 1.1 MB (15% larger)."
+        );
+        let empty = Sizes {
+            files: 2,
+            input: 0,
+            output: 0,
+        };
+        assert_eq!(
+            finished_sizes(Language::En, empty),
+            "2 files · 0 bytes → 0 bytes."
+        );
     }
 }

@@ -266,6 +266,10 @@ pub struct Job {
     /// each vault password. Only the count; which password worked is never stored.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub attempts: u32,
+    /// The size of the published output, measured when it was published. Absent until then
+    /// and from older sessions; the batch size summary counts only jobs that have it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_size: Option<u64>,
 }
 fn is_zero(value: &u32) -> bool {
     *value == 0
@@ -348,7 +352,36 @@ pub struct ArchiveSetup {
     pub start_after_extract: bool,
 }
 
+/// Source and output bytes of the files a batch published (`Session::sizes`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Sizes {
+    pub files: usize,
+    pub input: u64,
+    pub output: u64,
+}
+impl Sizes {
+    /// The output's change against the input in percent: negative when it is smaller.
+    pub fn change_percent(&self) -> Option<f64> {
+        (self.input > 0).then(|| (self.output as f64 / self.input as f64 - 1.0) * 100.0)
+    }
+}
+
 impl Session {
+    /// The sizes of the completed file jobs whose output size was measured (archives aside).
+    /// `None` before any was.
+    pub fn sizes(&self) -> Option<Sizes> {
+        let mut sizes = Sizes::default();
+        for job in &self.jobs {
+            if let (Kind::Image | Kind::Video | Kind::Copy, JobState::Completed, Some(output)) =
+                (job.kind, &job.state, job.output_size)
+            {
+                sizes.files += 1;
+                sizes.input += job.source_size;
+                sizes.output += output;
+            }
+        }
+        (sizes.files > 0).then_some(sizes)
+    }
     pub fn completed(&self) -> usize {
         self.jobs
             .iter()

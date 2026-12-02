@@ -2039,7 +2039,14 @@ impl App {
                         }
                         Some(BatchState::Finished) if inventory_archives.is_none() => (
                             s.status_finished_title.into(),
-                            s.status_finished_detail.into(),
+                            match self.batch.as_ref().and_then(Session::sizes) {
+                                Some(sizes) => format!(
+                                    "{} {}",
+                                    i18n::finished_sizes(self.ui_prefs.language, sizes),
+                                    s.status_finished_detail
+                                ),
+                                None => s.status_finished_detail.into(),
+                            },
                         ),
                         _ if inventory_archives.is_some_and(|count| count > 0) => (
                             s.status_inv_archives_title.into(),
@@ -4653,6 +4660,7 @@ mod tests {
             failure: None,
             volumes: Vec::new(),
             attempts: 0,
+            output_size: None,
         };
         assert_eq!(kind_badge(Kind::Copy).0, "COPY");
         let skipped = ["a/desktop.ini", "b/Thumbs.db", "c/Desktop.ini"].map(PathBuf::from);
@@ -4690,6 +4698,7 @@ mod tests {
             failure: None,
             volumes: Vec::new(),
             attempts: 0,
+            output_size: None,
         };
         assert_eq!(kind_badge(Kind::Archive).0, "ARC");
         assert_eq!(job_label(&archive).0, "Extracting");
@@ -4749,6 +4758,7 @@ mod tests {
             failure: None,
             volumes: Vec::new(),
             attempts: 0,
+            output_size: None,
         };
         let mut archive = job("photos", Kind::Archive, JobState::Running);
         archive.input = "C:/in/photos.zip".into();
@@ -4989,6 +4999,7 @@ mod tests {
             failure: None,
             volumes: Vec::new(),
             attempts: 0,
+            output_size: None,
         };
         let s = session_of(vec![
             job("A/1.bin", JobState::Running),

@@ -613,6 +613,7 @@ mod tests {
             failure: None,
             volumes: Vec::new(),
             attempts: 0,
+            output_size: None,
         }
     }
     fn session(jobs: Vec<Job>, rename: bool) -> Session {
