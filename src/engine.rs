@@ -9645,6 +9645,20 @@ mod tests {
         all.sort_by_key(|r| r["sequence"].as_u64());
         all
     }
+    /// Budget for the engine's own share of a command's latency (its wait in the queue plus
+    /// its handling), in ms: 100 ms, what the latency guarantee in
+    /// `docs/rust-engine.md#engine-loop-and-command-latency` promises on a desktop, and 500 ms
+    /// when `CI` is set (GitHub Actions sets `CI=true`). A shared 2-vCPU runner schedules the
+    /// flooded test's 30+ threads on two processors, so the engine thread can wait there for a
+    /// time slice longer than its work takes (101 ms and 127 ms seen on GitHub Actions for
+    /// commands that take 9–11 ms on a desktop).
+    fn engine_share_budget_ms() -> f64 {
+        if std::env::var_os("CI").is_some() {
+            500.0
+        } else {
+            100.0
+        }
+    }
     #[test]
     fn pause_and_force_stop_answer_at_once_while_workers_flood_the_engine() {
         let root = tempfile::tempdir().unwrap();
@@ -9675,7 +9689,7 @@ mod tests {
         thread::sleep(Duration::from_millis(300));
         let (took, shown) = answered(&commands, &events, Command::Pause);
         // End to end, with the test's own threads on the same processors; the engine's own
-        // share is checked against 100 ms from the log below.
+        // share is checked against `engine_share_budget_ms` from the log below.
         assert!(took < Duration::from_secs(1), "Pause took {took:?}");
         let shown = shown.unwrap();
         assert!(
@@ -9722,8 +9736,10 @@ mod tests {
         }
         commands.send(Command::Shutdown).unwrap();
         engine.join().unwrap();
-        // Each command was applied within 100 ms of being sent: its wait in the queue plus
-        // its handling (the Pause writes a checkpoint, Force stop waits for 16 workers).
+        // Each command was applied within 100 ms of being sent (500 ms on CI, see
+        // `engine_share_budget_ms`): its wait in the queue plus its handling (the Pause
+        // writes a checkpoint, Force stop waits for 16 workers).
+        let budget = engine_share_budget_ms();
         let records = log(root.path());
         for (at, r) in records.iter().enumerate() {
             // Shutdown ends the engine without a `command_applied`.
@@ -9741,8 +9757,8 @@ mod tests {
             eprintln!("{command}: queued {queued} ms, applied after {handling} ms more");
             if command != "restore" {
                 assert!(
-                    queued + handling < 100.0,
-                    "{command}: {queued} + {handling} ms"
+                    queued + handling < budget,
+                    "{command}: {queued} + {handling} ms (budget {budget} ms)"
                 );
             }
         }

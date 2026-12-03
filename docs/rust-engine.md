@@ -926,8 +926,11 @@ cargo test --locked --all-targets -- --test-threads=2
 python -m unittest discover -s scripts/tests
 ```
 
-The default tests use temporary folders and synthetic inputs. Some subprocess
-fixtures and the launcher and log query smoke tests use Python's standard
+The default tests use temporary folders and synthetic inputs. The flooded-engine test checks
+that each command waits and is handled within 100 ms, the [command
+latency](#engine-loop-and-command-latency) a desktop gets; when `CI` is set, as on GitHub
+Actions, it allows 500 ms, because a shared 2-vCPU runner schedules the test's 30+ threads.
+Some subprocess fixtures and the launcher and log query smoke tests use Python's standard
 library. The planner and pipeline tests compare against recorded
 [output trees](../tests/fixtures/README.md). The [image conversion guide](image-conversion.md)
 also describes an optional comparison with Pillow.

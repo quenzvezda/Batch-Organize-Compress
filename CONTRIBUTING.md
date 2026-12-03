@@ -13,7 +13,7 @@ cargo test --locked --all-targets -- --test-threads=2
 python -m unittest discover -s scripts/tests
 ```
 
-The default checks use synthetic files under temporary directories. Two test threads keep unrelated work from competing with the queue latency checks. See the [integration test guide](docs/rust-engine.md#checks) for opt-in tests that run HandBrakeCLI, FFmpeg, or 7-Zip. Use a disposable Input folder when testing extraction in the GUI.
+The default checks use synthetic files under temporary directories. Two test threads keep unrelated work from competing with the queue latency checks, which allow 100 ms locally and 500 ms when `CI` is set (shared CI runners). See the [integration test guide](docs/rust-engine.md#checks) for opt-in tests that run HandBrakeCLI, FFmpeg, or 7-Zip. Use a disposable Input folder when testing extraction in the GUI.
 
 ## Repository layout
 
