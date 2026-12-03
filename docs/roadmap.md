@@ -3,18 +3,17 @@
 Features that are decided or under discussion. When an item ships, it moves to
 `CHANGELOG.md` and is removed from here.
 
-Last reviewed 2026-12-02. Shipped in 0.2.3: keep the PC awake, more video formats and
+Last reviewed 2026-12-03. Shipped in 0.2.3: keep the PC awake, more video formats and
 WMV recording dates, reporting and archiving non-media files, the size summary, WebP,
 keeping the source JPEG when re-encoding does not shrink it, and dropping a folder to set
-Input or Output. Done since then and waiting for the next release (see the Unreleased
-section of `CHANGELOG.md`): `.ts` files count as videos only by their content,
+Input or Output. Shipped in 0.2.4: `.ts` files count as videos only by their content,
 `Move to Archived originals` runs on a worker thread with progress and Stop, the same move
 is offered in the queue once a batch is planned, files and folders dropped on the window
 can be moved into Input, a folder of the queue can retry its own failures and open its
 output, images whose transparency is used keep it as lossless WebP, HEIC images
 decode in builds with the experimental `heic` feature, the Input inventory is a folder
-tree, and an archive's contents can be listed in that tree without extracting it. None of
-these is planned any more; what remains is below.
+tree, and an archive's contents can be listed in that tree without extracting it. What
+remains is below.
 
 | # | Feature | Effort | Status |
 | --- | --- | --- | --- |
