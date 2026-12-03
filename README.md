@@ -17,7 +17,7 @@ Batch Mover is a native Windows desktop app for organizing, renaming, and conver
 
 ## Install on Windows
 
-Use the Windows x64 installer or portable ZIP when attached to a [GitHub release](https://github.com/quenzvezda/Batch-Organize-Compress/releases). If the release lists source archives only, use the [build instructions](#build-from-source).
+Download the Windows x64 installer or portable ZIP from a [GitHub release](https://github.com/quenzvezda/Batch-Organize-Compress/releases). Each release built by the release workflow carries both, with a `SHA256SUMS.txt`. An older release may list source archives only; for that version, use the [build instructions](#build-from-source).
 
 The installer runs per user and bundles 7-Zip. To use the portable package, extract it and open `Batch Mover.exe`. On first launch, **Set up tools** checks 7-Zip for archives and can download HandBrakeCLI for video conversion. Image conversion and file copying run inside Batch Mover.
 

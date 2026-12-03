@@ -29,6 +29,10 @@ The default checks use synthetic files under temporary directories. Two test thr
 
 The UI sends commands and displays snapshots from the engine. Keep filesystem and process work in the engine or its workers. Preserve the queue's no-overwrite and restart behavior when changing planning, staging, or publication. See [architecture and recovery](docs/rust-engine.md#ownership-and-recovery).
 
+## Release
+
+A release is a version bump commit, a `vX.Y.Z` tag on it, and a push of that tag. The Release workflow then builds the installer and portable ZIP and publishes them on GitHub; see [Release on GitHub](docs/installer.md#release-on-github).
+
 ## Report a bug
 
 Include the Batch Mover version, Windows version, steps to reproduce, and relevant log events from **Open logs**. Use [the diagnostics guide](docs/debugging.md) to filter a log. Remove private paths and filenames before sharing. Keep password vaults, checkpoints, and private sample files out of issues and commits.

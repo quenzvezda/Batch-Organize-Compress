@@ -172,10 +172,53 @@ the bundled tool.
 [migration notes](history/porting-milestones.md). Rebuild the installer
 to compile the updated pin into the executable.
 
-Tag the verified source as `v<version>`. Before attaching binaries to a public
-GitHub release, complete the dependency notices described under
-[Open points](#open-points). Publish SHA-256 checksums alongside any attached
-installer and portable ZIP.
+Tag the verified source as `v<version>` and push the tag: GitHub builds and publishes the
+release, see [Release on GitHub](#release-on-github). The dependency notices described under
+[Open points](#open-points) are still incomplete for the binaries it attaches.
+
+## Release on GitHub
+
+`.github/workflows/release.yml` (**Release**) turns a pushed tag `vX.Y.Z` into a GitHub release
+with the installer, the portable ZIP and their checksums.
+
+1. **Bump commit.** One commit, `chore: bump version to X.Y.Z`, sets `version` in `Cargo.toml`
+   and the matching `Cargo.lock` entry, renames `## Unreleased` in `CHANGELOG.md` to
+   `## [X.Y.Z](https://github.com/quenzvezda/Batch-Organize-Compress/releases/tag/vX.Y.Z) — <date>`,
+   and moves the shipped items out of `docs/roadmap.md`.
+2. **Tag and push.** Tag that commit and push the tag: `git tag vX.Y.Z` then
+   `git push origin vX.Y.Z`.
+
+The workflow runs on `windows-2025`, which ships Inno Setup 6 (ISCC on `PATH`) and 7-Zip x64 in
+`C:\Program Files\7-Zip`, so `build-installer.ps1` runs with its defaults. In order, it:
+
+1. checks that the tag is `v` plus the `Cargo.toml` version (`scripts\release-assets.ps1 -Action check`);
+2. takes the release notes from `CHANGELOG.md`: the body of the section whose heading starts with
+   `## [X.Y.Z]`, up to the next `## ` heading (`-Action notes`, written to
+   `target\installer\notes.md`). The run fails if that section is missing or empty, so the
+   heading must exist for the version before the tag is pushed;
+3. runs the same checks as CI: `cargo fmt`, clippy, the Rust tests and the script tests;
+4. runs `scripts\build-installer.ps1` (release build, installer, portable ZIP);
+5. writes `target\installer\SHA256SUMS.txt` in `sha256sum` format (`<hash>  <file>`,
+   `-Action sums`);
+6. publishes the release *Batch Mover vX.Y.Z* with those notes and three files:
+   `BatchMover-Setup-X.Y.Z.exe`, `BatchMover-X.Y.Z-portable.zip` and `SHA256SUMS.txt`. A version
+   with a suffix such as `-beta.1` is marked as a pre-release.
+
+A user can check a download with `Get-FileHash <file> -Algorithm SHA256` or `sha256sum -c
+SHA256SUMS.txt`.
+
+**Re-run for an existing tag.** Run **Release** from the Actions tab (*Run workflow*, on `main`)
+with the tag, for example `v0.2.4`. It checks out that tag and builds it the same way; the release
+helper comes from the branch the workflow runs from, so a tag that predates it works too. If the
+release already exists, its notes are kept and the three files are uploaded again
+(`gh release upload --clobber`). Runs for the same tag wait for each other.
+
+The release job alone gets `contents: write`; it uses the workflow's `GITHUB_TOKEN`. The scripts
+run locally too, after a build:
+
+```powershell
+pwsh -NoProfile -File scripts\release-assets.ps1 -Tag v0.2.4 -Action check   # or notes, sums
+```
 
 ## SmartScreen and code signing
 

@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Each pushed version tag `vX.Y.Z` builds the installer and portable ZIP on GitHub Actions and publishes them with a `SHA256SUMS.txt` as the GitHub release of that tag, with the notes from this changelog. The run fails when the tag does not match `Cargo.toml` or this file has no section for the version, and it can be run again for an existing tag (see `docs/installer.md`).
+
 ## [0.2.4](https://github.com/quenzvezda/Batch-Organize-Compress/releases/tag/v0.2.4) — 2026-12-03
 
 - A `.ts` file is a video only when it starts like an MPEG transport stream (sync byte 0x47 at offsets 0 and 188). A TypeScript `.ts` file is listed with the other non-media files in the Input inventory and left out of a converting batch (`non_media_left_out`) instead of failing as a HandBrake job. `m2ts` and `mts` are still recognized by their extension.
